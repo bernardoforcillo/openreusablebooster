@@ -33,10 +33,11 @@ pub fn derivatives(
     let omega = s.omega_b;
     let h = inertia_b * omega;
     let rhs = loads.torque_b - omega.cross(&h);
-    // Il tensore d'inerzia e' definito positivo: l'inversione non fallisce.
+    // Un'inerzia singolare e' un errore di input: fallire in modo esplicito.
     let d_omega = inertia_b
         .try_inverse()
-        .map_or_else(Vector3::zeros, |inv| inv * rhs);
+        .expect("inertia_b must be invertible (positive definite)")
+        * rhs;
     let d_att = s.att_ib.into_inner() * Quaternion::new(0.0, omega.x, omega.y, omega.z) * 0.5;
     StateDot {
         d_pos: s.vel_i,
@@ -115,5 +116,39 @@ mod tests {
             s = rk4_step(&s, 1e-3, f);
         }
         assert_relative_eq!(s.prop_mass, 100.0 - 20.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    fn attitude_kinematics_constant_rate_about_z() {
+        let inertia = Matrix3::identity();
+        let loads = Loads {
+            force_i: Vector3::zeros(),
+            torque_b: Vector3::zeros(),
+            mdot: 0.0,
+        };
+        let f = |s: &RigidBodyState| derivatives(s, 1.0, &inertia, &loads);
+        let mut s = initial(Vector3::zeros(), Vector3::new(0.0, 0.0, 0.1));
+        for _ in 0..10_000 {
+            s = rk4_step(&s, 1e-3, f);
+        }
+        assert_relative_eq!(s.att_ib.angle(), 1.0, epsilon = 1e-9);
+        let axis = s.att_ib.axis().expect("rotation is non-trivial");
+        assert_relative_eq!(axis.z, 1.0, epsilon = 1e-9);
+        let v = s.att_ib * Vector3::new(1.0, 0.0, 0.0);
+        assert_relative_eq!(v.x, 1.0_f64.cos(), epsilon = 1e-9);
+        assert_relative_eq!(v.y, 1.0_f64.sin(), epsilon = 1e-9);
+        assert_relative_eq!(v.z, 0.0, epsilon = 1e-9);
+    }
+
+    #[test]
+    #[should_panic(expected = "inertia_b must be invertible")]
+    fn singular_inertia_panics() {
+        let loads = Loads {
+            force_i: Vector3::zeros(),
+            torque_b: Vector3::zeros(),
+            mdot: 0.0,
+        };
+        let s = initial(Vector3::zeros(), Vector3::zeros());
+        let _ = derivatives(&s, 1.0, &Matrix3::zeros(), &loads);
     }
 }
