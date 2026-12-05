@@ -14,8 +14,8 @@ pub struct GimbalActuator {
 impl GimbalActuator {
     pub fn new(max_angle: f64, max_rate: f64, tau: f64) -> Self {
         Self {
-            max_angle,
-            max_rate,
+            max_angle: max_angle.max(0.0),
+            max_rate: max_rate.max(0.0),
             tau,
             angle: [0.0; 2],
         }
@@ -29,6 +29,7 @@ impl GimbalActuator {
     /// Avanza di `dt` verso il comando `cmd` (rad) e restituisce gli angoli.
     pub fn update(&mut self, cmd: [f64; 2], dt: f64) -> [f64; 2] {
         // Passo esatto del primo ordine; tau <= 0 significa risposta istantanea.
+        let dt = dt.max(0.0);
         let k = if self.tau > 0.0 {
             1.0 - (-dt / self.tau).exp()
         } else {
@@ -68,5 +69,11 @@ mod tests {
         }
         assert!((a[0] - max_angle).abs() < 1e-12);
         assert!((a[1] + max_angle).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gimbal_does_not_panic_on_negative_dt_or_limits() {
+        let mut g = GimbalActuator::new(-1.0, -1.0, 0.05);
+        assert_eq!(g.update([0.1, 0.1], -0.01), [0.0, 0.0]);
     }
 }

@@ -136,8 +136,64 @@ impl std::str::FromStr for VehicleConfig {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let c: VehicleConfig = toml::from_str(s).map_err(ConfigError::Parse)?;
+        c.validate()?;
         c.aero()?; // valida le tabelle subito
         Ok(c)
+    }
+}
+
+impl VehicleConfig {
+    /// Controlla che gli scalari siano finiti e nei range ammessi, cosi'
+    /// i modelli runtime non possono andare in panico ne' produrre NaN.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        fn bad(name: &str, why: &str) -> Result<(), ConfigError> {
+            Err(ConfigError::Invalid(format!("{name}: {why}")))
+        }
+        fn pos(name: &str, v: f64) -> Result<(), ConfigError> {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                bad(name, "deve essere finito e > 0")
+            }
+        }
+        fn nonneg(name: &str, v: f64) -> Result<(), ConfigError> {
+            if v.is_finite() && v >= 0.0 {
+                Ok(())
+            } else {
+                bad(name, "deve essere finito e >= 0")
+            }
+        }
+        fn finite(name: &str, v: f64) -> Result<(), ConfigError> {
+            if v.is_finite() {
+                Ok(())
+            } else {
+                bad(name, "deve essere finito")
+            }
+        }
+        let (g, m, e, gi) = (&self.geometry, &self.mass, &self.engine, &self.gimbal);
+        pos("geometry.length", g.length)?;
+        pos("geometry.diameter", g.diameter)?;
+        pos("geometry.ref_area", g.ref_area)?;
+        pos("mass.dry_mass", m.dry_mass)?;
+        for i in m.dry_inertia {
+            finite("mass.dry_inertia", i)?;
+        }
+        finite("mass.dry_cg_x", m.dry_cg_x)?;
+        pos("mass.tank_radius", m.tank_radius)?;
+        finite("mass.tank_bottom_x", m.tank_bottom_x)?;
+        pos("mass.prop_density", m.prop_density)?;
+        pos("engine.thrust_vac", e.thrust_vac)?;
+        pos("engine.isp_vac", e.isp_vac)?;
+        nonneg("engine.exit_area", e.exit_area)?;
+        nonneg("engine.min_throttle", e.min_throttle)?;
+        nonneg("engine.max_throttle", e.max_throttle)?;
+        if e.min_throttle > e.max_throttle {
+            return bad("engine.min_throttle", "deve essere <= max_throttle");
+        }
+        nonneg("gimbal.max_angle_deg", gi.max_angle_deg)?;
+        nonneg("gimbal.max_rate_deg_s", gi.max_rate_deg_s)?;
+        nonneg("gimbal.tau", gi.tau)?;
+        Ok(())
     }
 }
 
@@ -164,6 +220,26 @@ mod tests {
         assert!((k.ca - 0.30).abs() < 1e-9 && k.cn == 0.0);
         assert_eq!(c.mass_model().properties(0.0).mass, 22200.0);
         assert_eq!(c.engine().min_throttle, 0.40);
+    }
+
+    fn booster_text() -> String {
+        std::fs::read_to_string(PATH).unwrap()
+    }
+
+    #[test]
+    fn invalid_scalars_are_rejected_not_panicking() {
+        let t = booster_text();
+        let cases = [
+            ("min_throttle = 0.40", "min_throttle = 1.5"),
+            ("max_angle_deg = 5.0", "max_angle_deg = -5.0"),
+            ("max_rate_deg_s = 20.0", "max_rate_deg_s = -1.0"),
+            ("tank_radius = 1.83", "tank_radius = 0.0"),
+        ];
+        for (from, to) in cases {
+            assert!(t.contains(from), "manca {from}");
+            let r = t.replacen(from, to, 1).parse::<VehicleConfig>();
+            assert!(matches!(r, Err(ConfigError::Invalid(_))), "{to}: {r:?}");
+        }
     }
 
     #[test]
