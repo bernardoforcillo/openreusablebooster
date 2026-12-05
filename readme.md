@@ -100,9 +100,9 @@ Issues and pull requests are welcome, especially from anyone with GNC, flight-so
 
 ## License
 
-ORB is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+ORB is **source-available** under the [PolyForm Noncommercial License 1.0.0](license.md).
 
 - **Allowed for free:** personal study, research, hobby and amateur projects, and use by universities, schools, public research organizations, charities and government institutions. You may read, modify and redistribute the code for these purposes.
 - **Not allowed without a separate agreement:** any commercial use. For a commercial license, contact the author through [GitHub](https://github.com/bernardoforcillo).
 
-This summary is for convenience only. The [license text](LICENSE.md) is what applies.
+This summary is for convenience only. The [license text](license.md) is what applies.
