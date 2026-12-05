@@ -7,6 +7,10 @@ edition.workspace = true
 msgs = { path = "../msgs" }
 sim-models = { path = "../sim-models" }
 nalgebra = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
 
 [dev-dependencies]
 approx = { workspace = true }

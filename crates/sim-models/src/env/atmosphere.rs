@@ -1,7 +1,11 @@
-//! Atmosfera US Standard 1976. `alt_m` e' trattata come quota geopotenziale
-//! (i valori tabulati US76, es. 11000 m -> 216.65 K, sono geopotenziali; a
-//! quote di volo la differenza dalla geometrica e' <0.7%). Valida da 0 a
-//! 84852 m geopotenziali (= 86 km geometrici), clamp fuori range.
+//! Atmosfera US Standard 1976.
+//!
+//! L'ingresso di `Atmosphere::sample` e' la quota GEOPOTENZIALE in metri, non
+//! quella geometrica: i valori tabulati US76 (es. 11000 m -> 216.65 K) sono
+//! geopotenziali. Chi parte da una quota geometrica deve convertirla con
+//! `earth::geometric_to_geopotential`. Valida da 0 a 84852 m geopotenziali
+//! (= 86 km geometrici); fuori range la quota e' saturata ai bordi, quindi i
+//! valori restano finiti anche a quota negativa o sopra 86 km.
 
 pub struct AtmoSample {
     pub density: f64,
@@ -11,7 +15,8 @@ pub struct AtmoSample {
 }
 
 pub trait Atmosphere {
-    fn sample(&self, alt_m: f64) -> AtmoSample;
+    /// `geopotential_alt_m`: quota geopotenziale [m] (vedi doc del modulo).
+    fn sample(&self, geopotential_alt_m: f64) -> AtmoSample;
 }
 
 pub struct UsStd1976;
@@ -35,11 +40,11 @@ const LAYERS: [(f64, f64); 7] = [
 ];
 
 impl Atmosphere for UsStd1976 {
-    fn sample(&self, alt_m: f64) -> AtmoSample {
-        let h = if alt_m.is_nan() {
+    fn sample(&self, geopotential_alt_m: f64) -> AtmoSample {
+        let h = if geopotential_alt_m.is_nan() {
             0.0
         } else {
-            alt_m.clamp(0.0, H_MAX)
+            geopotential_alt_m.clamp(0.0, H_MAX)
         };
 
         let (mut tb, mut pb) = (T0, P0);

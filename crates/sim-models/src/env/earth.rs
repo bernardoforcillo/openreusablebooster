@@ -36,6 +36,14 @@ pub fn altitude(p_ecef: &Vector3<f64>) -> f64 {
     p_ecef.norm() - RE
 }
 
+/// Quota geometrica -> quota geopotenziale, `RE * z / (RE + z)`.
+///
+/// `Atmosphere::sample` vuole la quota geopotenziale: convertire con questa
+/// funzione prima di chiamarlo.
+pub fn geometric_to_geopotential(z: f64) -> f64 {
+    RE * z / (RE + z)
+}
+
 /// Matrice con colonne E, N, U espresse in ECEF.
 pub fn enu_basis(lat: f64, lon: f64) -> Matrix3<f64> {
     let (sl, cl) = lat.sin_cos();
@@ -69,6 +77,24 @@ mod tests {
         let t = 1000.0;
         let q = eci_to_ecef(&Vector3::new(1.0, 0.0, 0.0), t);
         assert_relative_eq!(q.y, -(OMEGA_EARTH * t).sin(), epsilon = 1e-15);
+    }
+
+    #[test]
+    fn geopotential_altitude() {
+        assert_eq!(geometric_to_geopotential(0.0), 0.0);
+        // 86 km geometrici = 84852 m geopotenziali (US76 usa r0 = 6356766 m;
+        // con il raggio sferico RE la differenza e' ~5e-5).
+        assert_relative_eq!(
+            geometric_to_geopotential(86_000.0),
+            84_852.0,
+            max_relative = 1e-4
+        );
+        assert_relative_eq!(
+            geometric_to_geopotential(11_000.0),
+            RE * 11_000.0 / (RE + 11_000.0),
+            epsilon = 1e-9
+        );
+        assert!(geometric_to_geopotential(-100.0) < -100.0);
     }
 
     #[test]
