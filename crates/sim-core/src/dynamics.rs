@@ -151,4 +151,27 @@ mod tests {
         let s = initial(Vector3::zeros(), Vector3::zeros());
         let _ = derivatives(&s, 1.0, &Matrix3::zeros(), &loads);
     }
+
+    #[test]
+    fn attitude_kinematics_pins_quaternion_product_order() {
+        // Da identita' tutte le rotazioni attorno a un asse commutano, quindi il
+        // test precedente non distingue q*(0,w) da (0,w)*q. Qui l'assetto
+        // iniziale non commuta con la rotazione attorno a z: questo test fissa
+        // l'ordine del prodotto (rate in frame corpo = moltiplicazione a destra).
+        let inertia = Matrix3::identity();
+        let loads = Loads {
+            force_i: Vector3::zeros(),
+            torque_b: Vector3::zeros(),
+            mdot: 0.0,
+        };
+        let f = |s: &RigidBodyState| derivatives(s, 1.0, &inertia, &loads);
+        let q0 = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::FRAC_PI_2);
+        let mut s = initial(Vector3::zeros(), Vector3::new(0.0, 0.0, 0.1));
+        s.att_ib = q0;
+        for _ in 0..10_000 {
+            s = rk4_step(&s, 1e-3, f);
+        }
+        let expected = q0 * UnitQuaternion::from_axis_angle(&Vector3::z_axis(), 1.0);
+        assert!(s.att_ib.angle_to(&expected) < 1e-9);
+    }
 }
