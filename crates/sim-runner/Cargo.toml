@@ -1,0 +1,12 @@
+[package]
+name = "sim-runner"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+msgs = { path = "../msgs" }
+sim-models = { path = "../sim-models" }
+sim-core = { path = "../sim-core" }
+
+[lints]
+workspace = true
