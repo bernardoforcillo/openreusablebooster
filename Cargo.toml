@@ -14,3 +14,5 @@ all = "warn"
 [workspace.dependencies]
 nalgebra = "0.35"
 approx = "0.7"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
