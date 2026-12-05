@@ -1,0 +1,3 @@
+# Gli script di shell devono avere fine riga LF anche su Windows
+# (core.autocrlf=true): con CRLF Git Bash fallisce su `set -o pipefail`.
+*.sh text eol=lf
