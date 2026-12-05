@@ -7,6 +7,10 @@ edition.workspace = true
 msgs = { path = "../msgs" }
 sim-models = { path = "../sim-models" }
 sim-core = { path = "../sim-core" }
+clap = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

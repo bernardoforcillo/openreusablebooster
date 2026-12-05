@@ -1,0 +1,24 @@
+# Caduta libera da 5 km con atmosfera, senza vento e senza spinta.
+# Da eseguire con --fsw null (predefinito).
+name = "drop_5km"
+seed = 42
+duration_s = 120.0
+pad_lat_deg = 28.5
+pad_lon_deg = -80.6
+
+[initial]
+alt_m = 5000.0
+vel_enu_mps = [0.0, 0.0, 0.0]
+tilt_deg = 0.0
+tilt_azimuth_deg = 0.0
+prop_mass_kg = 3000.0
+omega_b = [0.0, 0.0, 0.0]
+
+[env]
+atmosphere = true
+wind_enu_mps = [0.0, 0.0, 0.0]
+
+[rates]
+physics_hz = 1000
+fsw_hz = 100
+telemetry_hz = 100

@@ -1,0 +1,24 @@
+# Accensione continua da 1 km con poco propellente: da eseguire con
+# --fsw const:1.0. Il propellente si esaurisce in volo, poi il booster ricade.
+name = "full_burn"
+seed = 42
+duration_s = 30.0
+pad_lat_deg = 28.5
+pad_lon_deg = -80.6
+
+[initial]
+alt_m = 1000.0
+vel_enu_mps = [0.0, 0.0, 0.0]
+tilt_deg = 0.0
+tilt_azimuth_deg = 0.0
+prop_mass_kg = 500.0
+omega_b = [0.0, 0.0, 0.0]
+
+[env]
+atmosphere = true
+wind_enu_mps = [0.0, 0.0, 0.0]
+
+[rates]
+physics_hz = 1000
+fsw_hz = 100
+telemetry_hz = 100
