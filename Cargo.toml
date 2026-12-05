@@ -10,3 +10,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[workspace.dependencies]
+nalgebra = "0.35"
+approx = "0.7"
