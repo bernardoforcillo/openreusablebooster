@@ -596,3 +596,107 @@ fn aero_engine_first_descent() {
     );
     assert!((l.mach - 1.0).abs() < 1e-12);
 }
+
+/// Vento relativo a `aoa` gradi dal muso, con componente trasversale lungo
+/// `dir` (versore nel piano y-z del corpo).
+fn v_rel_at(aoa_deg: f64, speed: f64, dir: Vector3<f64>) -> Vector3<f64> {
+    let a = aoa_deg.to_radians();
+    (Vector3::x() * a.cos() + dir * a.sin()) * speed
+}
+
+#[test]
+fn aero_normal_force_is_restoring_engine_first() {
+    // Discesa motore-avanti (aoa tra 90 e 180): xcp (20.6-24 m) e' sopra il
+    // cg (15 m), cioe' dietro rispetto al flusso. La forza normale deve
+    // opporsi alla velocita' trasversale e la coppia deve riallineare la
+    // coda al vento (stabilita' passiva richiesta dallo spec prima
+    // dell'accensione).
+    let a = booster_aero();
+    // Caso del finding: aoa = 170 gradi, v_rel_b = 300 (-cos 10, sin 10, 0).
+    let v = 300.0
+        * Vector3::new(
+            -10.0_f64.to_radians().cos(),
+            10.0_f64.to_radians().sin(),
+            0.0,
+        );
+    let l = aero_loads(&a, &v, 1.0, 300.0, 10.52, 15.0);
+    assert!(
+        (l.aoa.to_degrees() - 170.0).abs() < 1e-9,
+        "{}",
+        l.aoa.to_degrees()
+    );
+    assert!(l.force_b.y < 0.0, "Fy = {}", l.force_b.y);
+    // Coppia di imbardata negativa: ruota +x verso -y, quindi la coda (-x)
+    // verso +y, cioe' verso la velocita' relativa.
+    assert!(l.torque_b.z < 0.0, "Mz = {}", l.torque_b.z);
+    // Su tutta la meta' motore-avanti e in entrambi i piani trasversali.
+    for aoa in [91.0, 105.0, 120.0, 135.0, 150.0, 165.0, 170.0, 179.0] {
+        for dir in [Vector3::y(), Vector3::z(), -Vector3::y(), -Vector3::z()] {
+            let v = v_rel_at(aoa, 250.0, dir);
+            let l = aero_loads(&a, &v, 1.0, 300.0, 10.52, 15.0);
+            let cross = Vector3::new(0.0, v.y, v.z);
+            assert!(
+                l.force_b.dot(&cross) < 0.0,
+                "aoa {aoa}, dir {dir}: F = {}",
+                l.force_b
+            );
+            // Coppia restauratrice: fa ruotare -x (coda) verso la velocita'
+            // trasversale, cioe' (omega x (-x)) . cross > 0 per omega = torque.
+            let tail_motion = l.torque_b.cross(&-Vector3::x());
+            assert!(
+                tail_motion.dot(&cross) > 0.0,
+                "aoa {aoa}, dir {dir}: M = {}",
+                l.torque_b
+            );
+        }
+    }
+}
+
+/// Inclinazione (gradi) dell'asse +x corpo dalla verticale locale e scarto
+/// orizzontale (m) dal pad, al contatto.
+fn engine_first_drop(f: impl FnOnce(&mut Scenario)) -> (f64, f64) {
+    let r = run(
+        scenario(|s| {
+            s.initial.alt_m = 5000.0;
+            s.duration_s = 120.0;
+            s.initial.prop_mass_kg = 3000.0;
+            s.env.atmosphere = true;
+            f(s);
+        }),
+        &mut NullFsw,
+    );
+    assert_eq!(r.end, EndReason::GroundContact);
+    let td = r.touchdown.unwrap();
+    (td.tilt_deg, td.horiz_offset_m)
+}
+
+#[test]
+fn engine_first_drop_is_passively_stable() {
+    // Scenario drop_5km: caduta senza spinta, senza vento, con atmosfera.
+    // Con cn < 0 oltre 90 gradi il booster si capovolgeva (tilt 41 gradi,
+    // scarto 324 m); con la convenzione corretta l'assetto resta verticale e
+    // lo scarto e' quello della caduta nel vuoto (~16 m, Coriolis + J2).
+    let v = vehicle();
+    let s = Scenario::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scenarios/drop_5km.toml"
+    )))
+    .unwrap();
+    let r = Simulation::new(v, s).unwrap().run(&mut NullFsw);
+    assert_eq!(r.end, EndReason::GroundContact);
+    let td = r.touchdown.unwrap();
+    assert!(td.tilt_deg < 1.0, "tilt {}", td.tilt_deg);
+    assert!(td.horiz_offset_m < 25.0, "offset {}", td.horiz_offset_m);
+}
+
+#[test]
+fn engine_first_drop_recovers_from_initial_tilt() {
+    // Muso inclinato di 5 gradi: la coppia aerodinamica riallinea la coda
+    // alla velocita' e l'assetto non diverge.
+    let (tilt, offset) = engine_first_drop(|s| {
+        s.initial.tilt_deg = 5.0;
+        s.initial.tilt_azimuth_deg = 30.0;
+    });
+    assert!(tilt < 5.0, "tilt {tilt}");
+    assert!(offset < 100.0, "offset {offset}");
+}

@@ -1,12 +1,17 @@
 //! Coefficienti aerodinamici tabellari con interpolazione bilineare.
 
 use super::config::ConfigError;
+use std::f64::consts::PI;
+
+/// Tolleranza sugli estremi della griglia aoa, rad.
+const AOA_TOL: f64 = 1e-9;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AeroCoeffs {
     /// Coefficiente di forza assiale (positivo = resistenza lungo -x corpo).
     pub ca: f64,
-    /// Coefficiente di forza normale.
+    /// Coefficiente di forza normale, `>= 0`: modulo della forza normale, che
+    /// e' sempre opposta alla componente trasversale della velocita' relativa.
     pub cn: f64,
     /// Posizione del centro di pressione, m dall'ugello.
     pub xcp: f64,
@@ -17,6 +22,11 @@ pub trait Aero {
 }
 
 /// Tabelle indicizzate `[mach][aoa]`, aoa in rad da 0 a pi.
+///
+/// Convenzione (verificata da `new`): la griglia aoa copre esattamente
+/// `[0, pi]` e `cn >= 0` ovunque. Il verso della forza normale lo decide chi
+/// usa i coefficienti (opposto alla velocita' trasversale), non il segno di
+/// `cn`: un `cn < 0` renderebbe destabilizzante la coppia aerodinamica.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableAero {
     mach: Vec<f64>,
@@ -73,6 +83,17 @@ impl TableAero {
         check_table("ca", &ca, mach.len(), aoa.len())?;
         check_table("cn", &cn, mach.len(), aoa.len())?;
         check_table("xcp", &xcp, mach.len(), aoa.len())?;
+        if (aoa[0] - 0.0).abs() > AOA_TOL || (aoa[aoa.len() - 1] - PI).abs() > AOA_TOL {
+            return Err(ConfigError::Invalid(
+                "griglia aoa: deve coprire esattamente [0, 180] gradi".into(),
+            ));
+        }
+        if cn.iter().flatten().any(|&v| v < 0.0) {
+            return Err(ConfigError::Invalid(
+                "tabella cn: ogni valore deve essere >= 0 (la forza normale e' sempre                  opposta alla velocita' trasversale)"
+                    .into(),
+            ));
+        }
         Ok(Self {
             mach,
             aoa,
@@ -104,7 +125,6 @@ impl Aero for TableAero {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::PI;
 
     fn table() -> TableAero {
         let mach = vec![0.0, 1.0, 2.0];
@@ -150,5 +170,45 @@ mod tests {
             vec![vec![0.0; 2]; 2],
         );
         assert!(r.is_err());
+    }
+
+    fn table_with(aoa: Vec<f64>, cn: Vec<Vec<f64>>) -> Result<TableAero, ConfigError> {
+        let n = aoa.len();
+        TableAero::new(
+            vec![0.0, 1.0],
+            aoa,
+            vec![vec![0.0; n]; 2],
+            cn,
+            vec![vec![5.0; n]; 2],
+        )
+    }
+
+    #[test]
+    fn rejects_negative_cn() {
+        let aoa = vec![0.0, PI / 2.0, PI];
+        assert!(table_with(aoa.clone(), vec![vec![0.0, 1.5, 0.0]; 2]).is_ok());
+        let r = table_with(aoa, vec![vec![0.0, 1.5, 0.0], vec![0.0, 1.5, -0.1]]);
+        assert!(
+            matches!(r, Err(ConfigError::Invalid(ref s)) if s.contains("cn")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_aoa_grid_not_spanning_0_180() {
+        for aoa in [
+            vec![0.0, PI / 2.0],
+            vec![0.1, PI / 2.0, PI],
+            vec![0.0, PI / 2.0, PI + 0.01],
+        ] {
+            let r = table_with(aoa.clone(), vec![vec![1.0; aoa.len()]; 2]);
+            assert!(
+                matches!(r, Err(ConfigError::Invalid(ref s)) if s.contains("aoa")),
+                "{aoa:?}"
+            );
+        }
+        // 180 gradi convertiti in radianti dal TOML sono accettati.
+        let aoa = vec![0.0, 90.0_f64.to_radians(), 180.0_f64.to_radians()];
+        assert!(table_with(aoa, vec![vec![1.0; 3]; 2]).is_ok());
     }
 }
