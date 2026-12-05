@@ -23,11 +23,11 @@ The hard part of a reusable booster is not the rocket. It is the software that b
 | Dynamics | 6-DOF rigid body with variable mass, center of gravity and inertia; RK4 integration; quaternion attitude |
 | Earth | Rotating spherical Earth, point-mass + J2 gravity, ECI / ECEF / local ENU frames |
 | Atmosphere | US Standard Atmosphere 1976 (0–86 km), constant wind |
-| Propulsion | Throttleable engine with back-pressure losses, minimum throttle, gimbal with angle and rate limits and first-order lag |
-| Aerodynamics | Mach × angle-of-attack coefficient tables (0–180°, including engine-first descent) |
-| Sensors | IMU (noise + bias), GNSS, radar altimeter (range-limited), each with its own seeded RNG stream |
+| Propulsion | Throttleable engine with back-pressure losses, minimum throttle, ignition delay and first-order throttle lag; gimbal with angle and rate limits and first-order lag |
+| Aerodynamics | Mach × angle-of-attack coefficient tables (0–180°, including engine-first descent, which is passively stable) |
+| Sensors | IMU (noise, turn-on bias, random-walk bias drift), GNSS, radar altimeter (range-limited); configurable rate and delivery latency, each with its own seeded RNG stream |
 | Loop | Multi-rate scheduler on integer ticks (physics 1 kHz, flight software 100 Hz), zero-order-hold commands, interpolated ground contact, guards against invalid commands |
-| Output | Columnar telemetry in Parquet (truth, commands, flight-software status) |
+| Output | Columnar telemetry in Parquet (truth, commands, actuator response, sensor readings, flight-software status and estimate), versioned schema |
 
 The reference vehicle (`vehicles/booster.toml`) is a generic single-engine first stage, sized from public data for a Falcon 9–class booster. It is approximate and is not a replica of any real vehicle.
 
@@ -69,7 +69,8 @@ Options: `--seed <u64>` overrides the scenario seed, and `--fsw null|const:<thro
 crates/
   msgs/        # no_std contract between flight software and simulator
   sim-models/  # environment, vehicle and sensor models (traits + implementations)
-  sim-core/    # dynamics, integrator, simulation loop, scenarios, telemetry
+  sim-core/    # dynamics, integrator, simulation loop with pluggable models, scenarios
+  telemetry/   # telemetry schema and Parquet I/O (no simulator dependency)
   sim-runner/  # command-line runner
 vehicles/      # vehicle definitions (TOML)
 scenarios/     # simulation scenarios (TOML)
