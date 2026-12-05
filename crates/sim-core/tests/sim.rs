@@ -1,10 +1,11 @@
 //! Test di integrazione del loop di simulazione (Task 6).
 
-use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, SensorFrame, TimeNs};
+use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs};
 use nalgebra::Vector3;
 use sim_core::scenario::Scenario;
-use sim_core::sim::{EndReason, RunResult, SimError, Simulation, aero_loads};
+use sim_core::sim::{EndReason, RunResult, SimError, SimModels, Simulation, aero_loads};
 use sim_core::telemetry::TelemetryRow;
+use sim_models::sensors::{Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, RadarConfig};
 use sim_models::vehicle::{TableAero, VehicleConfig};
 use std::path::Path;
 
@@ -322,7 +323,10 @@ fn out_of_range_commands_are_clamped_not_counted() {
         assert_eq!(row.throttle, 1.0);
         assert!((row.gimbal_pitch - max).abs() < 1e-15);
         assert!((row.gimbal_yaw + max).abs() < 1e-15);
-        assert!(row.thrust > 0.0 && row.thrust <= 914e3);
+        // Dopo il ritardo d'accensione (0.2 s) il motore spinge.
+        if row.t >= 0.2 {
+            assert!(row.thrust > 0.0 && row.thrust <= 914e3, "{}", row.t);
+        }
     }
 }
 
@@ -350,12 +354,15 @@ fn full_burn_runs_out_of_propellant() {
         rows.iter().all(|r| r.prop_mass >= 0.0),
         "massa sotto il secco"
     );
-    assert!(rows[0].thrust > 0.0);
+    // Ritardo d'accensione 0.2 s, poi spinta.
+    assert!(rows.iter().filter(|r| r.t < 0.195).all(|r| r.thrust == 0.0));
+    assert!(rows.iter().any(|r| r.thrust > 0.0));
     let first_empty = rows.iter().position(|r| r.prop_mass == 0.0).unwrap();
     assert!(rows[first_empty..].iter().all(|r| r.thrust == 0.0));
-    // ~500 / 299.7 kg/s = 1.67 s di combustione.
+    // 0.2 s di ritardo + ~500 / 299.7 kg/s = 1.67 s di combustione + ~0.06 s
+    // persi nella salita del primo ordine da 0.4 a 1 (0.6 * tau).
     let t_empty = rows[first_empty].t;
-    assert!((1.6..=1.8).contains(&t_empty), "{t_empty}");
+    assert!((1.85..=2.0).contains(&t_empty), "{t_empty}");
     // Ha guadagnato quota e velocita' verso l'alto.
     assert!(rows[first_empty].vel_u > 30.0);
 }
@@ -392,7 +399,10 @@ fn sensors_respect_rates() {
     let r = run(scenario(|s| s.duration_s = 1.0), &mut fsw);
     assert_eq!(r.end, EndReason::Timeout);
     assert_eq!(fsw.calls, 100);
-    assert_eq!((fsw.imu, fsw.gnss, fsw.radar), (100, 10, 20));
+    // Latenze del booster: IMU 2 ms (il campione del tick 0 arriva alla
+    // chiamata dei 10 ms, quello dei 990 ms dopo la fine), GNSS 50 ms, radar
+    // 10 ms (tutti consegnati entro 1 s).
+    assert_eq!((fsw.imu, fsw.gnss, fsw.radar), (99, 10, 20));
     // Tempi interi in ns, passo esatto di 10 ms.
     assert!(fsw.times.windows(2).all(|w| w[1] - w[0] == 10_000_000));
     assert_eq!(fsw.times[0], 0);
@@ -410,7 +420,7 @@ fn radar_silent_above_5000_m() {
         }),
         &mut fsw,
     );
-    assert_eq!((fsw.imu, fsw.gnss, fsw.radar), (100, 10, 0));
+    assert_eq!((fsw.imu, fsw.gnss, fsw.radar), (99, 10, 0));
 }
 
 #[test]
@@ -718,5 +728,296 @@ fn start_at_or_below_ground_is_rejected() {
         );
         let text = BASE.replace("alt_m = 1000.0", &format!("alt_m = {alt:?}"));
         assert!(text.parse::<Scenario>().is_err(), "{alt}");
+    }
+}
+
+#[test]
+fn start_just_above_ground_is_immediate_contact() {
+    // Quota positiva ma sotto la risoluzione di |r| - RE: il loop la tratta
+    // come contatto immediato, mai come volo sotto terra.
+    let r = run(
+        scenario(|s| {
+            s.initial.alt_m = 1e-12;
+            s.duration_s = 5.0;
+        }),
+        &mut NullFsw,
+    );
+    assert_eq!(r.end, EndReason::GroundContact);
+    let td = r.touchdown.unwrap();
+    assert!(td.t < 1e-3, "{}", td.t);
+    assert!(r.telemetry.rows.iter().all(|row| row.altitude > -1e-6));
+}
+
+/// FSW che registra, per ogni chiamata, l'eta' (ns) dei campioni ricevuti.
+#[derive(Default)]
+struct AgeFsw {
+    imu: Vec<u64>,
+    gnss: Vec<u64>,
+    radar: Vec<u64>,
+}
+
+impl FlightComputer for AgeFsw {
+    fn step(&mut self, t: TimeNs, s: &SensorFrame) -> CommandFrame {
+        if let Some(x) = s.imu {
+            self.imu.push(t.0 - x.t.0);
+        }
+        if let Some(x) = s.gnss {
+            self.gnss.push(t.0 - x.t.0);
+        }
+        if let Some(x) = s.radar {
+            self.radar.push(t.0 - x.t.0);
+        }
+        CommandFrame::SAFE
+    }
+    fn status(&self) -> FswStatus {
+        FswStatus {
+            mode: FswMode::Coast,
+            fault_code: 0,
+        }
+    }
+}
+
+#[test]
+fn sensor_latency_delays_delivery() {
+    let mut fsw = AgeFsw::default();
+    run(scenario(|s| s.duration_s = 1.0), &mut fsw);
+    // GNSS: misura a 100 j ms, consegna a 100 j + 50 ms, che coincide con una
+    // chiamata del FSW. Radar: misura a 50 j, consegna (e chiamata) a 50 j + 10.
+    // IMU: consegna dopo 2 ms, letta alla chiamata successiva (+10 ms).
+    assert!(fsw.gnss.iter().all(|&a| a == 50_000_000), "{:?}", fsw.gnss);
+    assert!(
+        fsw.radar.iter().all(|&a| a == 10_000_000),
+        "{:?}",
+        fsw.radar
+    );
+    assert!(fsw.imu.iter().all(|&a| a == 10_000_000), "{:?}", fsw.imu);
+    assert_eq!(
+        (fsw.imu.len(), fsw.gnss.len(), fsw.radar.len()),
+        (99, 10, 20)
+    );
+}
+
+/// Modelli di default con sensori sostituiti.
+fn models_with(s: &Scenario, imu: ImuConfig, gnss: GnssConfig) -> SimModels {
+    let mut m = SimModels::from_config(&vehicle(), s).unwrap();
+    m.sensors = vec![
+        Box::new(Imu::from_config(imu)),
+        Box::new(Gnss::from_config(gnss)),
+        Box::new(RadarAltimeter::from_config(RadarConfig {
+            latency_s: 0.0,
+            ..RadarConfig::default()
+        })),
+    ];
+    m
+}
+
+#[test]
+fn sensor_models_are_pluggable_and_rate_comes_from_the_model() {
+    // Un IMU a 50 Hz senza latenza, passato con `with_models`: il loop usa la
+    // frequenza e la latenza dichiarate dal modello, non costanti del nucleo.
+    let s = scenario(|s| s.duration_s = 1.0);
+    let models = models_with(
+        &s,
+        ImuConfig {
+            rate_hz: 50.0,
+            latency_s: 0.0,
+            ..ImuConfig::default()
+        },
+        GnssConfig {
+            latency_s: 0.0,
+            ..GnssConfig::default()
+        },
+    );
+    let mut sim = Simulation::with_models(vehicle(), s, models).unwrap();
+    let mut fsw = AgeFsw::default();
+    sim.run(&mut fsw);
+    assert_eq!(
+        (fsw.imu.len(), fsw.gnss.len(), fsw.radar.len()),
+        (50, 10, 20)
+    );
+    assert!(
+        fsw.imu
+            .iter()
+            .chain(&fsw.gnss)
+            .chain(&fsw.radar)
+            .all(|&a| a == 0)
+    );
+}
+
+#[test]
+fn invalid_sensor_models_are_rejected() {
+    let s = scenario(|_| {});
+    // Due sensori con lo stesso seed_id avrebbero sequenze casuali identiche.
+    let mut m = SimModels::from_config(&vehicle(), &s).unwrap();
+    m.sensors.push(Box::new(Gnss::new()));
+    assert!(matches!(
+        Simulation::with_models(vehicle(), s.clone(), m),
+        Err(SimError::InvalidModel(_))
+    ));
+    // Frequenza che non divide physics_hz.
+    let m = models_with(
+        &s,
+        ImuConfig {
+            rate_hz: 300.0,
+            ..ImuConfig::default()
+        },
+        GnssConfig::default(),
+    );
+    assert!(matches!(
+        Simulation::with_models(vehicle(), s.clone(), m),
+        Err(SimError::InvalidRate(_))
+    ));
+    // Latenza non finita.
+    let m = models_with(
+        &s,
+        ImuConfig::default(),
+        GnssConfig {
+            latency_s: f64::NAN,
+            ..GnssConfig::default()
+        },
+    );
+    assert!(matches!(
+        Simulation::with_models(vehicle(), s, m),
+        Err(SimError::InvalidModel(_))
+    ));
+}
+
+/// FSW che dichiara come stima l'ultimo fix GNSS, con assetto identita'
+/// (corpo = ECEF).
+#[derive(Default)]
+struct EchoFsw {
+    est: Option<NavEstimate>,
+}
+
+impl FlightComputer for EchoFsw {
+    fn step(&mut self, _t: TimeNs, s: &SensorFrame) -> CommandFrame {
+        if let Some(g) = s.gnss {
+            self.est = Some(NavEstimate {
+                t: g.t,
+                pos_ecef: g.pos_ecef,
+                vel_ecef: g.vel_ecef,
+                q_ecef_b: [1.0, 0.0, 0.0, 0.0],
+            });
+        }
+        CommandFrame::SAFE
+    }
+    fn status(&self) -> FswStatus {
+        FswStatus {
+            mode: FswMode::Coast,
+            fault_code: 0,
+        }
+    }
+    fn estimate(&self) -> Option<NavEstimate> {
+        self.est
+    }
+}
+
+#[test]
+fn telemetry_records_sensor_readings_and_fsw_estimate() {
+    // GNSS senza rumore e senza latenza: la stima dichiarata dal FSW e'
+    // esattamente lo stato vero all'istante del fix, e la telemetria la
+    // riporta nello stesso frame (ENU del pad) dello stato vero.
+    let s = scenario(|s| {
+        s.duration_s = 2.0;
+        s.initial.vel_enu_mps = [30.0, -20.0, 5.0];
+    });
+    let models = models_with(
+        &s,
+        ImuConfig::default(),
+        GnssConfig {
+            latency_s: 0.0,
+            pos_noise: 0.0,
+            vel_noise: 0.0,
+            ..GnssConfig::default()
+        },
+    );
+    let mut sim = Simulation::with_models(vehicle(), s, models).unwrap();
+    let r = sim.run(&mut EchoFsw::default());
+    let rows = &r.telemetry.rows;
+    // Riga 0: nessuna IMU ancora consegnata (latenza 2 ms), GNSS e stima si'.
+    assert!(!rows[0].imu_valid && rows[0].gnss_valid && rows[0].est_valid);
+    assert!(rows[1].imu_valid && rows[1].radar_valid);
+    let mut checked = 0;
+    for row in rows {
+        assert_eq!(row.est_t, row.gnss_t);
+        if (row.t - row.gnss_t).abs() < 1e-12 {
+            // Fix preso in questo tick: stima = verita'.
+            let dp = Vector3::new(
+                row.est_pos_e - row.pos_e,
+                row.est_pos_n - row.pos_n,
+                row.est_pos_u - row.pos_u,
+            );
+            let dv = Vector3::new(
+                row.est_vel_e - row.vel_e,
+                row.est_vel_n - row.vel_n,
+                row.est_vel_u - row.vel_u,
+            );
+            assert!(
+                dp.norm() < 1e-6 && dv.norm() < 1e-9,
+                "t {}: {dp} {dv}",
+                row.t
+            );
+            checked += 1;
+        }
+        // Assetto identita' (corpo = ECEF): +x corpo in ENU = colonna x di R^T.
+        let q = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
+            row.est_q_w,
+            row.est_q_x,
+            row.est_q_y,
+            row.est_q_z,
+        ));
+        let b = sim_models::env::earth::enu_basis(28.5_f64.to_radians(), (-80.6_f64).to_radians());
+        let expected = b.transpose() * Vector3::x();
+        assert!((q * Vector3::x() - expected).norm() < 1e-12);
+        // IMU registrata: forza specifica nulla in caduta nel vuoto (+ bias e
+        // rumore piccoli), giroscopio ~ 0.
+        if row.imu_valid {
+            assert!(row.imu_t <= row.t && row.t - row.imu_t <= 0.012 + 1e-12);
+            assert!(Vector3::new(row.imu_ax, row.imu_ay, row.imu_az).norm() < 0.2);
+            assert!(Vector3::new(row.imu_gx, row.imu_gy, row.imu_gz).norm() < 1e-2);
+        }
+        if row.radar_valid {
+            assert!((row.radar_range - row.altitude).abs() < 100.0);
+        }
+    }
+    assert_eq!(checked, 20);
+}
+
+#[test]
+fn throttle_response_follows_ignition_delay_and_first_order_lag() {
+    // booster.toml: ignition_delay 0.2 s, throttle_tau 0.1 s, accensione a
+    // min_throttle 0.4. L'accensione avviene all'aggiornamento del tick 199
+    // (0.2 s di comando), poi level(k) = 1 - 0.6 exp(-(k - 199) dt / tau).
+    let mut fsw = ConstFsw(CommandFrame {
+        engine_on: true,
+        throttle: 1.0,
+        gimbal_pitch_rad: 0.0,
+        gimbal_yaw_rad: 0.0,
+    });
+    let r = run(
+        scenario(|s| {
+            s.duration_s = 1.0;
+            s.initial.prop_mass_kg = 5000.0;
+        }),
+        &mut fsw,
+    );
+    // L'ultima riga (t = duration_s, Timeout) registra gli attuatori dopo
+    // l'ultimo aggiornamento, quello del tick 999.
+    for row in &r.telemetry.rows {
+        assert_eq!(row.throttle, 1.0);
+        let k = (row.t * 1000.0).round().min(999.0);
+        if k < 199.0 {
+            assert_eq!((row.throttle_act, row.thrust), (0.0, 0.0), "t {}", row.t);
+        } else {
+            let exact = 1.0 - 0.6 * (-(k - 199.0) * 1e-3 / 0.1).exp();
+            assert!(
+                (row.throttle_act - exact).abs() < 1e-9,
+                "t {}: {} vs {exact}",
+                row.t,
+                row.throttle_act
+            );
+            // Nel vuoto spinta = manetta * spinta nel vuoto.
+            assert!((row.thrust - row.throttle_act * 914e3).abs() < 1e-6 * 914e3);
+        }
     }
 }

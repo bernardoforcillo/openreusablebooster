@@ -1060,15 +1060,13 @@ name = "sim-core"
 version = "0.1.0"
 dependencies = [
  "approx 0.7.0",
- "arrow",
  "msgs",
  "nalgebra",
- "parquet",
  "rand",
  "rand_chacha",
  "serde",
  "sim-models",
- "tempfile",
+ "telemetry",
  "toml",
 ]
 
@@ -1094,6 +1092,7 @@ dependencies = [
  "msgs",
  "sim-core",
  "sim-models",
+ "telemetry",
  "tempfile",
 ]
 
@@ -1147,6 +1146,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "telemetry"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "parquet",
+ "tempfile",
 ]
 
 [[package]]

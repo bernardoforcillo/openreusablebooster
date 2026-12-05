@@ -7,11 +7,11 @@
 use clap::{Parser, Subcommand};
 use sim_core::scenario::Scenario;
 use sim_core::sim::{RunResult, Simulation};
-use sim_core::telemetry_parquet::write_parquet;
 use sim_models::vehicle::VehicleConfig;
 use sim_runner::fsw_stubs::FswChoice;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use telemetry::write_parquet;
 
 #[derive(Debug, Parser)]
 #[command(name = "sim-runner", version, about = "Simulatore 6DOF di un booster")]

@@ -2,12 +2,14 @@
 
 use sim_core::scenario::Scenario;
 use sim_core::sim::{EndReason, Simulation};
-use sim_core::telemetry::{Telemetry, TelemetryRow};
-use sim_core::telemetry_parquet::{TelemetryError, read_parquet, write_parquet};
 use sim_models::vehicle::VehicleConfig;
 use sim_runner::fsw_stubs::NullFsw;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use telemetry::{
+    SCHEMA_VERSION, Telemetry, TelemetryError, TelemetryRow, column_names, read_parquet,
+    schema_version, write_parquet,
+};
 
 fn repo(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -98,8 +100,9 @@ fn parquet_columns_are_named_like_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cols.parquet");
     write_parquet(&Telemetry::default(), &path).unwrap();
-    let names = sim_core::telemetry_parquet::column_names(&path).unwrap();
+    let names = column_names(&path).unwrap();
     assert_eq!(names, TelemetryRow::COLUMNS.map(String::from).to_vec());
+    assert_eq!(schema_version(&path).unwrap(), Some(SCHEMA_VERSION));
 }
 
 #[test]
@@ -172,10 +175,29 @@ fn cli_seed_overrides_scenario_seed() {
     assert!(out_default.contains("seme: 42"), "{out_default}");
     assert!(out_same.contains("seme: 42"), "{out_same}");
     assert!(out_other.contains("seme: 43"), "{out_other}");
-    // Il FSW nullo non usa i sensori: la telemetria non dipende dal seme.
-    // Il seme deve comunque essere accettato e produrre file identici.
     assert_eq!(default, same);
-    assert_eq!(default, other);
+    // Il FSW nullo non usa i sensori: lo stato vero non dipende dal seme,
+    // le letture dei sensori registrate si'.
+    let (a, b) = (
+        read_parquet(&dir.path().join("a.parquet")).unwrap(),
+        read_parquet(&dir.path().join("c.parquet")).unwrap(),
+    );
+    assert_ne!(default, other);
+    assert_eq!(a.rows.len(), b.rows.len());
+    let sensor_col =
+        |n: &str| n.starts_with("imu_") || n.starts_with("gnss_") || n.starts_with("radar_");
+    let mut sensors_differ = false;
+    for (x, y) in a.rows.iter().zip(&b.rows) {
+        for (c, name) in TelemetryRow::COLUMNS.iter().enumerate() {
+            let (vx, vy) = (x.values()[c], y.values()[c]);
+            if sensor_col(name) {
+                sensors_differ |= vx.to_bits() != vy.to_bits();
+            } else {
+                assert_eq!(vx.to_bits(), vy.to_bits(), "colonna {name}");
+            }
+        }
+    }
+    assert!(sensors_differ);
 }
 
 #[test]
@@ -218,7 +240,15 @@ fn cli_full_burn_exhausts_propellant() {
     let t = read_parquet(&out).unwrap();
     let first = t.rows.first().unwrap();
     let last = t.rows.last().unwrap();
-    assert!(first.engine_on && first.throttle == 1.0 && first.thrust > 0.0);
+    assert!(first.engine_on && first.throttle == 1.0);
+    // Ritardo d'accensione del booster: 0.2 s senza spinta, poi accensione.
+    assert!(
+        t.rows
+            .iter()
+            .filter(|r| r.t < 0.195)
+            .all(|r| r.thrust == 0.0)
+    );
+    assert!(t.rows.iter().any(|r| r.thrust > 0.0));
     assert_eq!(last.prop_mass, 0.0);
     assert_eq!(last.thrust, 0.0);
     assert!(t.rows.iter().all(|r| r.prop_mass >= 0.0));

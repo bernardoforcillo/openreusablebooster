@@ -12,6 +12,12 @@ unsafe_code = "forbid"
 all = "warn"
 
 [workspace.dependencies]
+# Crate interni.
+msgs = { path = "crates/msgs" }
+sim-models = { path = "crates/sim-models" }
+sim-core = { path = "crates/sim-core" }
+telemetry = { path = "crates/telemetry", default-features = false }
+# Esterni.
 nalgebra = "0.35"
 approx = "0.7"
 serde = { version = "1", features = ["derive"] }
@@ -23,3 +29,13 @@ arrow = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+
+# I test integrano corse da decine di secondi simulati a 1 kHz: con opt-level 0
+# una caduta da 5 km richiede ~1 minuto. opt-level 1 sui crate della fisica
+# non cambia i risultati (Rust non riordina le operazioni in virgola mobile) e
+# li porta a pochi secondi; le dipendenze restano a opt-level 0 (build rapida).
+[profile.dev.package.sim-core]
+opt-level = 1
+
+[profile.dev.package.sim-models]
+opt-level = 1

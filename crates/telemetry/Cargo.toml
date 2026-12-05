@@ -1,0 +1,21 @@
+[package]
+name = "telemetry"
+version = "0.1.0"
+edition.workspace = true
+description = "Schema della telemetria delle corse e I/O Parquet, indipendente dal simulatore"
+
+[features]
+default = ["parquet"]
+# Lettura e scrittura Parquet. Il nucleo del simulatore usa solo i tipi e
+# non dipende da arrow/parquet.
+parquet = ["dep:arrow", "dep:parquet"]
+
+[dependencies]
+arrow = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

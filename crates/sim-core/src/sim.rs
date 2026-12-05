@@ -4,43 +4,55 @@
 //! - Integrazione in ECI (a t = 0 coincide con ECEF), RK4 a passo fisso
 //!   `1 / physics_hz`. Il tempo e' un contatore intero di tick: `t = tick / hz`,
 //!   mai una somma di float.
+//! - Modelli intercambiabili ([`SimModels`]): massa, motore, aerodinamica,
+//!   atmosfera, gravita', vento e sensori sono trait object. `Simulation::new`
+//!   costruisce i default da veicolo e scenario; `Simulation::with_models`
+//!   accetta modelli qualsiasi (es. un sensore avvolto da un iniettore di
+//!   guasti) senza modificare il loop.
 //! - Ordine dentro un tick `k`: (1) i sensori dovuti campionano la verita' al
-//!   tick `k`; (2) se dovuto, il FSW riceve i campioni accumulati dall'ultima
+//!   tick `k` e la misura entra nella coda del sensore; le misure la cui
+//!   latenza e' trascorsa (consegna al tick `misura + latenza`) passano al
+//!   FSW; (2) se dovuto, il FSW riceve le misure consegnate dall'ultima
 //!   chiamata e il suo comando (sanificato) resta costante fino alla chiamata
-//!   successiva (zero-order hold); (3) l'attuatore gimbal avanza di `dt`;
-//!   (4) se dovuta si registra la riga di telemetria; (5) passo RK4 `k -> k+1`.
+//!   successiva (zero-order hold); (3) gli attuatori (gimbal, manetta con
+//!   ritardo d'accensione) avanzano di `dt`; (4) se dovuta si registra la riga
+//!   di telemetria; (5) passo RK4 `k -> k+1`.
+//! - Ogni sensore ha il proprio `ChaCha8Rng` seminato `run_seed ^ seed_id` e
+//!   viene riportato allo stato d'accensione (`reset`) all'inizio di ogni corsa.
 //! - Asse corpo +x = muso; ugello in x = 0. Spinta lungo +x deflessa dal gimbal
 //!   (pitch attorno a y corpo, yaw attorno a z corpo), coppia `r_ugello × F`
 //!   con `r_ugello = (0 - cg_x, 0, 0)`.
 //! - Aerodinamica sulla velocita' relativa all'aria (Terra rotante + vento).
 //!   `aoa` = angolo tra +x corpo e la velocita' relativa: discesa di coda
 //!   (motore avanti) = 180 gradi. Forza assiale `-ca·q·S` lungo x, forza
-//!   normale `cn·q·S` opposta alla componente trasversale della velocita'
-//!   relativa, applicata in `xcp`. Sotto `MIN_AIRSPEED` nessuna forza.
+//!   normale `cn·q·S` (con `cn >= 0`) opposta alla componente trasversale
+//!   della velocita' relativa, applicata in `xcp`. Sotto `MIN_AIRSPEED`
+//!   nessuna forza.
 //! - Spinta e portata del motore sono costanti nel tick; gravita' e
-//!   aerodinamica sono rivalutate in ogni stadio RK4. Se nel tick il
-//!   propellente finirebbe, spinta e portata sono scalate cosi' che il
-//!   propellente arrivi esattamente a 0 a fine tick.
+//!   aerodinamica sono rivalutate in ogni stadio RK4 (il vento all'istante
+//!   d'inizio tick). Se nel tick il propellente finirebbe, spinta e portata
+//!   sono scalate cosi' che il propellente arrivi esattamente a 0 a fine tick.
+//! - Suolo: la corsa finisce al primo passaggio della quota da > 0 a <= 0,
+//!   con lo stato interpolato a quota 0. `Scenario::validate` impone
+//!   `initial.alt_m > 0`; uno stato iniziale a quota <= 0 (solo per
+//!   arrotondamento) e' contatto immediato a t = 0.
 
 use crate::dynamics::{Loads, derivatives};
 use crate::integrator::rk4_step;
 use crate::scenario::{Scenario, ScenarioError};
 use crate::state::RigidBodyState;
 use crate::telemetry::{Telemetry, TelemetryRow};
-use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, SensorFrame, TimeNs};
-use nalgebra::{Matrix3, Rotation3, Unit, UnitQuaternion, Vector3};
+use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs};
+use nalgebra::{Matrix3, Quaternion, Rotation3, Unit, UnitQuaternion, Vector3};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sim_models::env::earth::{
     OMEGA_EARTH, RE, eci_to_ecef, enu_basis, geodetic_to_ecef, geometric_to_geopotential,
 };
-use sim_models::env::{Atmosphere, Gravity, PointMassJ2, UsStd1976};
-use sim_models::sensors::{
-    GNSS_SEED_ID, Gnss, IMU_SEED_ID, Imu, RADAR_SEED_ID, RadarAltimeter, Sensor, Truth,
-};
-use sim_models::vehicle::{
-    Aero, ConfigError, Engine, LinearEngine, MassModel, MassProps, TableAero, VehicleConfig,
-};
+use sim_models::env::{Atmosphere, ConstantWind, Gravity, PointMassJ2, UsStd1976, Vacuum, Wind};
+use sim_models::sensors::{SensorModel, Truth};
+use sim_models::vehicle::{Aero, ConfigError, Engine, MassProperties, MassProps, VehicleConfig};
+use std::collections::VecDeque;
 use std::fmt;
 
 /// Velocita' relativa all'aria sotto cui le forze aerodinamiche sono nulle, m/s.
@@ -52,6 +64,9 @@ pub enum SimError {
     InvalidVehicle(ConfigError),
     /// Una frequenza (FSW, telemetria o sensore) non divide `physics_hz`.
     InvalidRate(String),
+    /// Un modello dichiara parametri inutilizzabili (es. latenza non finita,
+    /// `seed_id` ripetuto tra due sensori).
+    InvalidModel(String),
 }
 
 impl fmt::Display for SimError {
@@ -60,6 +75,7 @@ impl fmt::Display for SimError {
             Self::InvalidScenario(e) => write!(f, "{e}"),
             Self::InvalidVehicle(e) => write!(f, "{e}"),
             Self::InvalidRate(s) => write!(f, "frequenza non valida: {s}"),
+            Self::InvalidModel(s) => write!(f, "modello non valido: {s}"),
         }
     }
 }
@@ -110,7 +126,7 @@ pub struct AeroLoads {
 /// Restituisce zero (anche Mach e aoa) se `|v_rel_b| < MIN_AIRSPEED` o non e'
 /// finita.
 pub fn aero_loads(
-    aero: &impl Aero,
+    aero: &dyn Aero,
     v_rel_b: &Vector3<f64>,
     density: f64,
     speed_of_sound: f64,
@@ -223,8 +239,68 @@ fn ticks_per(physics_hz: u32, rate: f64, name: &str) -> Result<u64, SimError> {
     Ok(u64::from(physics_hz / rate as u32))
 }
 
+/// Latenza in tick fisici, arrotondata al tick piu' vicino.
+fn latency_ticks(physics_hz: u32, latency_s: f64, name: &str) -> Result<u64, SimError> {
+    let ticks = latency_s * f64::from(physics_hz);
+    if !(latency_s.is_finite() && latency_s >= 0.0 && ticks <= 1e9) {
+        return Err(SimError::InvalidModel(format!(
+            "{name}: latency_s = {latency_s} deve essere finita, >= 0 e sotto 1e9 tick"
+        )));
+    }
+    Ok(ticks.round() as u64)
+}
+
 fn ns_at(tick: u64, hz: u64) -> TimeNs {
     TimeNs((u128::from(tick) * 1_000_000_000 / u128::from(hz)) as u64)
+}
+
+/// Copia in `dst` i campi presenti in `src` (la misura piu' recente vince).
+fn merge(dst: &mut SensorFrame, src: &SensorFrame) {
+    if src.imu.is_some() {
+        dst.imu = src.imu;
+    }
+    if src.gnss.is_some() {
+        dst.gnss = src.gnss;
+    }
+    if src.radar.is_some() {
+        dst.radar = src.radar;
+    }
+}
+
+/// Modelli fisici e sensori usati dal loop, dietro trait: sostituirli o
+/// decorarli (es. guasti iniettati) non richiede modifiche al nucleo.
+pub struct SimModels {
+    pub mass: Box<dyn MassProperties>,
+    pub engine: Box<dyn Engine>,
+    pub aero: Box<dyn Aero>,
+    pub atmosphere: Box<dyn Atmosphere>,
+    pub gravity: Box<dyn Gravity>,
+    pub wind: Box<dyn Wind>,
+    /// Sensori di bordo. Frequenza, latenza e seme sono letti dal modello.
+    pub sensors: Vec<Box<dyn SensorModel>>,
+}
+
+impl SimModels {
+    /// Modelli di default: massa, motore, aerodinamica e sensori dal veicolo;
+    /// atmosfera US76 (vuoto se `env.atmosphere = false`), gravita' J2 e
+    /// vento costante dallo scenario.
+    pub fn from_config(vehicle: &VehicleConfig, scenario: &Scenario) -> Result<Self, SimError> {
+        let aero = vehicle.aero().map_err(SimError::InvalidVehicle)?;
+        let atmosphere: Box<dyn Atmosphere> = if scenario.env.atmosphere {
+            Box::new(UsStd1976)
+        } else {
+            Box::new(Vacuum)
+        };
+        Ok(Self {
+            mass: Box::new(vehicle.mass_model()),
+            engine: Box::new(vehicle.engine()),
+            aero: Box::new(aero),
+            atmosphere,
+            gravity: Box::new(PointMassJ2::EARTH),
+            wind: Box::new(ConstantWind(Vector3::from(scenario.env.wind_enu_mps))),
+            sensors: vehicle.sensor_models(),
+        })
+    }
 }
 
 /// Dati dell'aria in un punto.
@@ -254,40 +330,79 @@ struct Schedule {
     hz: u64,
     fsw: u64,
     telemetry: u64,
-    imu: u64,
-    gnss: u64,
-    radar: u64,
     end_tick: u64,
+}
+
+/// Cadenza e latenza di un sensore, in tick fisici.
+#[derive(Debug, Clone, Copy)]
+struct SensorSlot {
+    every: u64,
+    latency: u64,
+}
+
+/// Stato per-corsa di un sensore: generatore e misure in attesa di consegna.
+struct SensorRun {
+    rng: ChaCha8Rng,
+    slot: SensorSlot,
+    /// `(tick di consegna, misura)` in ordine di consegna.
+    queue: VecDeque<(u64, SensorFrame)>,
+}
+
+/// Tutto cio' che una riga registra oltre allo stato vero.
+#[derive(Clone, Copy)]
+struct LogCtx {
+    cmd: CommandFrame,
+    status: FswStatus,
+    invalid: u32,
+    throttle_act: f64,
+    gimbal_act: [f64; 2],
+    /// Ultima misura consegnata di ogni sensore.
+    sensors: SensorFrame,
+    estimate: Option<NavEstimate>,
 }
 
 /// Simulazione di un booster con un software di volo esterno.
 pub struct Simulation {
     vehicle: VehicleConfig,
     scenario: Scenario,
-    mass: MassModel,
-    engine: LinearEngine,
-    aero: TableAero,
-    gravity: PointMassJ2,
+    models: SimModels,
     sched: Schedule,
+    slots: Vec<SensorSlot>,
     pad_lat: f64,
     pad_lon: f64,
     /// Origine ENU (pad a quota 0), ECEF.
     pad_origin: Vector3<f64>,
     /// Colonne E, N, U del pad in ECEF.
     pad_enu: Matrix3<f64>,
+    /// Rotazione ECEF -> ENU del pad.
+    q_enu_ecef: UnitQuaternion<f64>,
 }
 
 impl Simulation {
-    /// Crea la simulazione.
+    /// Crea la simulazione con i modelli di default ([`SimModels::from_config`]).
     ///
     /// Errori: scenario non valido, veicolo non valido (inclusa inerzia a
     /// secco non positiva, che renderebbe singolare la dinamica) o una
-    /// frequenza (FSW, telemetria, IMU 100 Hz, GNSS 10 Hz, radar 20 Hz) che
-    /// non divide `physics_hz`.
+    /// frequenza (FSW, telemetria, sensori) che non divide `physics_hz`.
     pub fn new(vehicle: VehicleConfig, scenario: Scenario) -> Result<Self, SimError> {
         scenario.validate().map_err(SimError::InvalidScenario)?;
         vehicle.validate().map_err(SimError::InvalidVehicle)?;
-        let aero = vehicle.aero().map_err(SimError::InvalidVehicle)?;
+        let models = SimModels::from_config(&vehicle, &scenario)?;
+        Self::with_models(vehicle, scenario, models)
+    }
+
+    /// Crea la simulazione con modelli scelti dal chiamante. Il veicolo
+    /// fornisce geometria, inerzia a secco e attuatori (gimbal, manetta).
+    ///
+    /// Errori come [`Simulation::new`], piu' `InvalidModel` per latenze non
+    /// valide o `seed_id` ripetuti tra i sensori.
+    pub fn with_models(
+        vehicle: VehicleConfig,
+        scenario: Scenario,
+        models: SimModels,
+    ) -> Result<Self, SimError> {
+        scenario.validate().map_err(SimError::InvalidScenario)?;
+        vehicle.validate().map_err(SimError::InvalidVehicle)?;
         if vehicle.mass.dry_inertia.iter().any(|&i| i <= 0.0) {
             return Err(SimError::InvalidVehicle(ConfigError::Invalid(
                 "mass.dry_inertia: ogni componente deve essere > 0".into(),
@@ -305,23 +420,37 @@ impl Simulation {
             hz: u64::from(p),
             fsw: ticks_per(p, f64::from(r.fsw_hz), "fsw_hz")?,
             telemetry: ticks_per(p, f64::from(r.telemetry_hz), "telemetry_hz")?,
-            imu: ticks_per(p, Imu::RATE_HZ, "imu")?,
-            gnss: ticks_per(p, Gnss::RATE_HZ, "gnss")?,
-            radar: ticks_per(p, RadarAltimeter::RATE_HZ, "radar")?,
             end_tick,
         };
+        let mut slots = Vec::with_capacity(models.sensors.len());
+        let mut ids: Vec<u64> = Vec::with_capacity(models.sensors.len());
+        for m in &models.sensors {
+            let every = ticks_per(p, m.rate_hz(), m.name())?;
+            let latency = latency_ticks(p, m.latency_s(), m.name())?;
+            if ids.contains(&m.seed_id()) {
+                return Err(SimError::InvalidModel(format!(
+                    "{}: seed_id {:#x} gia' usato da un altro sensore",
+                    m.name(),
+                    m.seed_id()
+                )));
+            }
+            ids.push(m.seed_id());
+            slots.push(SensorSlot { every, latency });
+        }
         let pad_lat = scenario.pad_lat_deg.to_radians();
         let pad_lon = scenario.pad_lon_deg.to_radians();
+        let pad_enu = enu_basis(pad_lat, pad_lon);
         Ok(Self {
-            mass: vehicle.mass_model(),
-            engine: vehicle.engine(),
-            aero,
-            gravity: PointMassJ2::EARTH,
+            models,
             sched,
+            slots,
             pad_lat,
             pad_lon,
             pad_origin: geodetic_to_ecef(pad_lat, pad_lon, 0.0),
-            pad_enu: enu_basis(pad_lat, pad_lon),
+            pad_enu,
+            q_enu_ecef: UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(
+                pad_enu.transpose(),
+            )),
             vehicle,
             scenario,
         })
@@ -363,23 +492,19 @@ impl Simulation {
         }
     }
 
-    fn air(&self, s: &RigidBodyState) -> Air {
+    fn air(&self, s: &RigidBodyState, t: f64) -> Air {
         let r = s.pos_i.norm();
+        let alt = r - RE;
         let v_ground = s.vel_i - earth_rate().cross(&s.pos_i);
-        if !self.scenario.env.atmosphere {
-            return Air {
-                density: 0.0,
-                pressure: 0.0,
-                speed_of_sound: 0.0,
-                v_rel_i: v_ground,
-            };
-        }
-        let atm = UsStd1976.sample(geometric_to_geopotential(r - RE));
+        let atm = self
+            .models
+            .atmosphere
+            .sample(geometric_to_geopotential(alt));
         // Base ENU locale espressa in ECI: lat/lon calcolate dalla posizione
         // inerziale (la rotazione terrestre e' attorno a z).
         let lat = (s.pos_i.z / r).clamp(-1.0, 1.0).asin();
         let lon = s.pos_i.y.atan2(s.pos_i.x);
-        let wind_i = enu_basis(lat, lon) * Vector3::from(self.scenario.env.wind_enu_mps);
+        let wind_i = enu_basis(lat, lon) * self.models.wind.wind_enu(alt, t);
         Air {
             density: atm.density,
             pressure: atm.pressure,
@@ -399,7 +524,7 @@ impl Simulation {
             };
         }
         aero_loads(
-            &self.aero,
+            self.models.aero.as_ref(),
             &v_rel_b,
             air.density,
             air.speed_of_sound,
@@ -408,17 +533,21 @@ impl Simulation {
         )
     }
 
+    /// Carichi con la manetta reale `throttle` (0 = spento).
     fn forces(
         &self,
         s: &RigidBodyState,
-        cmd: &CommandFrame,
+        throttle: f64,
         gimbal: [f64; 2],
         mp: &MassProps,
         dt: f64,
+        t: f64,
     ) -> TickForces {
-        let air = self.air(s);
-        let throttle = if cmd.engine_on { cmd.throttle } else { 0.0 };
-        let out = self.engine.output(throttle, air.pressure, s.prop_mass);
+        let air = self.air(s, t);
+        let out = self
+            .models
+            .engine
+            .output(throttle, air.pressure, s.prop_mass);
         let (mut thrust, mut mdot) = (out.thrust.max(0.0), out.mdot.max(0.0));
         let prop = s.prop_mass.max(0.0);
         let exhausts = mdot > 0.0 && mdot * dt >= prop;
@@ -461,24 +590,23 @@ impl Simulation {
         (p, v)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn row(
-        &self,
-        t: f64,
-        s: &RigidBodyState,
-        cmd: &CommandFrame,
-        status: &FswStatus,
-        invalid: u32,
-        mach: f64,
-        thrust: f64,
-    ) -> TelemetryRow {
+    /// Stima del FSW (ECEF) nel frame della telemetria: posizione e
+    /// velocita' in ENU del pad, quaternione corpo -> ENU. Il quaternione
+    /// dichiarato non viene normalizzato.
+    fn estimate_enu(&self, e: &NavEstimate) -> (Vector3<f64>, Vector3<f64>, Quaternion<f64>) {
+        let tr = self.pad_enu.transpose();
+        let p = tr * (Vector3::from(e.pos_ecef) - self.pad_origin);
+        let v = tr * Vector3::from(e.vel_ecef);
+        let [w, x, y, z] = e.q_ecef_b;
+        let q = self.q_enu_ecef.into_inner() * Quaternion::new(w, x, y, z);
+        (p, v, q)
+    }
+
+    fn row(&self, t: f64, s: &RigidBodyState, ctx: &LogCtx, fz: &TickForces) -> TelemetryRow {
         let (p, v) = self.enu(t, s);
-        let q_enu_ecef = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(
-            self.pad_enu.transpose(),
-        ));
         let q_ecef_eci = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), -OMEGA_EARTH * t);
-        let q = (q_enu_ecef * q_ecef_eci * s.att_ib).into_inner();
-        TelemetryRow {
+        let q = (self.q_enu_ecef * q_ecef_eci * s.att_ib).into_inner();
+        let mut r = TelemetryRow {
             t,
             pos_e: p.x,
             pos_n: p.y,
@@ -494,53 +622,109 @@ impl Simulation {
             omega_y: s.omega_b.y,
             omega_z: s.omega_b.z,
             prop_mass: s.prop_mass,
-            throttle: cmd.throttle,
-            gimbal_pitch: cmd.gimbal_pitch_rad,
-            gimbal_yaw: cmd.gimbal_yaw_rad,
-            engine_on: cmd.engine_on,
-            mode: mode_index(status.mode),
-            fault_code: u32::from(status.fault_code),
-            invalid_cmd_count: invalid,
+            throttle: ctx.cmd.throttle,
+            gimbal_pitch: ctx.cmd.gimbal_pitch_rad,
+            gimbal_yaw: ctx.cmd.gimbal_yaw_rad,
+            engine_on: ctx.cmd.engine_on,
+            mode: mode_index(ctx.status.mode),
+            fault_code: u32::from(ctx.status.fault_code),
+            invalid_cmd_count: ctx.invalid,
             altitude: s.pos_i.norm() - RE,
-            mach,
-            thrust,
+            mach: fz.mach,
+            thrust: fz.thrust,
+            throttle_act: ctx.throttle_act,
+            gimbal_pitch_act: ctx.gimbal_act[0],
+            gimbal_yaw_act: ctx.gimbal_act[1],
+            ..TelemetryRow::default()
+        };
+        if let Some(i) = ctx.sensors.imu {
+            r.imu_valid = true;
+            r.imu_t = i.t.as_secs_f64();
+            [r.imu_ax, r.imu_ay, r.imu_az] = i.accel_b;
+            [r.imu_gx, r.imu_gy, r.imu_gz] = i.gyro_b;
         }
+        if let Some(g) = ctx.sensors.gnss {
+            r.gnss_valid = true;
+            r.gnss_t = g.t.as_secs_f64();
+            [r.gnss_px, r.gnss_py, r.gnss_pz] = g.pos_ecef;
+            [r.gnss_vx, r.gnss_vy, r.gnss_vz] = g.vel_ecef;
+        }
+        if let Some(a) = ctx.sensors.radar {
+            r.radar_valid = true;
+            r.radar_t = a.t.as_secs_f64();
+            r.radar_range = a.range_m;
+        }
+        if let Some(e) = &ctx.estimate {
+            let (p, v, q) = self.estimate_enu(e);
+            r.est_valid = true;
+            r.est_t = e.t.as_secs_f64();
+            (r.est_pos_e, r.est_pos_n, r.est_pos_u) = (p.x, p.y, p.z);
+            (r.est_vel_e, r.est_vel_n, r.est_vel_u) = (v.x, v.y, v.z);
+            (r.est_q_w, r.est_q_x, r.est_q_y, r.est_q_z) = (q.w, q.i, q.j, q.k);
+        }
+        r
     }
 
     /// Esegue la simulazione fino al contatto col suolo o a `duration_s`.
     ///
-    /// Ogni chiamata riparte dallo stato iniziale con generatori freschi:
-    /// due chiamate con lo stesso FSW producono risultati identici bit per bit.
+    /// Ogni chiamata riparte dallo stato iniziale con generatori freschi e
+    /// sensori riportati all'accensione: due chiamate con lo stesso FSW
+    /// producono risultati identici bit per bit.
     pub fn run(&mut self, fsw: &mut dyn FlightComputer) -> RunResult {
         let sc = self.sched;
         let hz_f = sc.hz as f64;
         let dt = 1.0 / hz_f;
         let seed = self.scenario.seed;
-        let mut rng_imu = ChaCha8Rng::seed_from_u64(seed ^ IMU_SEED_ID);
-        let mut rng_gnss = ChaCha8Rng::seed_from_u64(seed ^ GNSS_SEED_ID);
-        let mut rng_radar = ChaCha8Rng::seed_from_u64(seed ^ RADAR_SEED_ID);
-        let mut imu = Imu::new(&mut rng_imu);
-        let mut gnss = Gnss::new();
-        let mut radar = RadarAltimeter::new();
+        let mut sensors: Vec<SensorRun> = self
+            .models
+            .sensors
+            .iter_mut()
+            .zip(&self.slots)
+            .map(|(m, slot)| {
+                let mut rng = ChaCha8Rng::seed_from_u64(seed ^ m.seed_id());
+                m.reset(&mut rng);
+                SensorRun {
+                    rng,
+                    slot: *slot,
+                    queue: VecDeque::new(),
+                }
+            })
+            .collect();
         let mut gimbal = self.vehicle.gimbal();
+        let mut throttle = self.vehicle.throttle();
         let max_gimbal = gimbal.max_angle;
 
         let mut st = self.initial_state();
-        let mut cmd = CommandFrame::SAFE;
-        let mut invalid: u32 = 0;
-        let mut status = fsw.status();
+        let mut ctx = LogCtx {
+            cmd: CommandFrame::SAFE,
+            status: fsw.status(),
+            invalid: 0,
+            throttle_act: throttle.level(),
+            gimbal_act: gimbal.angle(),
+            sensors: SensorFrame::default(),
+            estimate: fsw.estimate(),
+        };
         let mut pending = SensorFrame::default();
         let mut rows = Vec::new();
         let mut tick: u64 = 0;
 
+        // Partenza gia' a quota <= 0 (possibile solo per arrotondamento:
+        // `Scenario::validate` impone alt_m > 0): contatto immediato a t = 0,
+        // mai volo sotto il terreno.
+        if st.pos_i.norm() - RE <= 0.0 {
+            let mp = self.models.mass.properties(st.prop_mass);
+            let fz = self.forces(&st, 0.0, gimbal.angle(), &mp, dt, 0.0);
+            return self.contact(0.0, &st, &ctx, &fz, rows);
+        }
+
         loop {
             let t = tick as f64 / hz_f;
-            let mp = self.mass.properties(st.prop_mass);
+            let mp = self.models.mass.properties(st.prop_mass);
 
             if tick >= sc.end_tick {
                 if tick.is_multiple_of(sc.telemetry) {
-                    let fz = self.forces(&st, &cmd, gimbal.angle(), &mp, dt);
-                    rows.push(self.row(t, &st, &cmd, &status, invalid, fz.mach, fz.thrust));
+                    let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
+                    rows.push(self.row(t, &st, &ctx, &fz));
                 }
                 return RunResult {
                     telemetry: Telemetry { rows },
@@ -549,23 +733,24 @@ impl Simulation {
                 };
             }
 
-            // (1) Sensori: verita' con i carichi del comando in vigore.
-            let fz = self.forces(&st, &cmd, gimbal.angle(), &mp, dt);
+            // (1) Sensori: verita' con i carichi degli attuatori in vigore;
+            // misura in coda, consegna al FSW dopo la latenza.
+            let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
             let truth = self.truth(t, &st, fz.nongrav_b / mp.mass);
-            if tick.is_multiple_of(sc.imu)
-                && let Some(x) = imu.sample(&truth, &mut rng_imu)
-            {
-                pending.imu = Some(x);
-            }
-            if tick.is_multiple_of(sc.gnss)
-                && let Some(x) = gnss.sample(&truth, &mut rng_gnss)
-            {
-                pending.gnss = Some(x);
-            }
-            if tick.is_multiple_of(sc.radar)
-                && let Some(x) = radar.sample(&truth, &mut rng_radar)
-            {
-                pending.radar = Some(x);
+            for (m, run) in self.models.sensors.iter_mut().zip(&mut sensors) {
+                if tick.is_multiple_of(run.slot.every) {
+                    let mut f = SensorFrame::default();
+                    m.sample_into(&truth, &mut run.rng, &mut f);
+                    run.queue.push_back((tick + run.slot.latency, f));
+                }
+                while let Some(&(due, f)) = run.queue.front() {
+                    if due > tick {
+                        break;
+                    }
+                    run.queue.pop_front();
+                    merge(&mut pending, &f);
+                    merge(&mut ctx.sensors, &f);
+                }
             }
 
             // (2) FSW con zero-order hold.
@@ -573,27 +758,30 @@ impl Simulation {
                 let raw = fsw.step(ns_at(tick, sc.hz), &pending);
                 pending = SensorFrame::default();
                 let (c, n) = sanitize_command(&raw, max_gimbal);
-                cmd = c;
-                invalid = invalid.saturating_add(n);
-                status = fsw.status();
+                ctx.cmd = c;
+                ctx.invalid = ctx.invalid.saturating_add(n);
+                ctx.status = fsw.status();
+                ctx.estimate = fsw.estimate();
             }
 
-            // (3) Gimbal e carichi del passo.
-            let angles = gimbal.update([cmd.gimbal_pitch_rad, cmd.gimbal_yaw_rad], dt);
-            let fz = self.forces(&st, &cmd, angles, &mp, dt);
+            // (3) Attuatori e carichi del passo.
+            let cmd = ctx.cmd;
+            ctx.gimbal_act = gimbal.update([cmd.gimbal_pitch_rad, cmd.gimbal_yaw_rad], dt);
+            ctx.throttle_act = throttle.update(cmd.engine_on, cmd.throttle, dt);
+            let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
 
             // (4) Telemetria.
             if tick.is_multiple_of(sc.telemetry) {
-                rows.push(self.row(t, &st, &cmd, &status, invalid, fz.mach, fz.thrust));
+                rows.push(self.row(t, &st, &ctx, &fz));
             }
 
             // (5) Passo RK4.
             let mut next = rk4_step(&st, dt, |s| {
-                let air = self.air(s);
+                let air = self.air(s, t);
                 let a = self.aero_at(s, &air, mp.cg_x);
                 let force_b = fz.thrust_f_b + a.force_b;
-                let force_i =
-                    s.att_ib.transform_vector(&force_b) + self.gravity.accel_i(&s.pos_i) * mp.mass;
+                let force_i = s.att_ib.transform_vector(&force_b)
+                    + self.models.gravity.accel_i(&s.pos_i) * mp.mass;
                 let loads = Loads {
                     force_i,
                     torque_b: fz.thrust_t_b + a.torque_b,
@@ -614,39 +802,50 @@ impl Simulation {
                 let f = a0 / (a0 - a1);
                 let td_state = lerp_state(&st, &next, f);
                 let t_td = t + f * dt;
-                let mp_td = self.mass.properties(td_state.prop_mass);
-                let fz_td = self.forces(&td_state, &cmd, angles, &mp_td, dt);
-                let row = self.row(
-                    t_td,
+                let mp_td = self.models.mass.properties(td_state.prop_mass);
+                let fz_td = self.forces(
                     &td_state,
-                    &cmd,
-                    &status,
-                    invalid,
-                    fz_td.mach,
-                    fz_td.thrust,
+                    ctx.throttle_act,
+                    ctx.gimbal_act,
+                    &mp_td,
+                    dt,
+                    t_td,
                 );
-                let (p, v) = self.enu(t_td, &td_state);
-                let up = td_state.pos_i.normalize();
-                let nose = td_state.att_ib.transform_vector(&Vector3::x());
-                let tilt = nose.dot(&up).clamp(-1.0, 1.0).acos().to_degrees();
-                let touchdown = TouchdownState {
-                    t: t_td,
-                    vel_enu: v,
-                    tilt_deg: tilt,
-                    horiz_offset_m: p.x.hypot(p.y),
-                    prop_mass: td_state.prop_mass,
-                    alt: row.altitude,
-                };
-                rows.push(row);
-                return RunResult {
-                    telemetry: Telemetry { rows },
-                    end: EndReason::GroundContact,
-                    touchdown: Some(touchdown),
-                };
+                return self.contact(t_td, &td_state, &ctx, &fz_td, rows);
             }
 
             st = next;
             tick += 1;
+        }
+    }
+
+    /// Chiude la corsa al contatto col suolo nello stato `td` all'istante `t`.
+    fn contact(
+        &self,
+        t: f64,
+        td: &RigidBodyState,
+        ctx: &LogCtx,
+        fz: &TickForces,
+        mut rows: Vec<TelemetryRow>,
+    ) -> RunResult {
+        let row = self.row(t, td, ctx, fz);
+        let (p, v) = self.enu(t, td);
+        let up = td.pos_i.normalize();
+        let nose = td.att_ib.transform_vector(&Vector3::x());
+        let tilt = nose.dot(&up).clamp(-1.0, 1.0).acos().to_degrees();
+        let touchdown = TouchdownState {
+            t,
+            vel_enu: v,
+            tilt_deg: tilt,
+            horiz_offset_m: p.x.hypot(p.y),
+            prop_mass: td.prop_mass,
+            alt: row.altitude,
+        };
+        rows.push(row);
+        RunResult {
+            telemetry: Telemetry { rows },
+            end: EndReason::GroundContact,
+            touchdown: Some(touchdown),
         }
     }
 }
@@ -745,6 +944,50 @@ mod tests {
         assert_eq!(
             ns_at(1_000_000_000_000, 1000),
             TimeNs(1_000_000_000_000_000_000)
+        );
+    }
+
+    #[test]
+    fn latency_rounds_to_ticks_and_rejects_bad_values() {
+        assert_eq!(latency_ticks(1000, 0.0, "x").unwrap(), 0);
+        assert_eq!(latency_ticks(1000, 0.002, "x").unwrap(), 2);
+        assert_eq!(latency_ticks(1000, 0.0504, "x").unwrap(), 50);
+        for bad in [-1e-3, f64::NAN, f64::INFINITY, 1e10] {
+            assert!(matches!(
+                latency_ticks(1000, bad, "x"),
+                Err(SimError::InvalidModel(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn merge_keeps_latest_present_fields() {
+        let imu = |t| msgs::ImuSample {
+            t: TimeNs(t),
+            accel_b: [0.0; 3],
+            gyro_b: [0.0; 3],
+        };
+        let mut dst = SensorFrame {
+            imu: Some(imu(1)),
+            ..SensorFrame::default()
+        };
+        merge(&mut dst, &SensorFrame::default());
+        assert_eq!(dst.imu, Some(imu(1)));
+        let radar = msgs::RadarAltSample {
+            t: TimeNs(3),
+            range_m: 5.0,
+        };
+        merge(
+            &mut dst,
+            &SensorFrame {
+                imu: Some(imu(2)),
+                radar: Some(radar),
+                ..SensorFrame::default()
+            },
+        );
+        assert_eq!(
+            (dst.imu, dst.gnss, dst.radar),
+            (Some(imu(2)), None, Some(radar))
         );
     }
 }
