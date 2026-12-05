@@ -4,6 +4,8 @@ use super::aero::TableAero;
 use super::engine::LinearEngine;
 use super::gimbal::GimbalActuator;
 use super::mass::MassModel;
+use super::throttle::ThrottleActuator;
+use crate::sensors::{Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, RadarConfig, SensorModel};
 use nalgebra::{Matrix3, Vector3};
 use serde::Deserialize;
 use std::fmt;
@@ -53,6 +55,12 @@ pub struct EngineConfig {
     pub exit_area: f64,
     pub min_throttle: f64,
     pub max_throttle: f64,
+    /// Costante di tempo del primo ordine della manetta, s (0 = istantanea).
+    #[serde(default)]
+    pub throttle_tau: f64,
+    /// Ritardo tra comando di accensione e spinta, s.
+    #[serde(default)]
+    pub ignition_delay: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +79,16 @@ pub struct AeroConfig {
     pub xcp: Vec<Vec<f64>>,
 }
 
+/// Sensori di bordo (sezione `[sensors]`, opzionale: i campi mancanti
+/// prendono i valori di default dei modelli).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SensorsConfig {
+    pub imu: ImuConfig,
+    pub gnss: GnssConfig,
+    pub radar: RadarConfig,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct VehicleConfig {
     pub geometry: GeometryConfig,
@@ -78,6 +96,8 @@ pub struct VehicleConfig {
     pub engine: EngineConfig,
     pub gimbal: GimbalConfig,
     pub aero: AeroConfig,
+    #[serde(default)]
+    pub sensors: SensorsConfig,
 }
 
 impl VehicleConfig {
@@ -116,6 +136,23 @@ impl VehicleConfig {
             g.max_rate_deg_s.to_radians(),
             g.tau,
         )
+    }
+
+    /// Dinamica di risposta del motore; parte dalla manetta minima.
+    pub fn throttle(&self) -> ThrottleActuator {
+        let e = &self.engine;
+        ThrottleActuator::new(e.throttle_tau, e.ignition_delay, e.min_throttle)
+    }
+
+    /// Sensori di bordo di default (IMU, GNSS, radar) dalla sezione
+    /// `[sensors]`. Il bias dell'IMU viene estratto a ogni `reset`.
+    pub fn sensor_models(&self) -> Vec<Box<dyn SensorModel>> {
+        let s = &self.sensors;
+        vec![
+            Box::new(Imu::from_config(s.imu.clone())),
+            Box::new(Gnss::from_config(s.gnss.clone())),
+            Box::new(RadarAltimeter::from_config(s.radar.clone())),
+        ]
     }
 
     pub fn aero(&self) -> Result<TableAero, ConfigError> {
@@ -193,6 +230,12 @@ impl VehicleConfig {
         nonneg("gimbal.max_angle_deg", gi.max_angle_deg)?;
         nonneg("gimbal.max_rate_deg_s", gi.max_rate_deg_s)?;
         nonneg("gimbal.tau", gi.tau)?;
+        nonneg("engine.throttle_tau", e.throttle_tau)?;
+        nonneg("engine.ignition_delay", e.ignition_delay)?;
+        let s = &self.sensors;
+        s.imu.validate().map_err(ConfigError::Invalid)?;
+        s.gnss.validate().map_err(ConfigError::Invalid)?;
+        s.radar.validate().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 }
@@ -220,6 +263,35 @@ mod tests {
         assert!((k.ca - 0.30).abs() < 1e-9 && k.cn == 0.0);
         assert_eq!(c.mass_model().properties(0.0).mass, 22200.0);
         assert_eq!(c.engine().min_throttle, 0.40);
+        assert_eq!((c.engine.throttle_tau, c.engine.ignition_delay), (0.1, 0.2));
+        let t = c.throttle();
+        assert_eq!((t.tau, t.ignition_delay, t.start_level), (0.1, 0.2, 0.40));
+        let s = c.sensor_models();
+        let names: Vec<_> = s.iter().map(|m| m.name()).collect();
+        assert_eq!(names, ["imu", "gnss", "radar"]);
+        let rates: Vec<_> = s.iter().map(|m| m.rate_hz()).collect();
+        assert_eq!(rates, [100.0, 10.0, 20.0]);
+        let lat: Vec<_> = s.iter().map(|m| m.latency_s()).collect();
+        assert_eq!(lat, [0.002, 0.05, 0.01]);
+    }
+
+    #[test]
+    fn sensors_and_engine_dynamics_are_optional() {
+        // Un veicolo senza [sensors] ne' dinamica del motore usa i default
+        // dei modelli e un motore a risposta istantanea.
+        let mut t = booster_text();
+        let (a, b) = (t.find("[sensors.imu]").unwrap(), t.find("[aero]").unwrap());
+        t.replace_range(a..b, "");
+        for line in ["throttle_tau = 0.1", "ignition_delay = 0.2"] {
+            let i = t.find(line).unwrap();
+            let j = i + t[i..].find('\n').unwrap();
+            t.replace_range(i..=j, "");
+        }
+        let c: VehicleConfig = t.parse().unwrap();
+        assert_eq!((c.engine.throttle_tau, c.engine.ignition_delay), (0.0, 0.0));
+        assert_eq!(c.sensors.imu, ImuConfig::default());
+        assert_eq!(c.sensors.gnss, GnssConfig::default());
+        assert_eq!(c.sensors.radar, RadarConfig::default());
     }
 
     fn booster_text() -> String {
@@ -234,6 +306,14 @@ mod tests {
             ("max_angle_deg = 5.0", "max_angle_deg = -5.0"),
             ("max_rate_deg_s = 20.0", "max_rate_deg_s = -1.0"),
             ("tank_radius = 1.83", "tank_radius = 0.0"),
+            // Convenzione aero: cn >= 0 e griglia aoa esattamente [0, 180].
+            ("1.2410, 0.6005, 0.0000]", "1.2410, -0.6005, 0.0000]"),
+            ("aoa_deg = [0, 15,", "aoa_deg = [5, 15,"),
+            ("throttle_tau = 0.1", "throttle_tau = -0.1"),
+            ("ignition_delay = 0.2", "ignition_delay = nan"),
+            ("gyro_bias_rw = 1e-6", "gyro_bias_rw = -1e-6"),
+            ("latency_s = 0.05", "latency_s = inf"),
+            ("rate_hz = 20.0", "rate_hz = 0.0"),
         ];
         for (from, to) in cases {
             assert!(t.contains(from), "manca {from}");

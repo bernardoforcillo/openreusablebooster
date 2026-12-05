@@ -25,6 +25,17 @@ pub struct MassProps {
     pub inertia_b: Matrix3<f64>,
 }
 
+/// Massa, baricentro e inerzia in funzione del propellente residuo.
+pub trait MassProperties {
+    fn properties(&self, prop_mass: f64) -> MassProps;
+}
+
+impl MassProperties for MassModel {
+    fn properties(&self, prop_mass: f64) -> MassProps {
+        MassModel::properties(self, prop_mass)
+    }
+}
+
 impl MassModel {
     pub fn properties(&self, prop_mass: f64) -> MassProps {
         let mp = prop_mass.max(0.0);

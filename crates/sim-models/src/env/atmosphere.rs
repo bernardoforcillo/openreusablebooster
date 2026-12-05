@@ -7,6 +7,7 @@
 //! (= 86 km geometrici); fuori range la quota e' saturata ai bordi, quindi i
 //! valori restano finiti anche a quota negativa o sopra 86 km.
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtmoSample {
     pub density: f64,
     pub pressure: f64,
@@ -19,7 +20,24 @@ pub trait Atmosphere {
     fn sample(&self, geopotential_alt_m: f64) -> AtmoSample;
 }
 
+#[derive(Debug, Clone, Copy, Default)]
 pub struct UsStd1976;
+
+/// Vuoto: densita', pressione e velocita' del suono nulle (nessuna forza
+/// aerodinamica, motore senza contropressione).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Vacuum;
+
+impl Atmosphere for Vacuum {
+    fn sample(&self, _geopotential_alt_m: f64) -> AtmoSample {
+        AtmoSample {
+            density: 0.0,
+            pressure: 0.0,
+            temperature: 0.0,
+            speed_of_sound: 0.0,
+        }
+    }
+}
 
 const G0: f64 = 9.80665;
 const R_AIR: f64 = 287.05287;
@@ -84,6 +102,14 @@ impl Atmosphere for UsStd1976 {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn vacuum_is_empty() {
+        for h in [-1.0, 0.0, 5000.0] {
+            let a = Vacuum.sample(h);
+            assert_eq!((a.density, a.pressure, a.speed_of_sound), (0.0, 0.0, 0.0));
+        }
+    }
 
     #[test]
     fn atmosphere_sea_level() {

@@ -5,9 +5,11 @@ pub mod config;
 pub mod engine;
 pub mod gimbal;
 pub mod mass;
+pub mod throttle;
 
 pub use aero::{Aero, AeroCoeffs, TableAero};
-pub use config::{ConfigError, VehicleConfig};
+pub use config::{ConfigError, SensorsConfig, VehicleConfig};
 pub use engine::{Engine, EngineOutput, LinearEngine};
 pub use gimbal::GimbalActuator;
-pub use mass::{MassModel, MassProps};
+pub use mass::{MassModel, MassProperties, MassProps};
+pub use throttle::ThrottleActuator;

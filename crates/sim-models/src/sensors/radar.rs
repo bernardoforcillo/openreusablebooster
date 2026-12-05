@@ -1,11 +1,18 @@
 //! Radar altimetro: distanza verticale dal suolo, 20 Hz, portata 5000 m.
 
-use super::{Sensor, Truth, gauss};
-use msgs::{RadarAltSample, TimeNs};
+use super::{RADAR_SEED_ID, Sensor, SensorModel, Truth, check_nonneg, check_rate, gauss};
+use msgs::{RadarAltSample, SensorFrame, TimeNs};
 use rand_chacha::ChaCha8Rng;
+use serde::Deserialize;
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RadarAltimeter {
+/// Parametri del radar (sezione `[sensors.radar]` del veicolo, opzionali).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RadarConfig {
+    /// Frequenza di misura, Hz.
+    pub rate_hz: f64,
+    /// Latenza tra misura e consegna al FSW, s.
+    pub latency_s: f64,
     /// Rumore costante 1 sigma, m.
     pub noise_const: f64,
     /// Rumore proporzionale alla distanza (frazione), 1 sigma.
@@ -14,18 +21,47 @@ pub struct RadarAltimeter {
     pub max_range: f64,
 }
 
+impl Default for RadarConfig {
+    fn default() -> Self {
+        Self {
+            rate_hz: RadarAltimeter::RATE_HZ,
+            latency_s: RadarAltimeter::LATENCY_S,
+            noise_const: RadarAltimeter::NOISE_CONST,
+            noise_frac: RadarAltimeter::NOISE_FRAC,
+            max_range: RadarAltimeter::MAX_RANGE,
+        }
+    }
+}
+
+impl RadarConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        check_rate("sensors.radar.rate_hz", self.rate_hz)?;
+        check_nonneg("sensors.radar.latency_s", self.latency_s)?;
+        check_nonneg("sensors.radar.noise_const", self.noise_const)?;
+        check_nonneg("sensors.radar.noise_frac", self.noise_frac)?;
+        check_nonneg("sensors.radar.max_range", self.max_range)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadarAltimeter {
+    pub config: RadarConfig,
+}
+
 impl RadarAltimeter {
     pub const RATE_HZ: f64 = 20.0;
+    /// Latenza di consegna, s.
+    pub const LATENCY_S: f64 = 0.01;
     pub const NOISE_CONST: f64 = 0.5;
     pub const NOISE_FRAC: f64 = 0.005;
     pub const MAX_RANGE: f64 = 5000.0;
 
     pub fn new() -> Self {
-        Self {
-            noise_const: Self::NOISE_CONST,
-            noise_frac: Self::NOISE_FRAC,
-            max_range: Self::MAX_RANGE,
-        }
+        Self::from_config(RadarConfig::default())
+    }
+
+    pub fn from_config(config: RadarConfig) -> Self {
+        Self { config }
     }
 }
 
@@ -39,21 +75,43 @@ impl Sensor for RadarAltimeter {
     type Out = RadarAltSample;
 
     fn rate_hz(&self) -> f64 {
-        Self::RATE_HZ
+        self.config.rate_hz
     }
 
     /// La distanza e' la quota geometrica (terreno = sfera, fascio verticale).
     /// Sopra `max_range` restituisce `None` senza consumare numeri casuali.
     fn sample(&mut self, truth: &Truth, rng: &mut ChaCha8Rng) -> Option<RadarAltSample> {
+        let c = &self.config;
         let range = truth.altitude;
-        if range.is_nan() || range > self.max_range {
+        if range.is_nan() || range > c.max_range {
             return None;
         }
-        let sigma = self.noise_const + self.noise_frac * range.abs();
+        let sigma = c.noise_const + c.noise_frac * range.abs();
         Some(RadarAltSample {
             t: TimeNs::from_secs_f64(truth.t),
             range_m: range + gauss(rng, sigma),
         })
+    }
+}
+
+impl SensorModel for RadarAltimeter {
+    fn name(&self) -> &str {
+        "radar"
+    }
+    fn rate_hz(&self) -> f64 {
+        self.config.rate_hz
+    }
+    fn latency_s(&self) -> f64 {
+        self.config.latency_s
+    }
+    fn seed_id(&self) -> u64 {
+        RADAR_SEED_ID
+    }
+    fn reset(&mut self, _rng: &mut ChaCha8Rng) {}
+    fn sample_into(&mut self, truth: &Truth, rng: &mut ChaCha8Rng, out: &mut SensorFrame) {
+        if let Some(x) = self.sample(truth, rng) {
+            out.radar = Some(x);
+        }
     }
 }
 
@@ -67,7 +125,8 @@ mod tests {
     fn radar_out_of_range_is_none() {
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         let mut r = RadarAltimeter::new();
-        assert_eq!(r.rate_hz(), 20.0);
+        assert_eq!(Sensor::rate_hz(&r), 20.0);
+        assert_eq!(r.latency_s(), 0.01);
         assert!(r.sample(&truth(5000.1), &mut rng).is_none());
         assert!(r.sample(&truth(f64::NAN), &mut rng).is_none());
         assert!(r.sample(&truth(5000.0), &mut rng).is_some());

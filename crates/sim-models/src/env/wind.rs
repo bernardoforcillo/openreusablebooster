@@ -8,6 +8,7 @@ pub trait Wind {
 }
 
 /// Vento costante.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConstantWind(pub Vector3<f64>);
 
 impl Wind for ConstantWind {

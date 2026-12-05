@@ -5,19 +5,29 @@
 //! e' una costante diversa per ogni sensore: aggiungere un sensore non altera
 //! le sequenze casuali degli altri.
 //!
-//! La cadenza di campionamento e' decisa da chi chiama (il loop di
-//! simulazione chiama `sample` ogni `physics_hz / rate_hz` tick); `rate_hz`
-//! dichiara la frequenza nominale. `sample` puo' restituire `None` quando il
-//! sensore non ha una misura valida (es. radar fuori portata).
+//! Due interfacce:
+//! - [`Sensor`]: campionamento tipizzato (`Out` = il messaggio del sensore),
+//!   comodo nei test dei singoli modelli;
+//! - [`SensorModel`]: interfaccia object-safe usata dal loop di simulazione,
+//!   che tiene i sensori in un `Vec<Box<dyn SensorModel>>`. Il loop legge
+//!   frequenza (`rate_hz`), latenza (`latency_s`) e seme (`seed_id`) dal
+//!   modello, quindi un nuovo sensore, o un decoratore di guasto che ne
+//!   avvolge uno, non richiede modifiche al nucleo.
+//!
+//! La cadenza di campionamento e' decisa da chi chiama (il loop chiama il
+//! sensore ogni `physics_hz / rate_hz` tick e consegna la misura al FSW dopo
+//! `latency_s`, arrotondata al tick fisico). `sample` puo' restituire `None`
+//! quando il sensore non ha una misura valida (es. radar fuori portata).
 
 pub mod gnss;
 pub mod imu;
 pub mod radar;
 
-pub use gnss::Gnss;
-pub use imu::Imu;
-pub use radar::RadarAltimeter;
+pub use gnss::{Gnss, GnssConfig};
+pub use imu::{Imu, ImuConfig};
+pub use radar::{RadarAltimeter, RadarConfig};
 
+use msgs::SensorFrame;
 use nalgebra::{UnitQuaternion, Vector3};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
@@ -49,6 +59,42 @@ pub trait Sensor {
     type Out;
     fn rate_hz(&self) -> f64;
     fn sample(&mut self, truth: &Truth, rng: &mut ChaCha8Rng) -> Option<Self::Out>;
+}
+
+/// Sensore visto dal loop di simulazione (object-safe).
+pub trait SensorModel {
+    /// Nome per i messaggi d'errore.
+    fn name(&self) -> &str;
+    /// Frequenza di campionamento, Hz (deve dividere `physics_hz`).
+    fn rate_hz(&self) -> f64;
+    /// Ritardo tra l'istante di misura e la consegna al FSW, s.
+    fn latency_s(&self) -> f64;
+    /// ID del seme: il generatore del sensore e' `run_seed ^ seed_id`.
+    fn seed_id(&self) -> u64;
+    /// Riporta il sensore allo stato d'accensione (es. estrae il bias
+    /// iniziale) all'inizio di ogni corsa.
+    fn reset(&mut self, rng: &mut ChaCha8Rng);
+    /// Campiona la verita' e scrive la misura nel proprio campo di `out`;
+    /// lo lascia invariato se non c'e' misura.
+    fn sample_into(&mut self, truth: &Truth, rng: &mut ChaCha8Rng, out: &mut SensorFrame);
+}
+
+/// Controlla che un parametro di configurazione sia finito e `>= 0`.
+pub(crate) fn check_nonneg(name: &str, v: f64) -> Result<(), String> {
+    if v.is_finite() && v >= 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name}: deve essere finito e >= 0"))
+    }
+}
+
+/// Controlla che una frequenza sia finita e `> 0`.
+pub(crate) fn check_rate(name: &str, v: f64) -> Result<(), String> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name}: deve essere finito e > 0"))
+    }
 }
 
 /// Campione gaussiano N(0, sigma^2).
