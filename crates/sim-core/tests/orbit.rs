@@ -75,6 +75,7 @@ fn orbit_conserves_energy_with_j2() {
     let inertia = Matrix3::identity();
     let mut s = s0;
     let mut worst: f64 = 0.0;
+    let mut r_dev: f64 = 0.0;
     // Un periodo a dt = 1 s, controllando l'energia a ogni passo.
     for _ in 0..period.ceil() as u64 {
         s = rk4_step(&s, 1.0, |s| {
@@ -86,12 +87,12 @@ fn orbit_conserves_energy_with_j2() {
             derivatives(s, 1.0, &inertia, &loads)
         });
         worst = worst.max(((energy(&g, &s) - e0) / e0).abs());
+        r_dev = r_dev.max((s.pos_i.norm() - s0.pos_i.norm()).abs());
     }
     assert!(worst < 1e-9, "deriva relativa d'energia {worst:e}");
-    // J2 non e' trascurabile: l'orbita non resta circolare (sanity check che
-    // il termine sia attivo nel test).
-    let r_dev = (s.pos_i.norm() - s0.pos_i.norm()).abs();
-    assert!(r_dev > 100.0, "{r_dev}");
+    // J2 non e' trascurabile: durante l'orbita il raggio oscilla di km
+    // (sanity check che il termine sia attivo nel test).
+    assert!(r_dev > 1000.0, "{r_dev}");
 }
 
 #[test]
