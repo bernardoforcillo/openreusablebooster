@@ -5,6 +5,10 @@ edition.workspace = true
 
 [dependencies]
 msgs = { path = "../msgs" }
+nalgebra = { workspace = true }
+
+[dev-dependencies]
+approx = { workspace = true }
 
 [lints]
 workspace = true
