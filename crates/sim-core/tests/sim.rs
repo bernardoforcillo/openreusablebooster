@@ -700,3 +700,23 @@ fn engine_first_drop_recovers_from_initial_tilt() {
     assert!(tilt < 5.0, "tilt {tilt}");
     assert!(offset < 100.0, "offset {offset}");
 }
+
+#[test]
+fn start_at_or_below_ground_is_rejected() {
+    // Regola: initial.alt_m > 0. Prima alt_m = -1 cadeva attraverso il
+    // terreno fino al Timeout (-122.8 m dopo 5 s) e alt_m = 0 dava contatto
+    // solo per un arrotondamento favorevole.
+    for alt in [0.0, -0.0, -1.0, -1.0e4] {
+        let s = scenario(|s| s.initial.alt_m = alt);
+        assert!(s.validate().is_err(), "alt_m = {alt} accettato");
+        assert!(
+            matches!(
+                Simulation::new(vehicle(), s),
+                Err(SimError::InvalidScenario(_))
+            ),
+            "alt_m = {alt}"
+        );
+        let text = BASE.replace("alt_m = 1000.0", &format!("alt_m = {alt:?}"));
+        assert!(text.parse::<Scenario>().is_err(), "{alt}");
+    }
+}

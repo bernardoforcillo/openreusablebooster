@@ -27,7 +27,7 @@ impl std::error::Error for ScenarioError {}
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitialConfig {
-    /// Quota geometrica sopra la sfera di raggio RE, m.
+    /// Quota geometrica sopra la sfera di raggio RE, m. Deve essere > 0.
     pub alt_m: f64,
     /// Velocita' relativa al suolo in ENU locale al pad, m/s.
     pub vel_enu_mps: [f64; 3],
@@ -110,8 +110,15 @@ impl Scenario {
         }
         finite("pad_lon_deg", self.pad_lon_deg)?;
         let i = &self.initial;
-        if !(i.alt_m.is_finite() && i.alt_m > -1.0e5) {
-            return bad("initial.alt_m", "deve essere finito e > -1e5");
+        // Regola: si parte sempre sopra il terreno. Il contatto col suolo e'
+        // rilevato come passaggio da quota > 0 a <= 0, quindi una partenza a
+        // quota <= 0 non lo genererebbe mai e il veicolo attraverserebbe il
+        // terreno.
+        if !(i.alt_m.is_finite() && i.alt_m > 0.0) {
+            return bad(
+                "initial.alt_m",
+                "deve essere finito e > 0 (sopra il terreno)",
+            );
         }
         for v in i.vel_enu_mps.iter().chain(&i.omega_b) {
             finite("initial.vel_enu_mps/omega_b", *v)?;
