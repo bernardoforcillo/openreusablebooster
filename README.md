@@ -1,20 +1,102 @@
-# Space: simulatore booster
+# ORB — Open Reusable Booster
 
-Monorepo Rust per il simulatore di volo di un booster.
+**ORB is an open-source Rust platform for developing the flight software of reusable rocket boosters.** It pairs a deterministic 6-DOF flight simulator with a flight-software (GNC) stack, so landing algorithms can be written, stressed and validated on a virtual booster before they ever touch hardware.
 
-- `crates/msgs`: tipi di messaggio condivisi (`no_std`, nessuna dipendenza).
-- `crates/sim-models`: modelli fisici e dei componenti.
-- `crates/sim-core`: motore di simulazione.
-- `crates/sim-runner`: eseguibile che lancia le simulazioni.
-- `vehicles/`: definizioni dei veicoli.
-- `scenarios/`: scenari di simulazione.
+> **Status: early development.** The simulator foundation is in place (6-DOF dynamics, environment, vehicle, sensors, telemetry, CLI). The flight software (navigation, guidance, control, fault detection) and Monte Carlo campaigns are next. See the [roadmap](#roadmap).
 
-## Come verificare
+## Why
 
-Dalla radice del repository, in Git Bash:
+The hard part of a reusable booster is not the rocket. It is the software that brings it back: it has to light the engine at exactly the right moment, steer through the atmosphere and touch down at near-zero speed on a pad. ORB is a place to build that software in the open, with a simulator honest enough to break it.
+
+## Design principles
+
+- **The flight software never knows it is in a simulation.** It only receives sensor messages (IMU, GNSS, radar altimeter) and only sends actuator commands (engine on/off, throttle, gimbal). The same code is meant to run on a real flight computer.
+- **Embedded-ready.** The contract crate (`msgs`) and the flight software are `#![no_std]` and build for `aarch64-unknown-none`.
+- **Deterministic.** The same scenario, seed and build produce bit-identical telemetry, so a failure can be replayed exactly.
+- **Verified physics.** Each model is tested against analytic cases: free fall, the Tsiolkovsky rocket equation, conservation of angular momentum and the US Standard Atmosphere.
+- **Extensible.** Engines, aerodynamics, atmosphere, gravity, sensors and faults sit behind traits, so a new model can be added without touching the core.
+
+## What's in the simulator today
+
+| Area | Model |
+|---|---|
+| Dynamics | 6-DOF rigid body with variable mass, center of gravity and inertia; RK4 integration; quaternion attitude |
+| Earth | Rotating spherical Earth, point-mass + J2 gravity, ECI / ECEF / local ENU frames |
+| Atmosphere | US Standard Atmosphere 1976 (0–86 km), constant wind |
+| Propulsion | Throttleable engine with back-pressure losses, minimum throttle, gimbal with angle and rate limits and first-order lag |
+| Aerodynamics | Mach × angle-of-attack coefficient tables (0–180°, including engine-first descent) |
+| Sensors | IMU (noise + bias), GNSS, radar altimeter (range-limited), each with its own seeded RNG stream |
+| Loop | Multi-rate scheduler on integer ticks (physics 1 kHz, flight software 100 Hz), zero-order-hold commands, interpolated ground contact, guards against invalid commands |
+| Output | Columnar telemetry in Parquet (truth, commands, flight-software status) |
+
+The reference vehicle (`vehicles/booster.toml`) is a generic single-engine first stage, sized from public data for a Falcon 9–class booster. It is approximate and is not a replica of any real vehicle.
+
+## Quick start
+
+Requirements: [Rust](https://rustup.rs). The toolchain (1.98.1) and the `aarch64-unknown-none` target install automatically from `rust-toolchain.toml`.
+
+```bash
+git clone https://github.com/bernardoforcillo/openreusablebooster.git
+cd openreusablebooster
+
+# Run a 5 km unpowered drop through the atmosphere
+cargo run --release -p sim-runner -- run \
+  --vehicle vehicles/booster.toml \
+  --scenario scenarios/drop_5km.toml \
+  --out out/drop.parquet
+
+# Light the engine at full throttle until the propellant runs out
+cargo run --release -p sim-runner -- run \
+  --vehicle vehicles/booster.toml \
+  --scenario scenarios/full_burn.toml \
+  --fsw const:1.0 \
+  --out out/full_burn.parquet
+```
+
+Each run prints a summary (end reason, time, touchdown speed, tilt, horizontal offset, propellant left) and writes the full telemetry to Parquet, ready for Python, Polars or DuckDB:
+
+```python
+import polars as pl
+df = pl.read_parquet("out/drop.parquet")
+print(df.select("t", "altitude", "mach", "thrust", "prop_mass").tail())
+```
+
+Options: `--seed <u64>` overrides the scenario seed, and `--fsw null|const:<throttle>` picks a stand-in flight computer until the real flight software lands.
+
+## Repository layout
+
+```
+crates/
+  msgs/        # no_std contract between flight software and simulator
+  sim-models/  # environment, vehicle and sensor models (traits + implementations)
+  sim-core/    # dynamics, integrator, simulation loop, scenarios, telemetry
+  sim-runner/  # command-line runner
+vehicles/      # vehicle definitions (TOML)
+scenarios/     # simulation scenarios (TOML)
+scripts/       # quality gate
+```
+
+## Development
 
 ```bash
 bash scripts/check.sh
 ```
 
-Lo script esegue in ordine: formattazione, clippy, test e build di `msgs` per `aarch64-unknown-none`, fermandosi al primo errore.
+This runs formatting, clippy (`-D warnings`), the full test suite and the `no_std` build of `msgs` for `aarch64-unknown-none`, stopping at the first failure. On Windows, run it from Git Bash.
+
+## Roadmap
+
+1. **Simulator foundation**: monorepo, 6-DOF simulator, telemetry, CLI. *(done)*
+2. **Flight software for milestone M1**: an EKF navigation filter, landing-burn guidance, gimbal attitude control, a mode state machine, fault detection with safe abort, sensor and thrust fault injection, and a Monte Carlo campaign that measures landing rate, fault detection and false aborts.
+3. **3D viewer**: a native renderer written from scratch on `wgpu`.
+4. **Python bindings** for scenarios and analysis.
+
+Later milestones: convex-optimization landing guidance (G-FOLD style), active grid fins, a moving drone-ship target, ascent and staging, and hardware-in-the-loop.
+
+## Contributing
+
+Issues and pull requests are welcome, especially from anyone with GNC, flight-software or rocketry experience. Please run `bash scripts/check.sh` before opening a pull request.
+
+## License
+
+No license has been chosen yet. Until one is added, the default copyright rules apply.
