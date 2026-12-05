@@ -1,0 +1,136 @@
+//! Atmosfera US Standard 1976. `alt_m` e' trattata come quota geopotenziale
+//! (i valori tabulati US76, es. 11000 m -> 216.65 K, sono geopotenziali; a
+//! quote di volo la differenza dalla geometrica e' <0.7%). Valida da 0 a
+//! 84852 m geopotenziali (= 86 km geometrici), clamp fuori range.
+
+pub struct AtmoSample {
+    pub density: f64,
+    pub pressure: f64,
+    pub temperature: f64,
+    pub speed_of_sound: f64,
+}
+
+pub trait Atmosphere {
+    fn sample(&self, alt_m: f64) -> AtmoSample;
+}
+
+pub struct UsStd1976;
+
+const G0: f64 = 9.80665;
+const R_AIR: f64 = 287.05287;
+const GAMMA: f64 = 1.4;
+const P0: f64 = 101_325.0;
+const T0: f64 = 288.15;
+const H_MAX: f64 = 84_852.0;
+
+/// (quota geopotenziale base [m], gradiente [K/m]).
+const LAYERS: [(f64, f64); 7] = [
+    (0.0, -0.0065),
+    (11_000.0, 0.0),
+    (20_000.0, 0.001),
+    (32_000.0, 0.0028),
+    (47_000.0, 0.0),
+    (51_000.0, -0.0028),
+    (71_000.0, -0.002),
+];
+
+impl Atmosphere for UsStd1976 {
+    fn sample(&self, alt_m: f64) -> AtmoSample {
+        let h = if alt_m.is_nan() {
+            0.0
+        } else {
+            alt_m.clamp(0.0, H_MAX)
+        };
+
+        let (mut tb, mut pb) = (T0, P0);
+        let mut temperature = T0;
+        let mut pressure = P0;
+        for (i, &(hb, lapse)) in LAYERS.iter().enumerate() {
+            let top = LAYERS.get(i + 1).map_or(f64::INFINITY, |l| l.0);
+            let dh_full = top.min(h) - hb;
+            if h <= hb && i > 0 {
+                break;
+            }
+            let dh = dh_full.max(0.0);
+            let t_end = tb + lapse * dh;
+            let p_end = if lapse == 0.0 {
+                pb * (-G0 * dh / (R_AIR * tb)).exp()
+            } else {
+                pb * (t_end / tb).powf(-G0 / (R_AIR * lapse))
+            };
+            temperature = t_end;
+            pressure = p_end;
+            if h < top {
+                break;
+            }
+            tb = t_end;
+            pb = p_end;
+        }
+        AtmoSample {
+            density: pressure / (R_AIR * temperature),
+            pressure,
+            temperature,
+            speed_of_sound: (GAMMA * R_AIR * temperature).sqrt(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use approx::assert_relative_eq;
+
+    #[test]
+    fn atmosphere_sea_level() {
+        let a = UsStd1976.sample(0.0);
+        assert_relative_eq!(a.density, 1.225, max_relative = 1e-3);
+        assert_relative_eq!(a.pressure, 101325.0, max_relative = 1e-4);
+        assert_relative_eq!(a.temperature, 288.15, max_relative = 1e-6);
+        assert_relative_eq!(a.speed_of_sound, 340.29, max_relative = 1e-3);
+    }
+
+    #[test]
+    fn atmosphere_tropopause() {
+        let a = UsStd1976.sample(11_000.0);
+        assert_relative_eq!(a.temperature, 216.65, max_relative = 1e-4);
+        assert_relative_eq!(a.pressure, 22632.1, max_relative = 5e-3);
+    }
+
+    #[test]
+    fn atmosphere_out_of_range_is_finite() {
+        for h in [-500.0, 90_000.0, 1e7] {
+            let a = UsStd1976.sample(h);
+            assert!(a.density.is_finite() && a.density >= 0.0 && a.pressure.is_finite());
+        }
+    }
+
+    #[test]
+    fn atmosphere_clamps_to_edges() {
+        let lo = UsStd1976.sample(-500.0);
+        let z = UsStd1976.sample(0.0);
+        assert_eq!(lo.pressure, z.pressure);
+        assert_eq!(
+            UsStd1976.sample(1e7).pressure,
+            UsStd1976.sample(84_852.0).pressure
+        );
+    }
+
+    #[test]
+    fn atmosphere_monotonic_pressure_and_top_values() {
+        let mut prev = f64::INFINITY;
+        for k in 0..=84 {
+            let p = UsStd1976.sample(k as f64 * 1000.0).pressure;
+            assert!(p < prev);
+            prev = p;
+        }
+        // US76 a 20 km geopotenziale ~ 5474.9 Pa
+        let a = UsStd1976.sample(20_000.0);
+        assert_relative_eq!(a.pressure, 5474.9, max_relative = 5e-3);
+        // 86 km: T = 186.87 K
+        assert_relative_eq!(
+            UsStd1976.sample(84_852.0).temperature,
+            186.87,
+            max_relative = 1e-3
+        );
+    }
+}
