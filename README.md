@@ -1,6 +1,6 @@
 # ORB — Open Reusable Booster
 
-**ORB is an open-source Rust platform for developing the flight software of reusable rocket boosters.** It pairs a deterministic 6-DOF flight simulator with a flight-software (GNC) stack, so landing algorithms can be written, stressed and validated on a virtual booster before they ever touch hardware.
+**ORB is a source-available Rust platform for developing the flight software of reusable rocket boosters.** It pairs a deterministic 6-DOF flight simulator with a flight-software (GNC) stack, so landing algorithms can be written, stressed and validated on a virtual booster before they ever touch hardware.
 
 > **Status: early development.** The simulator foundation is in place (6-DOF dynamics, environment, vehicle, sensors, telemetry, CLI). The flight software (navigation, guidance, control, fault detection) and Monte Carlo campaigns are next. See the [roadmap](#roadmap).
 
@@ -96,8 +96,13 @@ Later milestones: convex-optimization landing guidance (G-FOLD style), active gr
 
 ## Contributing
 
-Issues and pull requests are welcome, especially from anyone with GNC, flight-software or rocketry experience. Please run `bash scripts/check.sh` before opening a pull request.
+Issues and pull requests are welcome, especially from anyone with GNC, flight-software or rocketry experience. Please run `bash scripts/check.sh` before opening a pull request. By contributing, you agree that your contribution is licensed under the same terms as the project.
 
 ## License
 
-No license has been chosen yet. Until one is added, the default copyright rules apply.
+ORB is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+
+- **Allowed for free:** personal study, research, hobby and amateur projects, and use by universities, schools, public research organizations, charities and government institutions. You may read, modify and redistribute the code for these purposes.
+- **Not allowed without a separate agreement:** any commercial use. For a commercial license, contact the author through [GitHub](https://github.com/bernardoforcillo).
+
+This summary is for convenience only. The [license text](LICENSE.md) is what applies.
