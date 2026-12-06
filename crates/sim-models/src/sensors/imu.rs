@@ -1,4 +1,4 @@
-//! IMU: forza specifica e velocita' angolare in assi corpo, 100 Hz.
+//! IMU: specific force and angular rate in body axes, 100 Hz.
 
 use super::{IMU_SEED_ID, Sensor, SensorModel, Truth, check_nonneg, check_rate, gauss3};
 use msgs::{ImuSample, SensorFrame, TimeNs};
@@ -6,25 +6,25 @@ use nalgebra::Vector3;
 use rand_chacha::ChaCha8Rng;
 use serde::Deserialize;
 
-/// Parametri dell'IMU (sezione `[sensors.imu]` del veicolo, tutti opzionali).
+/// IMU parameters (`[sensors.imu]` section of the vehicle, all optional).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImuConfig {
-    /// Frequenza di campionamento, Hz.
+    /// Sampling rate, Hz.
     pub rate_hz: f64,
-    /// Latenza tra misura e consegna al FSW, s.
+    /// Latency between measurement and delivery to the FSW, s.
     pub latency_s: f64,
-    /// Rumore bianco 1 sigma, m/s^2.
+    /// White noise 1 sigma, m/s^2.
     pub accel_noise: f64,
-    /// Rumore bianco 1 sigma, rad/s.
+    /// White noise 1 sigma, rad/s.
     pub gyro_noise: f64,
-    /// Bias d'accensione 1 sigma, m/s^2.
+    /// Turn-on bias 1 sigma, m/s^2.
     pub accel_bias_sigma: f64,
-    /// Bias d'accensione 1 sigma, rad/s.
+    /// Turn-on bias 1 sigma, rad/s.
     pub gyro_bias_sigma: f64,
-    /// Deriva del bias (random walk), (m/s^2)/sqrt(s).
+    /// Bias drift (random walk), (m/s^2)/sqrt(s).
     pub accel_bias_rw: f64,
-    /// Deriva del bias (random walk), (rad/s)/sqrt(s).
+    /// Bias drift (random walk), (rad/s)/sqrt(s).
     pub gyro_bias_rw: f64,
 }
 
@@ -61,45 +61,45 @@ impl ImuConfig {
     }
 }
 
-/// IMU con rumore bianco, bias d'accensione casuale e deriva del bias.
+/// IMU with white noise, random turn-on bias and bias drift.
 ///
-/// Il bias e' estratto all'accensione (`new`/`reset`, primi 6 numeri del
-/// generatore) e poi deriva come random walk: a ogni campione
-/// `bias += N(0, (rw * sqrt(1 / rate_hz))^2)` per asse, prima del rumore.
+/// The bias is drawn at power-on (`new`/`reset`, first 6 numbers of the
+/// generator) and then drifts as a random walk: at every sample
+/// `bias += N(0, (rw * sqrt(1 / rate_hz))^2)` per axis, before the noise.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imu {
     pub config: ImuConfig,
-    /// Bias corrente (stato), m/s^2.
+    /// Current bias (state), m/s^2.
     pub accel_bias: Vector3<f64>,
-    /// Bias corrente (stato), rad/s.
+    /// Current bias (state), rad/s.
     pub gyro_bias: Vector3<f64>,
 }
 
 impl Imu {
     pub const RATE_HZ: f64 = 100.0;
-    /// Latenza di consegna, s.
+    /// Delivery latency, s.
     pub const LATENCY_S: f64 = 0.002;
-    /// Rumore bianco 1 sigma, m/s^2.
+    /// White noise 1 sigma, m/s^2.
     pub const ACCEL_NOISE: f64 = 0.01;
-    /// Rumore bianco 1 sigma, rad/s.
+    /// White noise 1 sigma, rad/s.
     pub const GYRO_NOISE: f64 = 1e-4;
-    /// Bias d'accensione 1 sigma, m/s^2.
+    /// Turn-on bias 1 sigma, m/s^2.
     pub const ACCEL_BIAS_SIGMA: f64 = 0.02;
-    /// Bias d'accensione 1 sigma, rad/s.
+    /// Turn-on bias 1 sigma, rad/s.
     pub const GYRO_BIAS_SIGMA: f64 = 5e-5;
-    /// Deriva del bias, (m/s^2)/sqrt(s).
+    /// Bias drift, (m/s^2)/sqrt(s).
     pub const ACCEL_BIAS_RW: f64 = 1e-4;
-    /// Deriva del bias, (rad/s)/sqrt(s).
+    /// Bias drift, (rad/s)/sqrt(s).
     pub const GYRO_BIAS_RW: f64 = 1e-6;
 
-    /// IMU con i parametri di default e bias estratto da `rng`.
+    /// IMU with default parameters and bias drawn from `rng`.
     pub fn new(rng: &mut ChaCha8Rng) -> Self {
         let mut imu = Self::from_config(ImuConfig::default());
         imu.reset(rng);
         imu
     }
 
-    /// IMU con bias nullo: il bias viene estratto da `reset`.
+    /// IMU with zero bias: the bias is drawn by `reset`.
     pub fn from_config(config: ImuConfig) -> Self {
         Self {
             config,
@@ -170,7 +170,7 @@ mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(1);
         let mut imu = Imu::new(&mut rng);
         assert_eq!(Sensor::rate_hz(&imu), 100.0);
-        // Bias costante per verificare media e rumore bianco.
+        // Constant bias to check the mean and the white noise.
         imu.config.accel_bias_rw = 0.0;
         imu.config.gyro_bias_rw = 0.0;
         let tr = truth(100.0);
@@ -218,8 +218,8 @@ mod tests {
 
     #[test]
     fn imu_bias_random_walk_statistics() {
-        // Dopo n campioni il bias ha percorso un random walk con varianza
-        // n * (rw^2 / rate_hz) per asse, a media nulla.
+        // After n samples the bias has followed a random walk with variance
+        // n * (rw^2 / rate_hz) per axis, zero mean.
         let rw = 0.01;
         let n = 100;
         let config = ImuConfig {

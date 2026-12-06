@@ -1,19 +1,19 @@
-//! Coefficienti aerodinamici tabellari con interpolazione bilineare.
+//! Tabulated aerodynamic coefficients with bilinear interpolation.
 
 use super::config::ConfigError;
 use std::f64::consts::PI;
 
-/// Tolleranza sugli estremi della griglia aoa, rad.
+/// Tolerance on the ends of the aoa grid, rad.
 const AOA_TOL: f64 = 1e-9;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AeroCoeffs {
-    /// Coefficiente di forza assiale (positivo = resistenza lungo -x corpo).
+    /// Axial force coefficient (positive = drag along body -x).
     pub ca: f64,
-    /// Coefficiente di forza normale, `>= 0`: modulo della forza normale, che
-    /// e' sempre opposta alla componente trasversale della velocita' relativa.
+    /// Normal force coefficient, `>= 0`: magnitude of the normal force, which
+    /// is always opposite to the transverse component of the relative velocity.
     pub cn: f64,
-    /// Posizione del centro di pressione, m dall'ugello.
+    /// Centre of pressure position, m from the nozzle.
     pub xcp: f64,
 }
 
@@ -21,12 +21,12 @@ pub trait Aero {
     fn coeffs(&self, mach: f64, aoa_rad: f64) -> AeroCoeffs;
 }
 
-/// Tabelle indicizzate `[mach][aoa]`, aoa in rad da 0 a pi.
+/// Tables indexed `[mach][aoa]`, aoa in rad from 0 to pi.
 ///
-/// Convenzione (verificata da `new`): la griglia aoa copre esattamente
-/// `[0, pi]` e `cn >= 0` ovunque. Il verso della forza normale lo decide chi
-/// usa i coefficienti (opposto alla velocita' trasversale), non il segno di
-/// `cn`: un `cn < 0` renderebbe destabilizzante la coppia aerodinamica.
+/// Convention (checked by `new`): the aoa grid covers exactly
+/// `[0, pi]` and `cn >= 0` everywhere. The direction of the normal force is decided by whoever
+/// uses the coefficients (opposite to the transverse velocity), not the sign of
+/// `cn`: a `cn < 0` would make the aerodynamic torque destabilizing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableAero {
     mach: Vec<f64>,
@@ -39,7 +39,7 @@ pub struct TableAero {
 fn check_grid(name: &str, g: &[f64]) -> Result<(), ConfigError> {
     if g.len() < 2 || g.iter().any(|v| !v.is_finite()) || g.windows(2).any(|w| w[1] <= w[0]) {
         return Err(ConfigError::Invalid(format!(
-            "griglia {name}: servono almeno 2 nodi finiti strettamente crescenti"
+            "grid {name}: need at least 2 finite, strictly increasing nodes"
         )));
     }
     Ok(())
@@ -51,13 +51,13 @@ fn check_table(name: &str, t: &[Vec<f64>], rows: usize, cols: usize) -> Result<(
             .any(|r| r.len() != cols || r.iter().any(|v| !v.is_finite()))
     {
         return Err(ConfigError::Invalid(format!(
-            "tabella {name}: attesa {rows}x{cols} di valori finiti"
+            "table {name}: expected {rows}x{cols} finite values"
         )));
     }
     Ok(())
 }
 
-/// Indice del segmento e frazione in [0, 1], con clamp ai bordi.
+/// Segment index and fraction in [0, 1], clamped at the edges.
 fn locate(g: &[f64], x: f64) -> (usize, f64) {
     let last = g.len() - 1;
     if x.is_nan() || x <= g[0] {
@@ -85,12 +85,12 @@ impl TableAero {
         check_table("xcp", &xcp, mach.len(), aoa.len())?;
         if (aoa[0] - 0.0).abs() > AOA_TOL || (aoa[aoa.len() - 1] - PI).abs() > AOA_TOL {
             return Err(ConfigError::Invalid(
-                "griglia aoa: deve coprire esattamente [0, 180] gradi".into(),
+                "aoa grid: must cover exactly [0, 180] degrees".into(),
             ));
         }
         if cn.iter().flatten().any(|&v| v < 0.0) {
             return Err(ConfigError::Invalid(
-                "tabella cn: ogni valore deve essere >= 0 (la forza normale e' sempre                  opposta alla velocita' trasversale)"
+                "table cn: every value must be >= 0 (the normal force is always opposite to the transverse velocity)"
                     .into(),
             ));
         }
@@ -142,18 +142,18 @@ mod tests {
     #[test]
     fn aero_table_interpolation() {
         let t = table();
-        // esatto ai nodi
+        // exact at the nodes
         let c = t.coeffs(1.0, PI / 2.0);
         assert_eq!((c.ca, c.cn, c.xcp), (2.0, 10.0, 5.0));
-        // punto medio = media lineare dei 4 nodi
+        // midpoint = linear mean of the 4 nodes
         let c = t.coeffs(0.5, PI / 4.0);
         assert!((c.ca - (0.0 + 1.0 + 1.0 + 2.0) / 4.0).abs() < 1e-12);
         assert!((c.cn - 5.0).abs() < 1e-12);
-        // estremi finiti
+        // finite extremes
         let c = t.coeffs(0.0, PI);
         assert!(c.ca.is_finite() && c.cn.is_finite() && c.xcp.is_finite());
         assert_eq!(c.ca, 2.0);
-        // fuori griglia = bordo
+        // outside the grid = edge
         let c = t.coeffs(10.0, 5.0);
         assert_eq!((c.ca, c.cn), (4.0, 20.0));
         let c = t.coeffs(-1.0, -1.0);
@@ -207,7 +207,7 @@ mod tests {
                 "{aoa:?}"
             );
         }
-        // 180 gradi convertiti in radianti dal TOML sono accettati.
+        // 180 degrees converted to radians from the TOML are accepted.
         let aoa = vec![0.0, 90.0_f64.to_radians(), 180.0_f64.to_radians()];
         assert!(table_with(aoa, vec![vec![1.0; 3]; 2]).is_ok());
     }

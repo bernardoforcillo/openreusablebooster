@@ -1,4 +1,4 @@
-//! Modelli di ambiente: gravità, atmosfera, vento, rotazione terrestre.
+//! Environment models: gravity, atmosphere, wind, Earth rotation.
 
 pub mod atmosphere;
 pub mod earth;

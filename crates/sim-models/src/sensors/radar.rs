@@ -1,4 +1,4 @@
-//! Radar altimetro: distanza verticale dal suolo, 20 Hz, portata 5000 m.
+//! Radar altimeter: vertical distance from the ground, 20 Hz, 5000 m range.
 //!
 //! The radar is mounted at the base of the vehicle (nozzle exit plane, next
 //! to the landing gear): it measures the altitude of the base point, not of
@@ -9,19 +9,19 @@ use msgs::{RadarAltSample, SensorFrame, TimeNs};
 use rand_chacha::ChaCha8Rng;
 use serde::Deserialize;
 
-/// Parametri del radar (sezione `[sensors.radar]` del veicolo, opzionali).
+/// Radar parameters (`[sensors.radar]` section of the vehicle, optional).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RadarConfig {
-    /// Frequenza di misura, Hz.
+    /// Measurement rate, Hz.
     pub rate_hz: f64,
-    /// Latenza tra misura e consegna al FSW, s.
+    /// Latency between measurement and delivery to the FSW, s.
     pub latency_s: f64,
-    /// Rumore costante 1 sigma, m.
+    /// Constant noise 1 sigma, m.
     pub noise_const: f64,
-    /// Rumore proporzionale alla distanza (frazione), 1 sigma.
+    /// Noise proportional to range (fraction), 1 sigma.
     pub noise_frac: f64,
-    /// Portata massima, m.
+    /// Maximum range, m.
     pub max_range: f64,
 }
 
@@ -54,7 +54,7 @@ pub struct RadarAltimeter {
 
 impl RadarAltimeter {
     pub const RATE_HZ: f64 = 20.0;
-    /// Latenza di consegna, s.
+    /// Delivery latency, s.
     pub const LATENCY_S: f64 = 0.01;
     pub const NOISE_CONST: f64 = 0.5;
     pub const NOISE_FRAC: f64 = 0.005;

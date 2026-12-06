@@ -1,9 +1,9 @@
-//! Gravità centrale con termine J2.
+//! Central gravity with a J2 term.
 
 use nalgebra::Vector3;
 
 pub trait Gravity {
-    /// Accelerazione gravitazionale in frame inerziale [m/s^2].
+    /// Gravitational acceleration in the inertial frame [m/s^2].
     fn accel_i(&self, pos_i: &Vector3<f64>) -> Vector3<f64>;
 }
 
@@ -65,8 +65,8 @@ mod tests {
 
     #[test]
     fn gravity_j2_matches_analytic_equator_and_pole() {
-        // Sulla sfera r = Re: |g_eq| = mu/Re^2 (1 + 3/2 J2) e
-        // |g_polo| = mu/Re^2 (1 - 3 J2), entrambi radiali.
+        // On the sphere r = Re: |g_eq| = mu/Re^2 (1 + 3/2 J2) and
+        // |g_pole| = mu/Re^2 (1 - 3 J2), both radial.
         let g = PointMassJ2::EARTH;
         let g0 = g.mu / (g.re * g.re);
         for p in [
@@ -83,14 +83,14 @@ mod tests {
             assert_relative_eq!(a.norm(), g0 * (1.0 - 3.0 * g.j2), max_relative = 1e-9);
             assert_relative_eq!(a.dot(&p) / (a.norm() * p.norm()), -1.0, epsilon = 1e-12);
         }
-        // Valori numerici di riferimento (mu, J2, Re di EARTH).
+        // Reference numerical values (mu, J2, Re of EARTH).
         let eq = g.accel_i(&Vector3::new(g.re, 0.0, 0.0)).norm();
         let pole = g.accel_i(&Vector3::new(0.0, 0.0, g.re)).norm();
         assert_relative_eq!(eq, 9.814197, max_relative = 1e-7);
         assert_relative_eq!(pole, 9.766462, max_relative = 1e-7);
     }
 
-    /// Potenziale gravitazionale (energia per unita' di massa) con J2.
+    /// Gravitational potential (energy per unit mass) with J2.
     fn potential(g: &PointMassJ2, p: &Vector3<f64>) -> f64 {
         let r = p.norm();
         let s2 = (p.z / r).powi(2);
@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn gravity_is_gradient_of_j2_potential() {
-        // a = -grad U, verificato con differenze centrali in punti generici.
+        // a = -grad U, checked with central differences at generic points.
         let g = PointMassJ2::EARTH;
         for p in [
             Vector3::new(6.5e6, 1.2e6, 2.3e6),

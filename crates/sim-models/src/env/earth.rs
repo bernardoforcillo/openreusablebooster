@@ -1,9 +1,9 @@
-//! Terra sferica rotante: frame ECI/ECEF/ENU.
+//! Rotating spherical Earth: ECI/ECEF/ENU frames.
 
 use nalgebra::{Matrix3, Vector3};
 
 pub const OMEGA_EARTH: f64 = 7.2921159e-5;
-/// Raggio terrestre equatoriale [m] (Terra sferica).
+/// Equatorial Earth radius [m] (spherical Earth).
 pub const RE: f64 = 6378137.0;
 
 fn rot_z(angle: f64) -> Matrix3<f64> {
@@ -11,17 +11,17 @@ fn rot_z(angle: f64) -> Matrix3<f64> {
     Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
 }
 
-/// ECI -> ECEF all'istante t (a t = 0 i frame coincidono).
+/// ECI -> ECEF at time t (at t = 0 the frames coincide).
 pub fn eci_to_ecef(p: &Vector3<f64>, t: f64) -> Vector3<f64> {
     rot_z(-OMEGA_EARTH * t) * p
 }
 
-/// ECEF -> ECI all'istante t.
+/// ECEF -> ECI at time t.
 pub fn ecef_to_eci(p: &Vector3<f64>, t: f64) -> Vector3<f64> {
     rot_z(OMEGA_EARTH * t) * p
 }
 
-/// Geodetiche (sferiche) -> ECEF. lat, lon in rad, alt in m.
+/// Geodetic (spherical) -> ECEF. lat, lon in rad, alt in m.
 pub fn geodetic_to_ecef(lat: f64, lon: f64, alt: f64) -> Vector3<f64> {
     let r = RE + alt;
     Vector3::new(
@@ -31,20 +31,20 @@ pub fn geodetic_to_ecef(lat: f64, lon: f64, alt: f64) -> Vector3<f64> {
     )
 }
 
-/// Quota sopra la sfera di raggio RE.
+/// Altitude above the sphere of radius RE.
 pub fn altitude(p_ecef: &Vector3<f64>) -> f64 {
     p_ecef.norm() - RE
 }
 
-/// Quota geometrica -> quota geopotenziale, `RE * z / (RE + z)`.
+/// Geometric altitude -> geopotential altitude, `RE * z / (RE + z)`.
 ///
-/// `Atmosphere::sample` vuole la quota geopotenziale: convertire con questa
-/// funzione prima di chiamarlo.
+/// `Atmosphere::sample` expects the geopotential altitude: convert with this
+/// function before calling it.
 pub fn geometric_to_geopotential(z: f64) -> f64 {
     RE * z / (RE + z)
 }
 
-/// Matrice con colonne E, N, U espresse in ECEF.
+/// Matrix with columns E, N, U expressed in ECEF.
 pub fn enu_basis(lat: f64, lon: f64) -> Matrix3<f64> {
     let (sl, cl) = lat.sin_cos();
     let (so, co) = lon.sin_cos();
@@ -82,8 +82,8 @@ mod tests {
     #[test]
     fn geopotential_altitude() {
         assert_eq!(geometric_to_geopotential(0.0), 0.0);
-        // 86 km geometrici = 84852 m geopotenziali (US76 usa r0 = 6356766 m;
-        // con il raggio sferico RE la differenza e' ~5e-5).
+        // 86 km geometric = 84852 m geopotential (US76 uses r0 = 6356766 m;
+        // with the spherical radius RE the difference is ~5e-5).
         assert_relative_eq!(
             geometric_to_geopotential(86_000.0),
             84_852.0,
