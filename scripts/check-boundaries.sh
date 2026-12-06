@@ -51,7 +51,7 @@ fi
 
 # Il visualizzatore legge solo la telemetria, senza simulatore.
 if [ -d crates/viewer ]; then
-    forbid viewer sim-core sim-models
+    forbid viewer sim-core sim-models fsw
 fi
 
 echo "OK: confini rispettati"

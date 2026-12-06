@@ -1,0 +1,33 @@
+[package]
+name = "viewer"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Visualizzatore 3D dei voli registrati: legge solo la telemetria"
+
+[dependencies]
+arrow = { workspace = true }
+parquet = { workspace = true }
+glam = { workspace = true }
+bytemuck = { workspace = true }
+clap = { workspace = true }
+wgpu = { workspace = true }
+pollster = { workspace = true }
+png = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+egui_plot = { workspace = true }
+winit = { workspace = true }
+egui-winit = { workspace = true }
+# Fault bit names, shared with the flight software (Decision 10).
+msgs = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# Solo per i test di compatibilita' con i file scritti davvero dal simulatore.
+telemetry = { workspace = true, features = ["parquet"] }
+
+[lints]
+workspace = true

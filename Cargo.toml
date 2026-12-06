@@ -33,6 +33,17 @@ arrow = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+glam = { version = "0.34.3", features = ["bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "dx12", "vulkan", "parking_lot"] }
+pollster = "1.0.3"
+png = "0.18.1"
+# Without `default_fonts` every glyph is drawn as a box.
+egui = { version = "0.38.0", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.0", default-features = false }
+egui_plot = "0.39.0"
+winit = "0.30.13"
+egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "links"] }
 
 # I test integrano corse da decine di secondi simulati a 1 kHz e i test a ciclo
 # chiuso del FSW: con opt-level 0 una caduta da 5 km richiede ~1 minuto.
