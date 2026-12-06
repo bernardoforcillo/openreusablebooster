@@ -12,8 +12,13 @@ sim-models = { workspace = true }
 sim-core = { workspace = true }
 telemetry = { workspace = true, features = ["parquet"] }
 clap = { workspace = true }
+fsw = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+rand_distr = { workspace = true }
 
 [dev-dependencies]
+nalgebra = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
