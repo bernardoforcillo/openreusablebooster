@@ -32,11 +32,7 @@ const NOSE_TIP_RADIUS_M: f32 = 1.0;
 /// Radius of the plume tip, relative to its base radius.
 const PLUME_TIP_RADIUS: f32 = 0.15;
 
-/// Legs: attach point and foot (x planes and radii), side of the square section.
-const LEG_ATTACH_X_M: f32 = -7.0;
-const LEG_ATTACH_R_M: f32 = 1.83;
-const LEG_FOOT_X_M: f32 = -16.0;
-const LEG_FOOT_R_M: f32 = 5.0;
+/// Half side of the square section of a leg.
 const LEG_HALF_SIDE_M: f32 = 0.2;
 
 /// Vertex for the mesh pipeline.
@@ -120,39 +116,10 @@ impl Mesh {
             self.tri(center, rim[k], rim[(k + 1) % rim.len()]);
         }
     }
-
-    /// Leg at angle `phi` (in the y-z plane, from +y towards +z): prism with
-    /// end faces in the planes `x = LEG_ATTACH_X_M` and `x = LEG_FOOT_X_M`.
-    fn leg(&mut self, phi: f32, color: [f32; 4]) {
-        let (s, c) = phi.sin_cos();
-        let radial = Vec3::new(0.0, c, s);
-        let tangent = Vec3::new(0.0, -s, c);
-        let h = LEG_HALF_SIDE_M;
-        // Section corner angles, in order around the axis.
-        let offsets = [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(a, b)| a * radial + b * tangent);
-        let attach = Vec3::new(LEG_ATTACH_X_M, 0.0, 0.0) + LEG_ATTACH_R_M * radial;
-        let foot = Vec3::new(LEG_FOOT_X_M, 0.0, 0.0) + LEG_FOOT_R_M * radial;
-        let top = offsets.map(|o| attach + o);
-        let bottom = offsets.map(|o| foot + o);
-        let mid = (attach + foot) * 0.5;
-        for k in 0..4 {
-            let j = (k + 1) % 4;
-            let p = [top[k], top[j], bottom[j], bottom[k]];
-            let mut n = (p[1] - p[0]).cross(p[3] - p[0]).normalize();
-            // Normal pointing out from the leg axis.
-            let center = (p[0] + p[1] + p[2] + p[3]) * 0.25;
-            if n.dot(center - mid) < 0.0 {
-                n = -n;
-            }
-            self.quad(p, n, color);
-        }
-        self.quad(top, Vec3::X, color);
-        self.quad(bottom, -Vec3::X, color);
-    }
 }
 
 /// Booster in body axes relative to the CG: cylindrical body, ogive as a
-/// truncated cone, end caps and four open legs.
+/// truncated cone, end caps (the legs are drawn separately, see `leg_mesh`).
 pub fn booster_mesh() -> Mesh {
     let mut m = Mesh::default();
     let r = (BOOSTER_DIAMETER_M / 2.0) as f32;
@@ -163,9 +130,31 @@ pub fn booster_mesh() -> Mesh {
     m.frustum(x_shoulder, r, x_top, NOSE_TIP_RADIUS_M, BOOSTER_BODY);
     m.cap_x(x_bottom, r, -1.0, BOOSTER_DARK);
     m.cap_x(x_top, NOSE_TIP_RADIUS_M, 1.0, BOOSTER_BODY);
-    for deg in [45.0_f32, 135.0, 225.0, 315.0] {
-        m.leg(deg.to_radians(), BOOSTER_DARK);
+    m
+}
+
+/// Leg: square prism along +x from 0 to 1, half side `LEG_HALF_SIDE_M` in y
+/// and z, white (the scene tints it per leg and scales/rotates it from the
+/// hinge to the foot).
+pub fn leg_mesh() -> Mesh {
+    let mut m = Mesh::default();
+    let h = LEG_HALF_SIDE_M;
+    let corners = [(-h, -h), (h, -h), (h, h), (-h, h)];
+    let white = [1.0; 4];
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let p = [
+            Vec3::new(0.0, a.0, a.1),
+            Vec3::new(0.0, b.0, b.1),
+            Vec3::new(1.0, b.0, b.1),
+            Vec3::new(1.0, a.0, a.1),
+        ];
+        let mid = (a.0 + b.0, a.1 + b.1);
+        m.quad(p, Vec3::new(0.0, mid.0, mid.1).normalize(), white);
     }
+    let end = |x: f32| corners.map(|(y, z)| Vec3::new(x, y, z));
+    m.quad(end(0.0), -Vec3::X, white);
+    m.quad(end(1.0), Vec3::X, white);
     m
 }
 
@@ -270,15 +259,26 @@ mod tests {
         let xs = m.vertices.iter().map(|v| v.pos[0]);
         let min_x = xs.clone().fold(f32::INFINITY, f32::min);
         let max_x = xs.fold(f32::NEG_INFINITY, f32::max);
-        assert!((min_x + 16.0).abs() < 1e-4, "min x = {min_x}");
+        assert!((min_x + 15.0).abs() < 1e-4, "min x = {min_x}");
         assert!((max_x - 26.2).abs() < 1e-4, "max x = {max_x}");
         let max_r = m
             .vertices
             .iter()
             .map(|v| v.pos[1].hypot(v.pos[2]))
             .fold(0.0_f32, f32::max);
-        assert!(max_r <= 5.3, "maximum radius {max_r}");
-        assert!((max_r - 5.204).abs() < 1e-3, "maximum radius {max_r}");
+        assert!((max_r - 1.83).abs() < 1e-3, "maximum radius {max_r}");
+    }
+
+    #[test]
+    fn leg_mesh_is_a_white_unit_prism_along_x() {
+        let m = leg_mesh();
+        check_well_formed(&m);
+        assert!(m.vertices.iter().all(|v| v.color == [1.0; 4]));
+        for v in &m.vertices {
+            let [x, y, z] = v.pos;
+            assert!((0.0..=1.0).contains(&x));
+            assert!((y.abs() - 0.2).abs() < 1e-6 && (z.abs() - 0.2).abs() < 1e-6);
+        }
     }
 
     #[test]

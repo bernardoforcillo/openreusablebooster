@@ -11,6 +11,8 @@ struct FrameUniform {
 struct DrawUniform {
     model: mat4x4<f32>,
     unlit: u32,
+    // Multiplies the vertex colour (white for everything but the legs).
+    tint: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_frame: FrameUniform;
@@ -42,9 +44,10 @@ fn vs_main(v: VertexIn) -> VertexOut {
 @fragment
 fn fs_main(frag: VertexOut) -> @location(0) vec4<f32> {
     if (u_draw.unlit != 0u) {
-        return frag.color;
+        return frag.color * u_draw.tint;
     }
     let n = normalize(frag.normal);
     let light = u_frame.ambient + (1.0 - u_frame.ambient) * max(dot(n, u_frame.light_dir), 0.0);
-    return vec4<f32>(frag.color.rgb * light, frag.color.a);
+    let color = frag.color * u_draw.tint;
+    return vec4<f32>(color.rgb * light, color.a);
 }
