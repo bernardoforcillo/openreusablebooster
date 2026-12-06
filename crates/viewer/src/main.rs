@@ -9,11 +9,11 @@ use viewer::gpu::{COLOR_FORMAT, Gpu};
 use viewer::offscreen::render_frame_image;
 use viewer::state::ViewerState;
 
-/// Visualizzatore 3D dei voli registrati.
+/// 3D viewer for recorded flights.
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
-    /// File di telemetria Parquet.
+    /// Parquet telemetry file.
     file: PathBuf,
     /// Render one frame without a window and save it as a PNG.
     #[arg(long, value_name = "PNG")]
@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     let flight = match viewer::flight::load_flight(&args.file) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("errore: {e}");
+            eprintln!("error: {e}");
             return ExitCode::from(1);
         }
     };
@@ -102,10 +102,10 @@ fn main() -> ExitCode {
         let (a, b) = flight.t_range();
         let schema = match flight.schema_version {
             Some(v) => format!("v{v}"),
-            None => "assente".to_string(),
+            None => "absent".to_string(),
         };
         println!(
-            "righe: {}, t: {a:.2}–{b:.2} s, schema: {schema}",
+            "rows: {}, t: {a:.2}–{b:.2} s, schema: {schema}",
             flight.len()
         );
         return ExitCode::SUCCESS;

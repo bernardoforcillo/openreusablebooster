@@ -1,4 +1,4 @@
-//! Visualizzatore 3D dei voli registrati.
+//! 3D viewer for recorded flights.
 
 pub mod app;
 pub mod camera;

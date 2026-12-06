@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Visualizzatore 3D dei voli registrati: legge solo la telemetria"
+description = "3D viewer for recorded flights: reads telemetry only"
 
 [dependencies]
 arrow = { workspace = true }
@@ -26,7 +26,7 @@ msgs = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# Solo per i test di compatibilita' con i file scritti davvero dal simulatore.
+# Only for compatibility tests with files actually written by the simulator.
 telemetry = { workspace = true, features = ["parquet"] }
 
 [lints]

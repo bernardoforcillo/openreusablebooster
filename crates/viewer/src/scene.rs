@@ -12,9 +12,9 @@ use crate::sample::Sample;
 use bytemuck::{Pod, Zeroable};
 use glam::{DQuat, DVec3, Mat4, Vec3};
 
-/// Raggio della piattaforma.
+/// Platform radius.
 const PAD_RADIUS_M: f32 = 30.0;
-/// Quota della piattaforma sopra il terreno (evita lo z-fighting).
+/// Platform height above the ground (avoids z-fighting).
 const PAD_HEIGHT_M: f64 = 0.05;
 
 /// Velocity arrow length per m/s (Decision 6).
@@ -50,7 +50,7 @@ const ARROW_HEAD_ANGLE_RAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Arrows shorter than this are not drawn.
 const ARROW_MIN_LENGTH_M: f64 = 0.01;
 
-/// Mesh disponibili al renderer.
+/// Meshes available to the renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshKind {
     Booster,
@@ -67,7 +67,7 @@ impl MeshKind {
     }
 }
 
-/// Un disegno di mesh con la sua matrice modello (relativa all'occhio).
+/// A mesh draw with its model matrix (relative to the eye).
 #[derive(Clone, Copy, Debug)]
 pub struct MeshDraw {
     pub mesh: MeshKind,
@@ -84,7 +84,7 @@ pub struct LineVertex {
     pub color: [f32; 4],
 }
 
-/// Elementi facoltativi della scena.
+/// Optional scene elements.
 #[derive(Clone, Copy, Debug)]
 pub struct SceneOptions {
     pub trajectory: bool,
@@ -382,7 +382,7 @@ mod tests {
         let booster = find(&frame, MeshKind::Booster).expect("booster");
         assert_eq!(booster.model.w_axis.truncate(), view.rel(s.pos));
         assert!(booster.model.w_axis.truncate().length() < 200.0);
-        let ground = find(&frame, MeshKind::Ground).expect("terreno");
+        let ground = find(&frame, MeshKind::Ground).expect("ground");
         assert_eq!(
             ground.model.w_axis.truncate(),
             Vec3::new(0.0, 0.0, -view.eye.z as f32)
