@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_rejected_in_every_table() {
-        // Checkout con core.autocrlf=true: normalizza i fine riga.
+        // Checkout with core.autocrlf=true: normalize line endings.
         let text = std::fs::read_to_string(m1_path())
             .unwrap()
             .replace("\r\n", "\n");

@@ -1,8 +1,8 @@
 //! `sim-runner run --vehicle <toml> --scenario <toml> [--seed <u64>]
 //! [--fsw null|const:<throttle>|gnc|gnc:zem_zev] --out <file.parquet>`
 //!
-//! Esegue uno scenario, scrive la telemetria in Parquet e stampa un
-//! riepilogo su stdout. Errori su stderr con exit code 1.
+//! Runs a scenario, writes the telemetry to Parquet and prints a
+//! summary on stdout. Errors go to stderr with exit code 1.
 
 use clap::{Parser, Subcommand};
 use sim_core::scenario::Scenario;
@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use telemetry::write_parquet;
 
 #[derive(Debug, Parser)]
-#[command(name = "sim-runner", version, about = "Simulatore 6DOF di un booster")]
+#[command(name = "sim-runner", version, about = "6-DOF booster simulator")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Esegue uno scenario e salva la telemetria in Parquet.
+    /// Runs a scenario and saves the telemetry to Parquet.
     Run(RunArgs),
     /// Runs a Monte Carlo campaign and writes summary, metrics and failures.
     Campaign(CampaignArgs),
@@ -33,20 +33,20 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 struct RunArgs {
-    /// File TOML del veicolo.
+    /// Vehicle TOML file.
     #[arg(long)]
     vehicle: PathBuf,
-    /// File TOML dello scenario.
+    /// Scenario TOML file.
     #[arg(long)]
     scenario: PathBuf,
-    /// Seme che sostituisce quello dello scenario.
+    /// Seed overriding the scenario one.
     #[arg(long)]
     seed: Option<u64>,
     /// Flight software: `null`, `const:<throttle>` with throttle in [0, 1],
     /// `gnc` (cascade lateral law) or `gnc:zem_zev`.
     #[arg(long, default_value = "null")]
     fsw: FswChoice,
-    /// File Parquet di uscita (le cartelle mancanti vengono create).
+    /// Output Parquet file (missing directories are created).
     #[arg(long)]
     out: PathBuf,
 }
@@ -99,7 +99,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(msg) => {
-            eprintln!("errore: {msg}");
+            eprintln!("error: {msg}");
             ExitCode::from(1)
         }
     }
@@ -135,7 +135,7 @@ fn run(args: &RunArgs) -> Result<String, String> {
 
 fn summary(name: &str, seed: u64, fsw: FswChoice, r: &RunResult, out: &Path) -> String {
     let mut s = format!(
-        "scenario: {name}\nseme: {seed}\nfsw: {fsw}\nmotivo di fine: {:?}\n",
+        "scenario: {name}\nseed: {seed}\nfsw: {fsw}\nend reason: {:?}\n",
         r.end
     );
     s += &format!(
@@ -151,9 +151,9 @@ first abort: {}
     match (&r.touchdown, r.telemetry.rows.last()) {
         (Some(td), _) => {
             s += &format!(
-                "tempo: {:.3} s\nvelocita' al contatto: {:.3} m/s (verticale {:.3} m/s)\n\
-                 inclinazione: {:.3} deg\nscarto orizzontale: {:.3} m\n\
-                 propellente rimasto: {:.3} kg\n\
+                "time: {:.3} s\ntouchdown speed: {:.3} m/s (vertical {:.3} m/s)\n\
+                 tilt: {:.3} deg\nhorizontal offset: {:.3} m\n\
+                 propellant left: {:.3} kg\n\
                  CG altitude at contact (base on the ground): {:.3} m\n",
                 td.t,
                 td.vel_enu.norm(),
@@ -166,19 +166,19 @@ first abort: {}
         }
         (None, Some(last)) => {
             s += &format!(
-                "tempo: {:.3} s\nquota finale: {:.3} m\nvelocita' al contatto: n/d\n\
-                 inclinazione: n/d\nscarto orizzontale: {:.3} m\n\
-                 propellente rimasto: {:.3} kg\n",
+                "time: {:.3} s\nfinal altitude: {:.3} m\ntouchdown speed: n/a\n\
+                 tilt: n/a\nhorizontal offset: {:.3} m\n\
+                 propellant left: {:.3} kg\n",
                 last.t,
                 last.altitude,
                 last.pos_e.hypot(last.pos_n),
                 last.prop_mass
             );
         }
-        (None, None) => s += "telemetria vuota\n",
+        (None, None) => s += "empty telemetry\n",
     }
     s += &format!(
-        "righe di telemetria: {}\nfile: {}\n",
+        "telemetry rows: {}\nfile: {}\n",
         r.telemetry.rows.len(),
         out.display()
     );

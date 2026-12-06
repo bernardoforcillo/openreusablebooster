@@ -1,4 +1,4 @@
-//! Test della telemetria Parquet e della CLI `sim-runner` (Task 7).
+//! Tests of the Parquet telemetry and of the CLI `sim-runner` (Task 7).
 
 use sim_core::scenario::Scenario;
 use sim_core::sim::{EndReason, Simulation};
@@ -26,7 +26,10 @@ fn text(b: &[u8]) -> String {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    bin().args(args).output().expect("avvio del binario")
+    bin()
+        .args(args)
+        .output()
+        .expect("failed to launch the binary")
 }
 
 fn drop_telemetry() -> Telemetry {
@@ -45,7 +48,7 @@ fn assert_bitwise_eq(a: &Telemetry, b: &Telemetry) {
             assert_eq!(
                 vx[c].to_bits(),
                 vy[c].to_bits(),
-                "riga {i}, colonna {name}: {} vs {}",
+                "row {i}, column {name}: {} vs {}",
                 vx[c],
                 vy[c]
             );
@@ -142,7 +145,7 @@ fn cli_runs_and_writes_file() {
     assert!(o.status.success(), "stderr: {}", text(&o.stderr));
     assert!(out.exists());
     assert!(stdout.contains("GroundContact"), "stdout: {stdout}");
-    // Il file e' la stessa telemetria della simulazione in-process.
+    // The file is the same telemetry as the in-process simulation.
     assert_bitwise_eq(&drop_telemetry(), &read_parquet(&out).unwrap());
 }
 
@@ -172,12 +175,12 @@ fn cli_seed_overrides_scenario_seed() {
     let (out_default, default) = run_seed(None, "a.parquet");
     let (out_same, same) = run_seed(Some("42"), "b.parquet");
     let (out_other, other) = run_seed(Some("43"), "c.parquet");
-    assert!(out_default.contains("seme: 42"), "{out_default}");
-    assert!(out_same.contains("seme: 42"), "{out_same}");
-    assert!(out_other.contains("seme: 43"), "{out_other}");
+    assert!(out_default.contains("seed: 42"), "{out_default}");
+    assert!(out_same.contains("seed: 42"), "{out_same}");
+    assert!(out_other.contains("seed: 43"), "{out_other}");
     assert_eq!(default, same);
-    // Il FSW nullo non usa i sensori: lo stato vero non dipende dal seme,
-    // le letture dei sensori registrate si'.
+    // The null FSW does not use the sensors: the true state does not depend on the seed,
+    // the recorded sensor readings do.
     let (a, b) = (
         read_parquet(&dir.path().join("a.parquet")).unwrap(),
         read_parquet(&dir.path().join("c.parquet")).unwrap(),
@@ -193,7 +196,7 @@ fn cli_seed_overrides_scenario_seed() {
             if sensor_col(name) {
                 sensors_differ |= vx.to_bits() != vy.to_bits();
             } else {
-                assert_eq!(vx.to_bits(), vy.to_bits(), "colonna {name}");
+                assert_eq!(vx.to_bits(), vy.to_bits(), "column {name}");
             }
         }
     }
@@ -241,7 +244,7 @@ fn cli_full_burn_exhausts_propellant() {
     let first = t.rows.first().unwrap();
     let last = t.rows.last().unwrap();
     assert!(first.engine_on && first.throttle == 1.0);
-    // Ritardo d'accensione del booster: 0.2 s senza spinta, poi accensione.
+    // Booster ignition delay: 0.2 s without thrust, then ignition.
     assert!(
         t.rows
             .iter()
@@ -301,7 +304,7 @@ fn cli_bad_vehicle_toml_fails_cleanly() {
 #[test]
 fn cli_unwritable_out_fails_cleanly() {
     let dir = tempfile::tempdir().unwrap();
-    // La "cartella" di uscita e' un file: impossibile crearla o scriverci.
+    // The output "directory" is a file: it cannot be created or written into.
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, b"").unwrap();
     let out = blocker.join("x.parquet");
@@ -348,7 +351,7 @@ fn cli_invalid_fsw_is_rejected() {
             out.to_str().unwrap(),
         ]);
         let stderr = text(&o.stderr);
-        assert!(!o.status.success(), "{bad} accettato");
+        assert!(!o.status.success(), "{bad} accepted");
         assert!(stderr.contains("--fsw"), "{bad}: {stderr}");
         assert!(!stderr.contains("panicked"), "{bad}: {stderr}");
     }
