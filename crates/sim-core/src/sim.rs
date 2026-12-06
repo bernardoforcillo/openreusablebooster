@@ -42,7 +42,9 @@ use crate::integrator::rk4_step;
 use crate::scenario::{Scenario, ScenarioError};
 use crate::state::RigidBodyState;
 use crate::telemetry::{Telemetry, TelemetryRow};
-use msgs::{CommandFrame, FlightComputer, FswStatus, NavEstimate, SensorFrame, TimeNs};
+use msgs::{
+    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs,
+};
 use nalgebra::{Matrix3, Quaternion, Rotation3, Unit, UnitQuaternion, Vector3};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -101,6 +103,8 @@ pub struct TouchdownState {
     pub prop_mass: f64,
     /// Quota geometrica dello stato interpolato (~0), m.
     pub alt: f64,
+    /// Velocita' angolare inerziale in assi corpo, rad/s (stato interpolato).
+    pub omega_b: Vector3<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +112,10 @@ pub struct RunResult {
     pub telemetry: Telemetry,
     pub end: EndReason,
     pub touchdown: Option<TouchdownState>,
+    /// Ultimo stato letto dal FSW.
+    pub final_status: FswStatus,
+    /// Tempo `t` del primo passo FSW dopo il quale `status.mode == Abort`.
+    pub first_abort_t: Option<f64>,
 }
 
 /// Carichi aerodinamici in assi corpo.
@@ -349,6 +357,7 @@ struct LogCtx {
     /// Ultima misura consegnata di ogni sensore.
     sensors: SensorFrame,
     estimate: Option<NavEstimate>,
+    debug: FswDebug,
 }
 
 /// Simulazione di un booster con un software di volo esterno.
@@ -644,6 +653,13 @@ impl Simulation {
             r.radar_t = a.t.as_secs_f64();
             r.radar_range = a.range_m;
         }
+        r.dbg_pos_sigma = ctx.debug.pos_sigma_m;
+        r.dbg_vel_sigma = ctx.debug.vel_sigma_mps;
+        r.dbg_att_sigma_deg = ctx.debug.att_sigma_rad.to_degrees();
+        r.dbg_h_stop = ctx.debug.h_stop_m;
+        r.dbg_k_cal = ctx.debug.k_cal;
+        r.dbg_thrust_ratio = ctx.debug.thrust_ratio;
+        r.dbg_nav_rejects = ctx.debug.nav_rejects;
         if let Some(e) = &ctx.estimate {
             let (p, v, q) = self.estimate_enu(e);
             r.est_valid = true;
@@ -693,7 +709,9 @@ impl Simulation {
             gimbal_act: gimbal.angle(),
             sensors: SensorFrame::default(),
             estimate: fsw.estimate(),
+            debug: fsw.debug(),
         };
+        let mut first_abort_t: Option<f64> = None;
         let mut pending = SensorFrame::default();
         let mut rows = Vec::new();
         let mut tick: u64 = 0;
@@ -704,7 +722,7 @@ impl Simulation {
         if st.pos_i.norm() - RE <= 0.0 {
             let mp = self.models.mass.properties(st.prop_mass);
             let fz = self.forces(&st, 0.0, gimbal.angle(), &mp, dt, 0.0);
-            return self.contact(0.0, &st, &ctx, &fz, rows);
+            return self.contact(0.0, &st, &ctx, &fz, rows, first_abort_t);
         }
 
         loop {
@@ -720,6 +738,8 @@ impl Simulation {
                     telemetry: Telemetry { rows },
                     end: EndReason::Timeout,
                     touchdown: None,
+                    final_status: ctx.status,
+                    first_abort_t,
                 };
             }
 
@@ -752,6 +772,10 @@ impl Simulation {
                 ctx.invalid = ctx.invalid.saturating_add(n);
                 ctx.status = fsw.status();
                 ctx.estimate = fsw.estimate();
+                ctx.debug = fsw.debug();
+                if first_abort_t.is_none() && ctx.status.mode == FswMode::Abort {
+                    first_abort_t = Some(t);
+                }
             }
 
             // (3) Attuatori e carichi del passo.
@@ -801,7 +825,7 @@ impl Simulation {
                     dt,
                     t_td,
                 );
-                return self.contact(t_td, &td_state, &ctx, &fz_td, rows);
+                return self.contact(t_td, &td_state, &ctx, &fz_td, rows, first_abort_t);
             }
 
             st = next;
@@ -817,6 +841,7 @@ impl Simulation {
         ctx: &LogCtx,
         fz: &TickForces,
         mut rows: Vec<TelemetryRow>,
+        first_abort_t: Option<f64>,
     ) -> RunResult {
         let row = self.row(t, td, ctx, fz);
         let (p, v) = self.enu(t, td);
@@ -830,12 +855,15 @@ impl Simulation {
             horiz_offset_m: p.x.hypot(p.y),
             prop_mass: td.prop_mass,
             alt: row.altitude,
+            omega_b: td.omega_b,
         };
         rows.push(row);
         RunResult {
             telemetry: Telemetry { rows },
             end: EndReason::GroundContact,
             touchdown: Some(touchdown),
+            final_status: ctx.status,
+            first_abort_t,
         }
     }
 }

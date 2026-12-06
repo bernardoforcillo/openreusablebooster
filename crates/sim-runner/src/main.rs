@@ -95,6 +95,16 @@ fn summary(name: &str, seed: u64, fsw: FswChoice, r: &RunResult, out: &Path) -> 
         "scenario: {name}\nseme: {seed}\nfsw: {fsw}\nmotivo di fine: {:?}\n",
         r.end
     );
+    s += &format!(
+        "modalita' finale: {:?}
+codice guasto: 0x{:04x}
+primo abort: {}
+",
+        r.final_status.mode,
+        r.final_status.fault_code,
+        r.first_abort_t
+            .map_or_else(|| "-".to_string(), |t| format!("{t:.2} s"))
+    );
     match (&r.touchdown, r.telemetry.rows.last()) {
         (Some(td), _) => {
             s += &format!(

@@ -354,3 +354,27 @@ fn cli_invalid_fsw_is_rejected() {
     }
     assert!(!out.exists());
 }
+
+#[test]
+fn cli_summary_reports_mode_and_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("null.parquet");
+    let vehicle = repo("vehicles/booster.toml");
+    let scenario = repo("scenarios/drop_5km.toml");
+    let o = run_cli(&[
+        "run",
+        "--vehicle",
+        vehicle.to_str().unwrap(),
+        "--scenario",
+        scenario.to_str().unwrap(),
+        "--fsw",
+        "null",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let stdout = text(&o.stdout);
+    assert!(o.status.success(), "stderr: {}", text(&o.stderr));
+    assert!(stdout.contains("modalita' finale: Coast"), "{stdout}");
+    assert!(stdout.contains("codice guasto: 0x0000"), "{stdout}");
+    assert!(stdout.contains("primo abort: -"), "{stdout}");
+}

@@ -30,7 +30,8 @@ pub use parquet_io::{
 ///
 /// - 1: solo stato vero e comandi (Piano 1, file senza chiave di versione).
 /// - 2: aggiunte risposta degli attuatori, letture dei sensori e stima del FSW.
-pub const SCHEMA_VERSION: u32 = 2;
+/// - 3: aggiunto il canale di debug del FSW (`dbg_*`).
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Tipo di una colonna nel file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +201,19 @@ telemetry_row! {
     est_q_x: f64,
     est_q_y: f64,
     est_q_z: f64,
+    /// Canale di debug del FSW (NaN se assente), tenuto costante tra due
+    /// passi come la stima. Sigma di posizione, m.
+    dbg_pos_sigma: f64,
+    /// Sigma di velocita', m/s.
+    dbg_vel_sigma: f64,
+    /// Sigma d'assetto, gradi.
+    dbg_att_sigma_deg: f64,
+    /// Previsione usata per l'accensione (`h_stop_design`), m.
+    dbg_h_stop: f64,
+    dbg_k_cal: f64,
+    dbg_thrust_ratio: f64,
+    /// Misure di navigazione rifiutate (cumulativo).
+    dbg_nav_rejects: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -224,7 +238,7 @@ mod tests {
         assert_eq!(r.values(), v);
         assert_eq!(r.t, 1.0);
         assert!(r.engine_on && r.imu_valid && r.est_valid);
-        assert_eq!(r.est_q_z, TelemetryRow::N_COLUMNS as f64);
+        assert_eq!(r.dbg_nav_rejects, TelemetryRow::N_COLUMNS as u32);
         let idx = |n| TelemetryRow::COLUMNS.iter().position(|c| *c == n).unwrap();
         assert_eq!(r.mode, (idx("mode") + 1) as u32);
         assert_eq!(r.thrust, (idx("thrust") + 1) as f64);
@@ -247,7 +261,7 @@ mod tests {
         ] {
             assert_eq!(kind(b), ColumnKind::Boolean, "{b}");
         }
-        for u in ["mode", "fault_code", "invalid_cmd_count"] {
+        for u in ["mode", "fault_code", "invalid_cmd_count", "dbg_nav_rejects"] {
             assert_eq!(kind(u), ColumnKind::UInt32, "{u}");
         }
         assert_eq!(kind("thrust"), ColumnKind::Float64);
