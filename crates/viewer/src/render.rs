@@ -1,6 +1,7 @@
 //! Minimal wgpu scene renderer (Decision 7): one pipeline for meshes (lit
-//! or unlit) and two for 1-pixel lines, one depth-tested and one drawn last
-//! over everything.
+//! or unlit) and two for 1-pixel lines, one depth-tested and one without
+//! depth test (the grid, over the ground layer, and the overlay, last over
+//! everything).
 //!
 //! Per-frame uniform in group 0 (shared by both shaders); per-draw uniforms
 //! in group 1, in a single buffer addressed with a dynamic offset (stride
@@ -143,6 +144,7 @@ pub struct SceneRenderer {
     pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    grid: LineBuffer,
     lines: LineBuffer,
     overlay: LineBuffer,
     frame_buf: wgpu::Buffer,
@@ -335,6 +337,7 @@ impl SceneRenderer {
             pipeline,
             line_pipeline: line_pipeline_depth,
             overlay_pipeline,
+            grid: LineBuffer::new("grid"),
             lines: LineBuffer::new("lines"),
             overlay: LineBuffer::new("overlay"),
             frame_buf,
@@ -386,8 +389,8 @@ impl SceneRenderer {
 
     /// Records the scene pass into `encoder`: clears the whole target to
     /// `SKY` (depth to 0) and, if the viewport is at least 1 pixel wide and
-    /// tall, draws the meshes, the depth-tested lines and finally the
-    /// overlay lines (Decision 13).
+    /// tall, draws the ground layer, the grid over it, the other meshes,
+    /// the depth-tested lines and finally the overlay lines (Decision 13).
     ///
     /// Uniforms are written with `queue.write_buffer`, which takes effect at
     /// the next `submit`, so call this at most once per submit.
@@ -424,6 +427,7 @@ impl SceneRenderer {
             if !bytes.is_empty() {
                 gpu.queue.write_buffer(&self.draw_buf, 0, &bytes);
             }
+            self.grid.upload(gpu, &frame.grid);
             self.lines.upload(gpu, &frame.lines);
             self.overlay.upload(gpu, &frame.overlay);
         }
@@ -454,14 +458,23 @@ impl SceneRenderer {
         });
         let Some(vp) = viewport else { return };
         pass.set_viewport(vp.x, vp.y, vp.w, vp.h, 0.0, 1.0);
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.frame_bind, &[]);
-        for (i, d) in draws.iter().enumerate() {
-            let mesh = self.mesh(d.mesh);
-            pass.set_bind_group(1, &self.draw_bind, &[(i as u64 * DRAW_STRIDE) as u32]);
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        for ground_layer in [true, false] {
+            pass.set_pipeline(&self.pipeline);
+            for (i, d) in draws.iter().enumerate() {
+                if d.mesh.is_ground_layer() != ground_layer {
+                    continue;
+                }
+                let mesh = self.mesh(d.mesh);
+                pass.set_bind_group(1, &self.draw_bind, &[(i as u64 * DRAW_STRIDE) as u32]);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+            if ground_layer {
+                pass.set_pipeline(&self.overlay_pipeline);
+                self.grid.draw(&mut pass);
+            }
         }
         pass.set_pipeline(&self.line_pipeline);
         self.lines.draw(&mut pass);

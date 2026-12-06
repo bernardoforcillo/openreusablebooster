@@ -4,15 +4,15 @@
 mod common;
 
 use common::{
-    UP, count, gpu, is_booster, is_est_traj, is_ground, is_pad, is_plume, is_sky, is_thrust,
-    is_true_traj, is_velocity, still,
+    UP, count, gpu, is_booster, is_est_traj, is_grid, is_ground, is_pad, is_plume, is_sky,
+    is_thrust, is_true_traj, is_velocity, still,
 };
 use glam::{DVec3, Mat4, Vec3};
 use viewer::camera::{Camera, CameraMode, Orbit, booster_focus, camera_view};
 use viewer::gpu::{COLOR_FORMAT, Gpu};
 use viewer::offscreen::{Image, render_scene_image};
 use viewer::render::{MAX_DRAWS, SceneRenderer};
-use viewer::scene::{MeshKind, SceneFrame, SceneOptions, build_scene, nozzle_world};
+use viewer::scene::{GRID_HALF_M, MeshKind, SceneFrame, SceneOptions, build_scene, nozzle_world};
 use viewer::synth::{Col, SynthFlight};
 
 const W: u32 = 320;
@@ -102,6 +102,15 @@ fn ground_and_pad_visible_near_pad() {
     let flight = still([0.0, 0.0, 15.0], UP).flight();
     let (x, y) = px(booster_focus(&flight.sample(0.0)));
     assert_px(&img, x, y, is_booster, "booster");
+    // The grid, drawn without depth test, stays behind the booster: none
+    // of it shows through the lower body, which stands in front of the
+    // ground and the grid.
+    let (_, y_low) = px(DVec3::new(0.0, 0.0, 2.0));
+    let (_, y_cg) = px(DVec3::new(0.0, 0.0, 15.0));
+    let n_grid = count(&img, x - 3, y_cg, x + 4, y_low, is_grid);
+    let n_grid_beside = count(&img, 0, y_cg, W, y_low, is_grid);
+    assert!(n_grid_beside > 0, "grid visible beside the booster");
+    assert_eq!(n_grid, 0, "grid pixels over the booster body");
 }
 
 #[test]
@@ -254,4 +263,81 @@ fn vectors_drawn_over_booster() {
     let (img, _) = descent_shot(gpu, &synth, &opts);
     assert_eq!(whole(&img, is_velocity), 0);
     assert_eq!(whole(&img, is_thrust), 0);
+}
+
+/// Vertical descent from `top_m` to the ground in 10 s (101 rows).
+fn tall_descent(top_m: f64) -> SynthFlight {
+    let mut synth = SynthFlight::descent(101);
+    let u: Vec<f64> = (0..101)
+        .map(|i| top_m * (1.0 - f64::from(i) / 100.0))
+        .collect();
+    synth.set("pos_u", Col::F64(u.clone()));
+    synth.set("altitude", Col::F64(u.clone()));
+    synth.set("est_pos_u", Col::F64(u));
+    synth
+}
+
+/// Fraction of the grid line `y = north_m` (|x| <= 950 m) drawn in the
+/// grid colour, seen by the fitted orbit camera at 1280x960 with no
+/// overlays. Each sample looks at the projected pixel and its vertical
+/// neighbours.
+fn grid_row_coverage(gpu: &Gpu, synth: &SynthFlight, north_m: f64) -> (f64, f64) {
+    let (w, h) = (1280, 960);
+    let flight = synth.flight();
+    let mut cam = Camera::for_flight(&flight);
+    cam.mode = CameraMode::Orbit;
+    let s = flight.sample(5.0);
+    let view = cam.view(&s, w as f32 / h as f32);
+    let opts = SceneOptions {
+        trajectory: false,
+        estimate: false,
+        vectors: false,
+    };
+    let frame = build_scene(&flight, &s, view, &opts);
+    let mut r = SceneRenderer::new(gpu, COLOR_FORMAT);
+    let img = render_scene_image(gpu, &mut r, &frame, w, h);
+    let n = 400;
+    let mut hit = 0;
+    let mut px_seen = std::collections::BTreeSet::new();
+    for k in 0..=n {
+        let x_m = -950.0 + 1900.0 * f64::from(k) / f64::from(n);
+        let Some((x, y)) = view.to_pixel(DVec3::new(x_m, north_m, 0.1), w, h) else {
+            continue;
+        };
+        if !(2.0..w as f32 - 2.0).contains(&x) || !(2.0..h as f32 - 2.0).contains(&y) {
+            continue;
+        }
+        let (x, y) = (x as u32, y as u32);
+        if !px_seen.insert(x) {
+            continue;
+        }
+        if (y.saturating_sub(1)..=y + 1).any(|yy| is_grid(img.pixel(x, yy))) {
+            hit += 1;
+        }
+    }
+    assert!(
+        px_seen.len() >= 50,
+        "only {} columns of the row in frame",
+        px_seen.len()
+    );
+    (f64::from(hit) / px_seen.len() as f64, cam.orbit.distance_m)
+}
+
+#[test]
+fn grid_lines_continuous_in_orbit_view() {
+    let Some(gpu) = gpu() else { return };
+    const _: () = assert!(GRID_HALF_M >= 950.0);
+    for (synth, what) in [
+        (SynthFlight::descent(101), "descent(101)"),
+        (tall_descent(5000.0), "5 km descent"),
+    ] {
+        for north in [0.0, 300.0, 600.0] {
+            let (frac, dist) = grid_row_coverage(gpu, &synth, north);
+            println!("{what}: orbit at {dist:.0} m, row y = {north}: {frac:.3} of the line drawn");
+            assert!(
+                frac >= 0.95,
+                "{what}, orbit at {dist:.0} m: grid row y = {north} only {frac:.3} continuous"
+            );
+        }
+    }
 }

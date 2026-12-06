@@ -12,8 +12,6 @@ use crate::sample::Sample;
 use bytemuck::{Pod, Zeroable};
 use glam::{DQuat, DVec3, Mat4, Vec3};
 
-/// Lato del quadrato di terreno, centrato sotto l'occhio.
-const GROUND_SIZE_M: f32 = 200_000.0;
 /// Raggio della piattaforma.
 const PAD_RADIUS_M: f32 = 30.0;
 /// Quota della piattaforma sopra il terreno (evita lo z-fighting).
@@ -34,7 +32,9 @@ pub const GRID_HALF_M: f64 = 1000.0;
 /// Spacing of the ground grid lines.
 pub const GRID_STEP_M: f64 = 100.0;
 
-/// Height of the grid above the ground (above the pad too).
+/// Height of the grid above the ground (above the pad too). The grid is
+/// drawn without a depth test right after the ground layer, so this only
+/// matters for `CameraView::to_pixel` users.
 const GRID_HEIGHT_M: f64 = 0.1;
 /// Arrow head segments, as a fraction of the arrow length.
 const ARROW_HEAD_FRACTION: f64 = 0.15;
@@ -50,6 +50,14 @@ pub enum MeshKind {
     Ground,
     Pad,
     Plume,
+}
+
+impl MeshKind {
+    /// Ground and pad: drawn first, then the grid over them (see
+    /// `SceneFrame::grid`), then everything else.
+    pub fn is_ground_layer(self) -> bool {
+        matches!(self, MeshKind::Ground | MeshKind::Pad)
+    }
 }
 
 /// Un disegno di mesh con la sua matrice modello (relativa all'occhio).
@@ -92,7 +100,16 @@ impl Default for SceneOptions {
 pub struct SceneFrame {
     pub view: CameraView,
     pub draws: Vec<MeshDraw>,
-    /// Line list (pairs of vertices) drawn with the depth test: grid and
+    /// Ground grid (line list), drawn right after the ground layer
+    /// (`MeshKind::is_ground_layer`) without depth test or depth write, and
+    /// before every other mesh, which then hides it where it is in front.
+    ///
+    /// With a depth test the grid loses to the ground in a far view: a line
+    /// fragment takes the depth of the line, the ground fragment the depth
+    /// at the pixel centre, and half a pixel of ground at grazing incidence
+    /// spans metres of depth, far more than the grid height.
+    pub grid: Vec<LineVertex>,
+    /// Line list (pairs of vertices) drawn with the depth test:
     /// trajectories.
     pub lines: Vec<LineVertex>,
     /// Line list drawn last, over everything (no depth test): vectors and
@@ -221,8 +238,7 @@ pub fn build_scene(
     let mut draws = vec![
         MeshDraw {
             mesh: MeshKind::Ground,
-            model: Mat4::from_translation(view.rel(DVec3::new(eye.x, eye.y, 0.0)))
-                * Mat4::from_scale(Vec3::new(GROUND_SIZE_M, GROUND_SIZE_M, 1.0)),
+            model: Mat4::from_translation(view.rel(DVec3::new(eye.x, eye.y, 0.0))),
             unlit: false,
         },
         MeshDraw {
@@ -248,7 +264,7 @@ pub fn build_scene(
         });
     }
 
-    let mut lines = Lines {
+    let mut grid = Lines {
         view: &view,
         out: Vec::new(),
     };
@@ -257,9 +273,15 @@ pub fn build_scene(
         let c = -GRID_HALF_M + f64::from(k) * GRID_STEP_M;
         let (lo, hi) = (-GRID_HALF_M, GRID_HALF_M);
         let z = GRID_HEIGHT_M;
-        lines.segment(DVec3::new(c, lo, z), DVec3::new(c, hi, z), GRID);
-        lines.segment(DVec3::new(lo, c, z), DVec3::new(hi, c, z), GRID);
+        grid.segment(DVec3::new(c, lo, z), DVec3::new(c, hi, z), GRID);
+        grid.segment(DVec3::new(lo, c, z), DVec3::new(hi, c, z), GRID);
     }
+    let grid_out = grid.out;
+
+    let mut lines = Lines {
+        view: &view,
+        out: Vec::new(),
+    };
     if opts.trajectory {
         lines.polyline(flight.pos.iter().map(|&p| Some(p)), TRUE_TRAJ);
     }
@@ -296,6 +318,7 @@ pub fn build_scene(
     SceneFrame {
         view,
         draws,
+        grid: grid_out,
         lines: lines_out,
         overlay: overlay_out,
     }
@@ -353,11 +376,12 @@ mod tests {
         build_scene(f, &s, view, opts)
     }
 
-    /// Line vertices (depth-tested and overlay) of colour `color`.
+    /// Line vertices (grid, depth-tested and overlay) of colour `color`.
     fn vertices_of(frame: &SceneFrame, color: [f32; 4]) -> Vec<LineVertex> {
         frame
-            .lines
+            .grid
             .iter()
+            .chain(&frame.lines)
             .chain(&frame.overlay)
             .copied()
             .filter(|v| v.color == color)
@@ -442,8 +466,9 @@ mod tests {
         assert!(traj.iter().all(|v| Vec3::from_array(v.pos).is_finite()));
         assert!(
             frame
-                .lines
+                .grid
                 .iter()
+                .chain(&frame.lines)
                 .chain(&frame.overlay)
                 .all(|v| Vec3::from_array(v.pos).is_finite())
         );

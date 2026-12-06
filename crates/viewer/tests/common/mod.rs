@@ -121,3 +121,10 @@ pub fn is_panel(p: [u8; 4]) -> bool {
     let (lo, hi) = min_max(p);
     lo >= 20 && hi <= 35 && hi - lo <= 4
 }
+
+/// Ground grid line: unlit, sRGB ≈ (124, 135, 124), greener than red and
+/// blue (the pad is a neutral grey, the ground much darker).
+pub fn is_grid(p: [u8; 4]) -> bool {
+    let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
+    (110..=150).contains(&g) && g - r >= 5 && g - b >= 5 && (r - b).abs() <= 10
+}

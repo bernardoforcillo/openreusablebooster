@@ -123,6 +123,7 @@ impl FrameRenderer {
             SceneFrame {
                 view: state.camera.view(&sample, 1.0),
                 draws: Vec::new(),
+                grid: Vec::new(),
                 lines: Vec::new(),
                 overlay: Vec::new(),
             }

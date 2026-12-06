@@ -166,11 +166,50 @@ pub fn booster_mesh() -> Mesh {
     m
 }
 
-/// Quadrato unitario nel piano z = 0 (±0.5), normale +z.
+/// Half side of the ground square, in metres.
+pub const GROUND_HALF_M: f32 = 100_000.0;
+
+/// Tile edges of the ground from its centre outwards, in metres: tiles
+/// double in size with distance, from 50 m up to `GROUND_HALF_M`.
+const GROUND_EDGES_M: [f32; 13] = [
+    0.0,
+    50.0,
+    100.0,
+    200.0,
+    400.0,
+    800.0,
+    1600.0,
+    3200.0,
+    6400.0,
+    12800.0,
+    25600.0,
+    51200.0,
+    GROUND_HALF_M,
+];
+
+/// Ground square of side `2·GROUND_HALF_M` in the plane z = 0, centred on
+/// the origin, normal +z, split into tiles that grow with the distance from
+/// the centre (the scene centres it under the eye).
+///
+/// A single huge quad would cross the near plane: once clipped, the depth
+/// interpolated across it is too coarse to keep the grid, 0.1 m above,
+/// in front of it at a few kilometres. Small tiles near the eye keep the
+/// clipped triangles small, far tiles have no clipped vertex.
 pub fn ground_mesh() -> Mesh {
     let mut m = Mesh::default();
-    let p = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.0));
-    m.quad(p, Vec3::Z, GROUND);
+    let coords: Vec<f32> = GROUND_EDGES_M
+        .iter()
+        .rev()
+        .map(|&c| -c)
+        .chain(GROUND_EDGES_M.iter().copied().skip(1))
+        .collect();
+    for (x0, x1) in coords.iter().zip(&coords[1..]) {
+        for (y0, y1) in coords.iter().zip(&coords[1..]) {
+            let p =
+                [(*x0, *y0), (*x1, *y0), (*x1, *y1), (*x0, *y1)].map(|(x, y)| Vec3::new(x, y, 0.0));
+            m.quad(p, Vec3::Z, GROUND);
+        }
+    }
     m
 }
 
@@ -266,10 +305,37 @@ mod tests {
     fn ground_and_pad_meshes() {
         let g = ground_mesh();
         check_well_formed(&g);
+        let h = GROUND_HALF_M;
         assert!(g.vertices.iter().all(|v| v.pos[2] == 0.0
-            && v.pos[0].abs() == 0.5
-            && v.pos[1].abs() == 0.5
+            && v.pos[0].abs() <= h
+            && v.pos[1].abs() <= h
             && v.normal == [0.0, 0.0, 1.0]));
+        // The tiles cover the square exactly once.
+        let area: f64 = g
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| {
+                let p = t.map(|i| Vec3::from_array(g.vertices[i as usize].pos).as_dvec3());
+                (p[1] - p[0]).cross(p[2] - p[0]).length() / 2.0
+            })
+            .sum();
+        let side = 2.0 * f64::from(h);
+        assert!((area / (side * side) - 1.0).abs() < 1e-9, "area {area}");
+        // No tile side is longer than its distance from the centre (or
+        // 50 m): the tiles near the eye are small.
+        for t in g.indices.as_chunks::<3>().0 {
+            let p = t.map(|i| Vec3::from_array(g.vertices[i as usize].pos));
+            let near = p
+                .iter()
+                .map(|q| q.x.abs().max(q.y.abs()))
+                .fold(f32::MAX, f32::min);
+            let lo = p[0].min(p[1]).min(p[2]);
+            let hi = p[0].max(p[1]).max(p[2]);
+            let size = (hi.x - lo.x).max(hi.y - lo.y);
+            assert!(size <= near.max(50.0) + 1e-3, "tile {size} m at {near} m");
+        }
         let p = pad_mesh();
         check_well_formed(&p);
         assert_eq!(p.vertices.len(), 49);
