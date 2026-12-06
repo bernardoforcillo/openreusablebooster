@@ -272,6 +272,7 @@ mod tests {
                 horiz_offset_m: 2.0,
                 prop_mass: 50.0,
                 alt: 0.0,
+                cg_alt: 13.0,
                 omega_b: Vector3::zeros(),
             }),
             final_status: FswStatus {

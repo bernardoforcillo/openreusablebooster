@@ -28,7 +28,8 @@ pub const RISING_MAX_H: f64 = 5.0;
 pub struct ModeInputs {
     pub nav_healthy: bool,
     pub fault_code: u16,
-    /// Estimated altitude above the pad, m.
+    /// Estimated height of the base point (nozzle exit plane, landing-gear
+    /// contact point) above the pad, m.
     pub h: f64,
     /// Estimated descent speed (positive downwards), m/s.
     pub v_d: f64,

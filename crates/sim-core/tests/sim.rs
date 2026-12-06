@@ -67,7 +67,9 @@ fn vacuum_drop_matches_energy() {
     assert_eq!(r.end, EndReason::GroundContact);
     let td = r.touchdown.expect("touchdown");
     let v = td.vel_enu.norm();
-    let expected = (2.0 * 9.80 * 1000.0_f64).sqrt();
+    // Contact on the nozzle exit: the CG falls 1000 m minus the dry cg_x.
+    let cg_x = vehicle().mass_model().properties(0.0).cg_x;
+    let expected = (2.0 * 9.80 * (1000.0 - cg_x)).sqrt();
     assert!(
         ((v - expected) / expected).abs() < 5e-3,
         "{v} vs {expected}"
@@ -170,14 +172,18 @@ fn ground_contact_interpolated() {
     assert!(td.alt.abs() < 1e-6, "{}", td.alt);
     let dt = 1e-3;
     for row in &r.telemetry.rows {
-        assert!(row.altitude >= -speed(row) * dt, "{}", row.altitude);
+        assert!(
+            row.base_altitude >= -speed(row) * dt,
+            "{}",
+            row.base_altitude
+        );
     }
     let last = r.telemetry.rows.last().unwrap();
-    assert!(last.altitude.abs() < 1e-6);
+    assert!(last.base_altitude.abs() < 1e-6);
     assert_eq!(last.t, td.t);
     // Il contatto cade tra due tick consecutivi, nessun rimbalzo.
     let prev = &r.telemetry.rows[r.telemetry.rows.len() - 2];
-    assert!(prev.altitude > 0.0 && td.t > prev.t && td.t - prev.t <= 0.01 + 1e-12);
+    assert!(prev.base_altitude > 0.0 && td.t > prev.t && td.t - prev.t <= 0.01 + 1e-12);
     // Caduta verticale dal pad: offset orizzontale piccolo, assetto verticale.
     assert!(td.horiz_offset_m < 5.0, "{}", td.horiz_offset_m);
     assert!(td.tilt_deg < 0.1, "{}", td.tilt_deg);
@@ -1040,4 +1046,117 @@ fn touchdown_reports_body_rate() {
     );
     let td = r.touchdown.expect("contatto");
     assert!((td.omega_b.y - 0.02).abs() < 1e-9, "{}", td.omega_b.y);
+}
+
+#[test]
+fn vertical_descent_touches_down_when_base_reaches_ground() {
+    // Nose-up drop in vacuum: the nozzle exit (body x = 0, landing-gear
+    // contact point) is cg_x below the CG. Contact happens when the base
+    // reaches altitude 0, i.e. with the CG still cg_x above the ground.
+    let mass = vehicle().mass_model();
+    for prop in [0.0, 4720.0] {
+        let r = run(scenario(|s| s.initial.prop_mass_kg = prop), &mut NullFsw);
+        assert_eq!(r.end, EndReason::GroundContact);
+        let td = r.touchdown.unwrap();
+        let cg_x = mass.properties(td.prop_mass).cg_x;
+        assert!(cg_x > 10.0, "{cg_x}");
+        assert!(td.alt.abs() < 1e-6, "base altitude at contact {}", td.alt);
+        assert!(
+            (td.cg_alt - cg_x).abs() < 1e-4,
+            "CG altitude at contact {} vs cg_x {cg_x}",
+            td.cg_alt
+        );
+        // Telemetry: `altitude` stays the CG altitude, `base_altitude` is
+        // the nozzle exit, cg_x lower for a vertical vehicle.
+        let last = r.telemetry.rows.last().unwrap();
+        assert!((last.altitude - cg_x).abs() < 1e-4, "{}", last.altitude);
+        assert!(last.base_altitude.abs() < 1e-6, "{}", last.base_altitude);
+        for row in &r.telemetry.rows {
+            let d = row.altitude - row.base_altitude;
+            let want = mass.properties(row.prop_mass).cg_x;
+            assert!((d - want).abs() < 1e-4, "t = {}: {d} vs {want}", row.t);
+        }
+    }
+}
+
+#[test]
+fn tilted_vehicle_touches_down_on_nozzle_exit() {
+    // Tilted 20 degrees in vacuum, no rotation: the base is cg_x·cos(tilt)
+    // below the CG and the horizontal offset is the base point's.
+    let tilt = 20.0_f64;
+    let r = run(
+        scenario(|s| {
+            s.initial.tilt_deg = tilt;
+            s.initial.tilt_azimuth_deg = 90.0;
+        }),
+        &mut NullFsw,
+    );
+    assert_eq!(r.end, EndReason::GroundContact);
+    let td = r.touchdown.unwrap();
+    let cg_x = vehicle().mass_model().properties(0.0).cg_x;
+    assert!((td.tilt_deg - tilt).abs() < 0.1, "{}", td.tilt_deg);
+    assert!(td.alt.abs() < 1e-6, "{}", td.alt);
+    let want = cg_x * td.tilt_deg.to_radians().cos();
+    assert!((td.cg_alt - want).abs() < 1e-3, "{} vs {want}", td.cg_alt);
+    // The nose leans towards the azimuth and the base the other way, so the
+    // base point is cg_x·sin(tilt) from the CG horizontally (vertical drop
+    // from the pad: the CG stays within about a metre of it).
+    let base_shift = cg_x * td.tilt_deg.to_radians().sin();
+    assert!(
+        (td.horiz_offset_m - base_shift).abs() < 3.0,
+        "{} vs {base_shift}",
+        td.horiz_offset_m
+    );
+}
+
+#[test]
+fn start_with_base_below_ground_is_immediate_contact() {
+    // CG 5 m above the ground but nozzle exit 10 m below it: contact at t = 0
+    // with the initial state, never flight through the ground.
+    let r = run(
+        scenario(|s| {
+            s.initial.alt_m = 5.0;
+            s.duration_s = 5.0;
+        }),
+        &mut NullFsw,
+    );
+    assert_eq!(r.end, EndReason::GroundContact);
+    let td = r.touchdown.unwrap();
+    assert_eq!(td.t, 0.0);
+    assert!((td.cg_alt - 5.0).abs() < 1e-6, "{}", td.cg_alt);
+    assert!(td.alt < 0.0, "{}", td.alt);
+    assert_eq!(r.telemetry.rows.len(), 1);
+}
+
+#[test]
+fn radar_measures_base_altitude() {
+    // Radar at the base: over a vertical drop the measured range follows the
+    // base altitude, cg_x below the CG altitude, within the noise.
+    let mut fsw = RecordingFsw::default();
+    let r = run(scenario(|_| {}), &mut fsw);
+    let rows = &r.telemetry.rows;
+    let cg_x = vehicle().mass_model().properties(0.0).cg_x;
+    let (mut n, mut sum_base, mut sum_cg) = (0, 0.0, 0.0);
+    for (_, f) in &fsw.frames {
+        let Some(a) = f.radar else { continue };
+        let t = a.t.as_secs_f64();
+        let row = rows
+            .iter()
+            .find(|row| (row.t - t).abs() < 1e-9)
+            .expect("telemetry row at the radar instant");
+        let sigma = 0.5 + 0.005 * row.base_altitude;
+        assert!(
+            (a.range_m - row.base_altitude).abs() < 5.0 * sigma,
+            "t = {t}: range {} base {}",
+            a.range_m,
+            row.base_altitude
+        );
+        sum_base += a.range_m - row.base_altitude;
+        sum_cg += a.range_m - row.altitude;
+        n += 1;
+    }
+    assert!(n > 100, "{n} radar samples");
+    let (m_base, m_cg) = (sum_base / n as f64, sum_cg / n as f64);
+    assert!(m_base.abs() < 1.0, "mean range - base altitude {m_base}");
+    assert!((m_cg + cg_x).abs() < 1.0, "mean range - CG altitude {m_cg}");
 }

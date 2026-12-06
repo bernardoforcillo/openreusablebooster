@@ -2,7 +2,7 @@
 //! (Plan 2, Task 6): sensor latencies, bias drift, the specific-force step at
 //! ignition and the `set_burning` semantics.
 
-use fsw::config::LateralLaw;
+use fsw::config::{LateralLaw, VehicleParams};
 use fsw::engine::ThrottleModel;
 use fsw::math::{Quat, Vec3};
 use fsw::nav::Navigator;
@@ -39,6 +39,9 @@ wind_enu_mps = [0.0, 0.0, 0.0]
 struct NavOnly {
     nav: Navigator,
     model: ThrottleModel,
+    params: VehicleParams,
+    /// Propellant estimate, kg (for the base point offset of the radar).
+    prop: f64,
     burn_from_s: Option<f64>,
     cmd_prev: CommandFrame,
     level: f64,
@@ -53,6 +56,8 @@ impl NavOnly {
         NavOnly {
             nav: Navigator::new(&cfg),
             model: ThrottleModel::new(&params),
+            params,
+            prop: cfg.init.prop_mass_kg,
             burn_from_s,
             cmd_prev: CommandFrame::SAFE,
             level: 0.0,
@@ -73,6 +78,9 @@ impl FlightComputer for NavOnly {
             .model
             .update(self.cmd_prev.engine_on, self.cmd_prev.throttle, dt);
         self.nav.set_burning(level_prev > 0.0);
+        self.nav
+            .set_cg_x(self.params.mass_props(self.prop.max(0.0)).cg_x);
+        self.prop -= self.params.mdot(self.level) * dt;
         if let Some(s) = &sensors.imu {
             self.nav.on_imu(s);
         }
@@ -109,7 +117,7 @@ impl FlightComputer for NavOnly {
 }
 
 /// Runs the scenario and checks the estimate against the truth on every row
-/// with `t >= 1 s` and positive altitude. Returns the largest tilt error, deg.
+/// with `t >= 1 s` and positive base altitude. Returns the largest tilt error, deg.
 fn run_and_check(burn_from_s: Option<f64>) -> f64 {
     let vehicle = VehicleConfig::load(std::path::Path::new(VEHICLE)).unwrap();
     let scenario: Scenario = SCENARIO.parse().unwrap();
@@ -119,7 +127,9 @@ fn run_and_check(burn_from_s: Option<f64>) -> f64 {
     let mut checked = 0;
     let mut max_tilt = 0.0f64;
     for r in &result.telemetry.rows {
-        if r.t < 1.0 || r.altitude <= 0.0 {
+        // The contact row (base altitude 0) holds the state interpolated
+        // inside the tick and the estimate of the previous FSW step: skipped.
+        if r.t < 1.0 || r.base_altitude <= 0.0 {
             continue;
         }
         assert!(r.est_valid, "t = {}", r.t);

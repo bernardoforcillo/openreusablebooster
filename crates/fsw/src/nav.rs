@@ -11,6 +11,12 @@
 //! give sequential scalar updates in Joseph form, gated on the normalized
 //! innovation squared (NIS). Measurements are compared with the state brought
 //! back to the measurement instant (latency compensation).
+//!
+//! The position is the CG's. The radar altimeter is mounted at the base point
+//! (nozzle exit plane, body x = 0, the landing-gear contact point), `cg_x`
+//! behind the CG along body +x: it measures
+//! `h_radar = alt(p − cg_x · C_nb·x_b)`. `cg_x` follows the propellant
+//! estimate of the caller (`set_cg_x`).
 
 use crate::config::FswConfig;
 use crate::env::PadFrame;
@@ -90,8 +96,12 @@ pub struct NavState {
     pub f_body: Vec3,
     /// Angular rate relative to ENU of the last IMU sample, body axes, rad/s.
     pub omega_body: Vec3,
-    /// Altitude above the reference sphere, m.
+    /// Altitude of the CG above the reference sphere, m.
     pub altitude: f64,
+    /// Altitude above the reference sphere of the base point (nozzle exit
+    /// plane, body x = 0: landing-gear contact point and radar mount),
+    /// `cg_x` behind the CG along the body x axis, m.
+    pub base_altitude: f64,
     /// Square root of the trace of the 3×3 position covariance, m.
     pub pos_sigma: f64,
     /// Square root of the trace of the 3×3 velocity covariance, m/s.
@@ -151,6 +161,8 @@ pub struct Navigator {
     /// The next propagation follows a change of `burning`.
     burn_step: bool,
     rejects: u32,
+    /// Distance of the CG from the base point along body +x, m.
+    cg_x: f64,
 }
 
 impl Navigator {
@@ -194,6 +206,7 @@ impl Navigator {
             burning: false,
             burn_step: false,
             rejects: 0,
+            cg_x: cfg.vehicle.mass_props(init.prop_mass_kg).cg_x,
         }
     }
 
@@ -316,7 +329,30 @@ impl Navigator {
         rep
     }
 
-    /// Radar altimeter: one scalar update on the altitude above the sphere.
+    /// Radar model at `lag` seconds before the state: predicted range (base
+    /// point altitude) and measurement row. With `n = C_nb·x_b` and `u` the
+    /// local vertical at the base point, `∂h/∂δp = u`, `∂h/∂δv = −lag·u` and,
+    /// with the left attitude error (`δn = δθ × n`),
+    /// `∂h/∂δθ = −cg_x · (n × u)`. The attitude change over the latency is
+    /// neglected.
+    fn radar_model(&self, lag: f64) -> (f64, [f64; N]) {
+        let p_m = self.pos - self.vel * lag;
+        let nose = self.q_nb.rotate(Vec3::new(1.0, 0.0, 0.0));
+        let base = p_m - nose.scale(self.cg_x);
+        let pred = self.pad.altitude(base);
+        let up = self.pad.vec_to_enu(self.pad.to_ecef(base).normalized());
+        let d_att = nose.cross(up).scale(-self.cg_x);
+        let mut h = [0.0; N];
+        for (i, (u, a)) in up.to_array().into_iter().zip(d_att.to_array()).enumerate() {
+            h[IP + i] = u;
+            h[IV + i] = -lag * u;
+            h[ITH + i] = a;
+        }
+        (pred, h)
+    }
+
+    /// Radar altimeter: one scalar update on the base point altitude above
+    /// the sphere.
     pub fn on_radar(&mut self, r: &RadarAltSample) -> UpdateReport {
         let z = r.range_m;
         // Also false for NaN.
@@ -328,14 +364,7 @@ impl Navigator {
         if lag < 0.0 {
             return UpdateReport::default();
         }
-        let p_m = self.pos - self.vel * lag;
-        let pred = self.pad.altitude(p_m);
-        let up = self.pad.vec_to_enu(self.pad.to_ecef(p_m).normalized());
-        let mut h = [0.0; N];
-        for (i, u) in up.to_array().into_iter().enumerate() {
-            h[IP + i] = u;
-            h[IV + i] = -lag * u;
-        }
+        let (pred, h) = self.radar_model(lag);
         let sigma = RADAR_SIGMA_CONST + RADAR_SIGMA_FRAC * z.max(0.0);
         let mut rep = UpdateReport::default();
         self.scalar_update(&h, z - pred, sigma * sigma, &mut rep);
@@ -388,6 +417,13 @@ impl Navigator {
         self.gyro_bias = self.gyro_bias + block(IBG);
     }
 
+    /// Distance of the CG from the base point along body +x (`cg_x` of the
+    /// mass model at the estimated propellant), m. Used by the base altitude
+    /// and the radar model.
+    pub fn set_cg_x(&mut self, cg_x: f64) {
+        self.cg_x = cg_x;
+    }
+
     /// `on`: thrust expected at the instant of the next IMU samples. A change
     /// inflates the velocity process noise of the first following sample.
     pub fn set_burning(&mut self, on: bool) {
@@ -409,6 +445,7 @@ impl Navigator {
             f_body: self.f_body,
             omega_body: self.omega_body,
             altitude: self.pad.altitude(self.pos),
+            base_altitude: self.base_altitude(self.pos, self.q_nb),
             pos_sigma: self.block_sigma(IP),
             vel_sigma: self.block_sigma(IV),
             att_sigma: self.block_sigma(ITH),
@@ -433,7 +470,14 @@ impl Navigator {
             .mul(&Quat::from_rotvec(self.omega_body * d))
             .normalized();
         s.altitude = self.pad.altitude(s.pos);
+        s.base_altitude = self.base_altitude(s.pos, s.q_nb);
         s
+    }
+
+    /// Altitude of the base point of a CG at `pos` with attitude `q_nb`, m.
+    fn base_altitude(&self, pos: Vec3, q_nb: Quat) -> f64 {
+        let nose = q_nb.rotate(Vec3::new(1.0, 0.0, 0.0));
+        self.pad.altitude(pos - nose.scale(self.cg_x))
     }
 
     /// `state_at(t)` in ECEF.
@@ -694,11 +738,13 @@ mod tests {
     fn radar_update_reduces_vertical_sigma() {
         let p = Vec3::new(0.0, 0.0, 50.0);
         let mut nav = nav_at(p, Vec3::ZERO, up_q());
+        // The radar measures the base (nozzle exit) altitude.
+        let base = nav.state().base_altitude;
         // No IMU: the state stays at t = 1 s, measurements are older.
         for i in 0..20u64 {
             let r = nav.on_radar(&RadarAltSample {
                 t: TimeNs(T0_NS - (20 - i) * 5_000_000),
-                range_m: 50.0,
+                range_m: base,
             });
             assert_eq!((r.used, r.rejected, r.implausible), (1, 0, false));
         }
@@ -986,5 +1032,82 @@ mod tests {
         let mut nan = nav.clone();
         nan.pos.y = f64::NAN;
         assert!(!nan.healthy());
+    }
+
+    /// cg_x of the handover propellant of `nav_at` (4000 kg).
+    fn cg_x0() -> f64 {
+        booster().mass_props(4000.0).cg_x
+    }
+
+    #[test]
+    fn state_reports_base_altitude() {
+        // Nose up: the base (nozzle exit) is cg_x below the CG.
+        let p = Vec3::new(0.0, 0.0, 100.0);
+        let mut nav = nav_at(p, Vec3::ZERO, up_q());
+        let s = nav.state();
+        assert!((s.altitude - 100.0).abs() < 1e-6, "{}", s.altitude);
+        assert!(
+            (s.base_altitude - (100.0 - cg_x0())).abs() < 1e-6,
+            "{}",
+            s.base_altitude
+        );
+        // The offset follows the cg_x set by the caller.
+        nav.set_cg_x(14.0);
+        assert!((nav.state().base_altitude - 86.0).abs() < 1e-6);
+        assert!((nav.state_at(t_s(1.0)).base_altitude - 86.0).abs() < 1e-6);
+        // Tilted by 30 degrees: the base is cg_x·cos(30°) below the CG.
+        let tilt = Quat::from_rotvec(Vec3::new(30.0 * DEG, 0.0, 0.0)).mul(&up_q());
+        let nav = nav_at(p, Vec3::ZERO, tilt);
+        let want = 100.0 - cg_x0() * libm::cos(30.0 * DEG);
+        assert!((nav.state().base_altitude - want).abs() < 1e-3);
+    }
+
+    #[test]
+    fn radar_measures_base_altitude() {
+        let (p, v) = (Vec3::new(0.0, 0.0, 300.0), Vec3::new(0.0, 0.0, -50.0));
+        // A range equal to the base altitude agrees with the state.
+        let mut nav = nav_at(p, v, up_q());
+        let base = 300.0 - cg_x0();
+        let r = nav.on_radar(&RadarAltSample {
+            t: TimeNs(T0_NS),
+            range_m: base,
+        });
+        assert_eq!((r.used, r.rejected), (1, 0));
+        assert!(r.nis_sum < 1e-6, "{}", r.nis_sum);
+        assert!((nav.state().pos - p).norm() < 1e-6);
+        // The CG altitude read as a range is cg_x too high: the estimate
+        // moves up.
+        let mut nav = nav_at(p, v, up_q());
+        nav.on_radar(&RadarAltSample {
+            t: TimeNs(T0_NS),
+            range_m: 300.0,
+        });
+        assert!(nav.state().pos.z > p.z + 1.0, "{:?}", nav.state().pos);
+    }
+
+    #[test]
+    fn radar_jacobian_matches_finite_differences() {
+        // Tilted vehicle: the base altitude depends on the attitude.
+        let q = Quat::from_rotvec(Vec3::new(0.2, -0.15, 0.1)).mul(&up_q());
+        let (p, v) = (Vec3::new(30.0, -20.0, 400.0), Vec3::new(3.0, -2.0, -60.0));
+        let nav = nav_at(p, v, q);
+        let lag = 0.01;
+        let (pred, h) = nav.radar_model(lag);
+        let eps = 1e-5;
+        for i in 0..9 {
+            let mut x = nav.clone();
+            let mut dx = [0.0; N];
+            dx[i] = eps;
+            x.inject(&dx);
+            let (pred_x, _) = x.radar_model(lag);
+            let num = (pred_x - pred) / eps;
+            assert!(
+                (num - h[i]).abs() < 1e-3 * (1.0 + h[i].abs()),
+                "column {i}: numeric {num}, analytic {}",
+                h[i]
+            );
+        }
+        // The attitude columns are not all zero for a tilted vehicle.
+        assert!(h[ITH..ITH + 3].iter().any(|x| x.abs() > 0.1), "{h:?}");
     }
 }

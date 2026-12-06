@@ -53,6 +53,10 @@ pub struct Truth {
     pub specific_force_b: Vector3<f64>,
     /// Quota geometrica sopra la sfera di raggio RE [m].
     pub altitude: f64,
+    /// Geometric altitude of the base point (nozzle exit plane, body x = 0,
+    /// where the landing gear touches the ground) above the sphere of radius
+    /// RE [m]. The radar altimeter is mounted there.
+    pub base_altitude: f64,
 }
 
 pub trait Sensor {
@@ -116,7 +120,13 @@ pub(crate) mod test_util {
     use super::Truth;
     use nalgebra::{UnitQuaternion, Vector3};
 
+    /// Truth with the base (nozzle exit) at the same altitude as the CG.
     pub fn truth(altitude: f64) -> Truth {
+        truth_with_base(altitude, altitude)
+    }
+
+    /// Truth with CG altitude `altitude` and base altitude `base_altitude`.
+    pub fn truth_with_base(altitude: f64, base_altitude: f64) -> Truth {
         Truth {
             t: 1.25,
             pos_ecef: Vector3::new(6.4e6, 1.0e3, -2.0e3),
@@ -125,6 +135,7 @@ pub(crate) mod test_util {
             omega_b: Vector3::new(0.01, -0.02, 0.03),
             specific_force_b: Vector3::new(9.8, 0.1, -0.2),
             altitude,
+            base_altitude,
         }
     }
 

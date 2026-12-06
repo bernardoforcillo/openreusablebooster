@@ -1,5 +1,11 @@
 //! Engine-off fall of a point mass, used by the sampler to aim the impact
 //! point and to predict the ignition instant of the flight software.
+//!
+//! The point mass is the CG (`alt_m` is the CG altitude, as in a scenario).
+//! Ground contact, the radar and the flight software use the base point
+//! (nozzle exit plane), `cg_x(prop)` below the CG of a vertical vehicle: the
+//! fall uses the base height `h_base = h − cg_x` for the impact, the radar
+//! threshold and the ignition prediction.
 
 use crate::wiring::vehicle_params;
 use fsw::config::VehicleParams;
@@ -25,15 +31,15 @@ const MIN_SPEED: f64 = 1e-3;
 pub struct BallisticResult {
     /// Impact point (E, N) relative to the start, m.
     pub impact_en: [f64; 2],
-    /// Time of impact (altitude 0), s.
+    /// Time of impact (base height 0), s.
     pub t_fall: f64,
-    /// First instant with altitude below the radar threshold (0 if the fall
-    /// starts below it), s.
+    /// First instant with base height below the radar threshold (0 if the
+    /// fall starts below it), s.
     pub t_below_radar: f64,
     /// First instant, on the 0.1 s grid, at which the flight software would
     /// ignite (`h_stop <= H_IGN`); NaN if not requested or never reached.
     pub t_ign_pred: f64,
-    /// Altitude at `t_ign_pred`, m (NaN if none).
+    /// Base height at `t_ign_pred`, m (NaN if none).
     pub h_ign: f64,
     /// Descent speed at `t_ign_pred`, m/s (NaN if none).
     pub v_d_ign: f64,
@@ -86,7 +92,7 @@ impl Ballistic {
     }
 
     /// Falls from altitude `alt_m` with ground velocity `vel_enu` and
-    /// propellant `prop_kg`, engine off, until altitude 0. With
+    /// propellant `prop_kg`, engine off, until base height 0. With
     /// `find_ignition` also predicts the ignition instant of the flight
     /// software, with its own rule (see `BallisticResult::t_ign_pred`).
     pub fn fall(
@@ -97,12 +103,14 @@ impl Ballistic {
         find_ignition: bool,
     ) -> BallisticResult {
         let m = self.params.dry_mass + prop_kg;
+        // Height of the CG above the base point of a vertical vehicle.
+        let cg_x = self.params.mass_props(prop_kg).cg_x;
         let mut p = [0.0, 0.0, alt_m];
         let mut v = vel_enu;
         let mut r = BallisticResult {
             impact_en: [f64::NAN; 2],
             t_fall: f64::NAN,
-            t_below_radar: if alt_m < self.radar_below_m {
+            t_below_radar: if alt_m - cg_x < self.radar_below_m {
                 0.0
             } else {
                 f64::NAN
@@ -116,7 +124,7 @@ impl Ballistic {
         for k in 0..MAX_STEPS {
             let t = k as f64 * DT;
             if look_for_ignition && k % IGN_EVERY == 0 {
-                let (h, v_d) = (p[2], -v[2]);
+                let (h, v_d) = (p[2] - cg_x, -v[2]);
                 let pred = ignition_prediction(&self.params, h, v_d, m, prop_kg, 1.0);
                 if pred.h_stop <= H_IGN {
                     r.t_ign_pred = t;
@@ -141,16 +149,16 @@ impl Ballistic {
                 p_new[i] += DT * v_mid[i];
                 v_new[i] += DT * a2[i];
             }
-            if p_new[2] <= 0.0 {
-                // Linear interpolation to altitude 0.
-                let f = p[2] / (p[2] - p_new[2]);
+            if p_new[2] <= cg_x {
+                // Linear interpolation to base height 0.
+                let f = (p[2] - cg_x) / (p[2] - p_new[2]);
                 r.impact_en = [p[0] + f * (p_new[0] - p[0]), p[1] + f * (p_new[1] - p[1])];
                 r.t_fall = t + f * DT;
                 break;
             }
             p = p_new;
             v = v_new;
-            if r.t_below_radar.is_nan() && p[2] < self.radar_below_m {
+            if r.t_below_radar.is_nan() && p[2] - cg_x < self.radar_below_m {
                 r.t_below_radar = (k + 1) as f64 * DT;
             }
         }

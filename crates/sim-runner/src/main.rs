@@ -153,13 +153,15 @@ first abort: {}
             s += &format!(
                 "tempo: {:.3} s\nvelocita' al contatto: {:.3} m/s (verticale {:.3} m/s)\n\
                  inclinazione: {:.3} deg\nscarto orizzontale: {:.3} m\n\
-                 propellente rimasto: {:.3} kg\n",
+                 propellente rimasto: {:.3} kg\n\
+                 CG altitude at contact (base on the ground): {:.3} m\n",
                 td.t,
                 td.vel_enu.norm(),
                 td.vel_enu.z,
                 td.tilt_deg,
                 td.horiz_offset_m,
-                td.prop_mass
+                td.prop_mass,
+                td.cg_alt
             );
         }
         (None, Some(last)) => {

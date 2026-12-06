@@ -126,6 +126,33 @@ fn landing_from_6km_without_initial_radar() {
 }
 
 #[test]
+fn landing_targets_base_height_zero() {
+    // The guidance brings the nozzle exit (landing-gear contact point) to the
+    // pad at the touchdown speed V_TD = 1 m/s: at contact the CG is
+    // cg_x·cos(tilt) above the pad. A guidance aiming the CG at height 0
+    // would hit the pad with the base at ~13 m/s (v_ref at h = cg_x).
+    let r = run("scenarios/landing_nominal.toml", LateralLaw::Cascade);
+    let why = report("landing_nominal", &r);
+    assert_eq!(r.end, EndReason::GroundContact, "{why}");
+    let td = r.touchdown.expect("touchdown state");
+    let v = VehicleConfig::load(&repo("vehicles/booster.toml")).unwrap();
+    let cg_x = v.mass_model().properties(td.prop_mass).cg_x;
+    assert!(td.alt.abs() < 1e-6, "base altitude {}", td.alt);
+    let want = cg_x * td.tilt_deg.to_radians().cos();
+    assert!(
+        (td.cg_alt - want).abs() < 0.05,
+        "CG {} vs {want}",
+        td.cg_alt
+    );
+    assert!(
+        td.vel_enu.z < 0.0 && td.vel_enu.z > -2.0,
+        "vertical speed {}
+{why}",
+        td.vel_enu.z
+    );
+}
+
+#[test]
 fn estimate_tracks_truth_during_landing() {
     let r = run("scenarios/landing_nominal.toml", LateralLaw::Cascade);
     let rows = &r.telemetry.rows;

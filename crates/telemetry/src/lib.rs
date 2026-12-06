@@ -32,7 +32,9 @@ pub use parquet_io::{
 /// - 2: aggiunte risposta degli attuatori, letture dei sensori e stima del FSW.
 /// - 3: aggiunti il canale di debug del FSW (`dbg_*`) e la maschera dei guasti
 ///   iniettati (`fault_active`).
-pub const SCHEMA_VERSION: u32 = 3;
+/// - 4: added `base_altitude`, the altitude of the nozzle exit plane (ground
+///   contact point and radar mount); `altitude` stays the CG altitude.
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Tipo di una colonna nel file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +151,7 @@ telemetry_row! {
     fault_code: u32,
     /// Numero cumulativo di campi di comando non finiti ricevuti dal FSW.
     invalid_cmd_count: u32,
-    /// Quota geometrica sopra la sfera, m.
+    /// Quota geometrica sopra la sfera, m (of the CG; see `base_altitude`).
     altitude: f64,
     /// Mach rispetto all'aria (0 senza atmosfera).
     mach: f64,
@@ -218,6 +220,10 @@ telemetry_row! {
     /// Bitmask dei guasti iniettati attivi (verita' di scenario, non vista dal
     /// FSW): IMU 1, GNSS 2, radar 4, spinta 8.
     fault_active: u32,
+    /// Geometric altitude above the sphere of the base point (nozzle exit
+    /// plane, body x = 0): the ground contact point and the radar mount, m.
+    /// The run ends when it reaches 0.
+    base_altitude: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -242,7 +248,7 @@ mod tests {
         assert_eq!(r.values(), v);
         assert_eq!(r.t, 1.0);
         assert!(r.engine_on && r.imu_valid && r.est_valid);
-        assert_eq!(r.fault_active, TelemetryRow::N_COLUMNS as u32);
+        assert_eq!(r.base_altitude, TelemetryRow::N_COLUMNS as f64);
         let idx = |n| TelemetryRow::COLUMNS.iter().position(|c| *c == n).unwrap();
         assert_eq!(r.mode, (idx("mode") + 1) as u32);
         assert_eq!(r.thrust, (idx("thrust") + 1) as f64);
@@ -275,5 +281,8 @@ mod tests {
             assert_eq!(kind(u), ColumnKind::UInt32, "{u}");
         }
         assert_eq!(kind("thrust"), ColumnKind::Float64);
+        assert_eq!(kind("altitude"), ColumnKind::Float64);
+        assert_eq!(kind("base_altitude"), ColumnKind::Float64);
+        assert_eq!(SCHEMA_VERSION, 4);
     }
 }

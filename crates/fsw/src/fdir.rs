@@ -179,7 +179,8 @@ pub struct CycleCheck {
     /// Propellant estimate, kg (may be negative).
     pub prop_est: f64,
     pub nav_healthy: bool,
-    /// Estimated altitude, m.
+    /// Estimated altitude of the base point (radar mount, landing-gear
+    /// contact point), m.
     pub altitude: f64,
 }
 

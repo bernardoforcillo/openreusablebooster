@@ -1,4 +1,8 @@
 //! Radar altimetro: distanza verticale dal suolo, 20 Hz, portata 5000 m.
+//!
+//! The radar is mounted at the base of the vehicle (nozzle exit plane, next
+//! to the landing gear): it measures the altitude of the base point, not of
+//! the CG.
 
 use super::{RADAR_SEED_ID, Sensor, SensorModel, Truth, check_nonneg, check_rate, gauss};
 use msgs::{RadarAltSample, SensorFrame, TimeNs};
@@ -78,11 +82,12 @@ impl Sensor for RadarAltimeter {
         self.config.rate_hz
     }
 
-    /// La distanza e' la quota geometrica (terreno = sfera, fascio verticale).
-    /// Sopra `max_range` restituisce `None` senza consumare numeri casuali.
+    /// The range is the geometric altitude of the base point (ground =
+    /// sphere, vertical beam). Above `max_range` it returns `None` without
+    /// drawing random numbers.
     fn sample(&mut self, truth: &Truth, rng: &mut ChaCha8Rng) -> Option<RadarAltSample> {
         let c = &self.config;
-        let range = truth.altitude;
+        let range = truth.base_altitude;
         if range.is_nan() || range > c.max_range {
             return None;
         }
@@ -118,7 +123,7 @@ impl SensorModel for RadarAltimeter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sensors::test_util::{stats, truth};
+    use crate::sensors::test_util::{stats, truth, truth_with_base};
     use rand::SeedableRng;
 
     #[test]
@@ -144,5 +149,34 @@ mod tests {
         let sigma = 0.5 + 0.005 * 1000.0;
         assert!((m - 1000.0).abs() < 4.0 * sigma / (n as f64).sqrt());
         assert!((sd - sigma).abs() < sigma * 0.03, "{sd}");
+    }
+
+    #[test]
+    fn radar_measures_base_altitude_not_cg() {
+        // Radar mounted at the base: CG 15 m above the nozzle exit.
+        let mut rng = ChaCha8Rng::seed_from_u64(5);
+        let mut r = RadarAltimeter::new();
+        let n = 20_000;
+        let v: Vec<f64> = (0..n)
+            .map(|_| {
+                r.sample(&truth_with_base(1015.0, 1000.0), &mut rng)
+                    .unwrap()
+                    .range_m
+            })
+            .collect();
+        let (m, sd) = stats(&v);
+        // Noise model on the base range.
+        let sigma = 0.5 + 0.005 * 1000.0;
+        assert!((m - 1000.0).abs() < 4.0 * sigma / (n as f64).sqrt(), "{m}");
+        assert!((sd - sigma).abs() < sigma * 0.03, "{sd}");
+        // Max range applies to the base altitude: CG beyond it, base within.
+        assert!(
+            r.sample(&truth_with_base(5010.0, 4995.0), &mut rng)
+                .is_some()
+        );
+        assert!(
+            r.sample(&truth_with_base(5020.0, 5005.0), &mut rng)
+                .is_none()
+        );
     }
 }
