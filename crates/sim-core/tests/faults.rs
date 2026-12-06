@@ -1,6 +1,6 @@
 //! Fault injection and initial offset (Plan 2, Task 3).
 
-use msgs::{CommandFrame, FlightComputer, SensorFrame};
+use msgs::{CommandFrame, FlightComputer, GearCommand, SensorFrame};
 use sim_core::scenario::Scenario;
 use sim_core::sim::{RunResult, Simulation};
 use sim_core::telemetry::TelemetryRow;
@@ -37,6 +37,7 @@ fn full_thrust() -> ConstFsw {
         throttle: 1.0,
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
+        gear: GearCommand::Stow,
     })
 }
 

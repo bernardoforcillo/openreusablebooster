@@ -21,9 +21,18 @@ pub struct RadarAltSample {
     pub range_m: f64,
 }
 
+/// Landing gear state report from the simulator (or hardware) to the FSW.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GearReport {
+    /// 0 = stowed, 1 = locked down.
+    pub position: f64,
+    pub locked: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct SensorFrame {
     pub imu: Option<ImuSample>,
     pub gnss: Option<GnssFix>,
     pub radar: Option<RadarAltSample>,
+    pub gear: Option<GearReport>,
 }

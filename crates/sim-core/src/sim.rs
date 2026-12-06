@@ -236,6 +236,7 @@ pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u
             throttle,
             gimbal_pitch_rad,
             gimbal_yaw_rad,
+            gear: raw.gear,
         },
         invalid,
     )
@@ -281,6 +282,9 @@ fn merge(dst: &mut SensorFrame, src: &SensorFrame) {
     }
     if src.radar.is_some() {
         dst.radar = src.radar;
+    }
+    if src.gear.is_some() {
+        dst.gear = src.gear;
     }
 }
 
@@ -1014,6 +1018,7 @@ fn lerp_state(a: &RigidBodyState, b: &RigidBodyState, f: f64) -> RigidBodyState 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use msgs::GearCommand;
 
     #[test]
     fn thrust_along_x_without_gimbal() {
@@ -1039,6 +1044,17 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_keeps_gear_command() {
+        let raw = CommandFrame {
+            throttle: f64::NAN,
+            gear: GearCommand::Deploy,
+            ..CommandFrame::SAFE
+        };
+        let (c, n) = sanitize_command(&raw, 0.1);
+        assert_eq!((c.gear, c.engine_on, n), (GearCommand::Deploy, false, 1));
+    }
+
+    #[test]
     fn sanitize_rules() {
         let max = 0.1;
         let (c, n) = sanitize_command(
@@ -1047,6 +1063,7 @@ mod tests {
                 throttle: -3.0,
                 gimbal_pitch_rad: 2.0,
                 gimbal_yaw_rad: -2.0,
+                gear: GearCommand::Stow,
             },
             max,
         );
@@ -1066,6 +1083,7 @@ mod tests {
                 throttle: f64::NAN,
                 gimbal_pitch_rad: f64::NAN,
                 gimbal_yaw_rad: f64::NEG_INFINITY,
+                gear: GearCommand::Stow,
             },
             max,
         );
@@ -1135,5 +1153,20 @@ mod tests {
             (dst.imu, dst.gnss, dst.radar),
             (Some(imu(2)), None, Some(radar))
         );
+        assert_eq!(dst.gear, None);
+        let gear = msgs::GearReport {
+            position: 0.5,
+            locked: false,
+        };
+        merge(
+            &mut dst,
+            &SensorFrame {
+                gear: Some(gear),
+                ..SensorFrame::default()
+            },
+        );
+        assert_eq!(dst.gear, Some(gear));
+        merge(&mut dst, &SensorFrame::default());
+        assert_eq!(dst.gear, Some(gear));
     }
 }

@@ -6,7 +6,9 @@ use fsw::config::{LateralLaw, VehicleParams};
 use fsw::engine::ThrottleModel;
 use fsw::math::{Quat, Vec3};
 use fsw::nav::Navigator;
-use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs};
+use msgs::{
+    CommandFrame, FlightComputer, FswMode, FswStatus, GearCommand, NavEstimate, SensorFrame, TimeNs,
+};
 use sim_core::scenario::Scenario;
 use sim_core::sim::Simulation;
 use sim_models::vehicle::VehicleConfig;
@@ -97,6 +99,7 @@ impl FlightComputer for NavOnly {
                 throttle: 0.7,
                 gimbal_pitch_rad: 0.0,
                 gimbal_yaw_rad: 0.0,
+                gear: GearCommand::Stow,
             },
             _ => CommandFrame::SAFE,
         };
