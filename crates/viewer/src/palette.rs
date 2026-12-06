@@ -14,7 +14,7 @@ pub const PAD: [f32; 4] = [0.25, 0.25, 0.25, 1.0];
 /// Booster body. sRGB ≈ (243, 243, 246).
 pub const BOOSTER_BODY: [f32; 4] = [0.90, 0.90, 0.92, 1.0];
 
-/// Legs and engine base. sRGB ≈ (108, 108, 114).
+/// Engine base. sRGB ≈ (108, 108, 114).
 pub const BOOSTER_DARK: [f32; 4] = [0.15, 0.15, 0.17, 1.0];
 
 /// Direction towards the sun (ENU): south-east, high. Not unit length
@@ -45,3 +45,15 @@ pub const GRID: [f32; 4] = [0.20, 0.24, 0.20, 1.0];
 
 /// Marker of the booster position in far views. sRGB ≈ (108, 255, 108).
 pub const BOOSTER_MARKER: [f32; 4] = [0.15, 1.0, 0.15, 1.0];
+
+/// Leg, load below 50 % of the failure load (as `BOOSTER_DARK`).
+pub const LEG_OK: [f32; 4] = BOOSTER_DARK;
+
+/// Leg at 50 % of the failure load or more. sRGB ≈ (243, 160, 30).
+pub const LEG_WARN: [f32; 4] = [0.90, 0.35, 0.01, 1.0];
+
+/// Leg at 90 % of the failure load or more. sRGB ≈ (243, 30, 30).
+pub const LEG_OVER: [f32; 4] = [0.90, 0.01, 0.01, 1.0];
+
+/// Failed leg. sRGB ≈ (255, 0, 160).
+pub const LEG_FAILED: [f32; 4] = [1.0, 0.0, 0.35, 1.0];

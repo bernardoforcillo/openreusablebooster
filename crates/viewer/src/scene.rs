@@ -6,6 +6,7 @@
 
 use crate::camera::{CameraView, booster_focus};
 use crate::flight::Flight;
+use crate::gear::{LEGS, leg_color, leg_segment};
 use crate::mesh::BOOSTER_CG_X_M;
 use crate::palette::{BOOSTER_MARKER, EST_TRAJ, GRID, THRUST, TRUE_TRAJ, VELOCITY};
 use crate::sample::Sample;
@@ -57,6 +58,7 @@ pub enum MeshKind {
     Ground,
     Pad,
     Plume,
+    Leg,
 }
 
 impl MeshKind {
@@ -73,6 +75,8 @@ pub struct MeshDraw {
     pub mesh: MeshKind,
     pub model: Mat4,
     pub unlit: bool,
+    /// Multiplies the vertex colour: `[1.0; 4]` for every non-leg draw.
+    pub tint: [f32; 4],
 }
 
 /// Vertex of a line segment, position relative to the eye. Matches the
@@ -166,6 +170,56 @@ pub fn plume_model(sample: &Sample, view: &CameraView) -> Option<Mat4> {
     let model =
         Mat4::from_scale_rotation_translation(scale.as_vec3(), rot.as_quat(), view.rel(nozzle));
     model.is_finite().then_some(model)
+}
+
+/// The four leg draws of `sample`: the unit prism of `mesh::leg_mesh` mapped
+/// from the hinge to the foot (gear position and stroke from the sample),
+/// relative to the eye and tinted by the load. Empty if the state is not
+/// finite.
+pub fn leg_draws(sample: &Sample, view: &CameraView) -> Vec<MeshDraw> {
+    let nozzle = nozzle_world(sample);
+    if !(nozzle.is_finite() && sample.att.is_finite() && sample.gear_pos.is_finite()) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(LEGS);
+    for i in 0..LEGS {
+        let stroke = if sample.leg_stroke[i].is_finite() {
+            sample.leg_stroke[i]
+        } else {
+            0.0
+        };
+        let (hinge, foot) = leg_segment(i, sample.gear_pos, stroke);
+        let hinge_w = nozzle + sample.att * hinge;
+        let axis = sample.att * (foot - hinge);
+        let Some(dir) = axis.try_normalize() else {
+            continue;
+        };
+        // Side axis: tangent of the leg's plane (the rod stays in the plane
+        // through the body axis and the leg azimuth), so every leg keeps the
+        // same orientation of its square section.
+        let radial = DVec3::new(0.0, hinge.y, hinge.z).normalize();
+        let tangent = sample.att * DVec3::X.cross(radial);
+        let Some(side) = (tangent - dir * tangent.dot(dir)).try_normalize() else {
+            continue;
+        };
+        let up = dir.cross(side);
+        let model = Mat4::from_cols(
+            axis.as_vec3().extend(0.0),
+            side.as_vec3().extend(0.0),
+            up.as_vec3().extend(0.0),
+            view.rel(hinge_w).extend(1.0),
+        );
+        if !model.is_finite() {
+            continue;
+        }
+        out.push(MeshDraw {
+            mesh: MeshKind::Leg,
+            model,
+            unlit: false,
+            tint: leg_color(sample.leg_load[i], sample.leg_failed[i]),
+        });
+    }
+    out
 }
 
 /// Accumulates line segments relative to the eye.
@@ -267,12 +321,14 @@ pub fn build_scene(
             mesh: MeshKind::Ground,
             model: Mat4::from_translation(view.rel(DVec3::new(eye.x, eye.y, 0.0))),
             unlit: false,
+            tint: [1.0; 4],
         },
         MeshDraw {
             mesh: MeshKind::Pad,
             model: Mat4::from_translation(view.rel(DVec3::new(0.0, 0.0, PAD_HEIGHT_M)))
                 * Mat4::from_scale(Vec3::new(PAD_RADIUS_M, PAD_RADIUS_M, 1.0)),
             unlit: false,
+            tint: [1.0; 4],
         },
     ];
     let origin = booster_origin_world(sample);
@@ -281,6 +337,7 @@ pub fn build_scene(
             mesh: MeshKind::Booster,
             model: Mat4::from_translation(view.rel(origin)) * Mat4::from_quat(sample.att.as_quat()),
             unlit: false,
+            tint: [1.0; 4],
         });
     }
     if let Some(model) = plume_model(sample, &view) {
@@ -288,8 +345,11 @@ pub fn build_scene(
             mesh: MeshKind::Plume,
             model,
             unlit: true,
+            tint: [1.0; 4],
         });
     }
+
+    draws.extend(leg_draws(sample, &view));
 
     let mut grid = Lines {
         view: &view,
@@ -402,6 +462,108 @@ mod tests {
         assert!(find(&frame, MeshKind::Booster).is_none());
         assert!(find(&frame, MeshKind::Ground).is_some());
         assert!(find(&frame, MeshKind::Pad).is_some());
+        assert!(frame.draws.iter().all(|d| d.model.is_finite()));
+    }
+
+    /// Upright v5 flight with the nozzle 0.5 m above the foot plane
+    /// (`cg_to_base` 14.0, CG at 14.5 m), gear deployed and unloaded.
+    fn standing_flight() -> Flight {
+        let rows = 3;
+        let mut s = SynthFlight::descent(rows);
+        s.version(Some("5"))
+            .attitude([0.5, -0.5, -0.5, -0.5])
+            .place([0.0, 0.0, 14.5])
+            .set("base_altitude", Col::F64(vec![0.0; rows]))
+            .set("gear_pos", Col::F64(vec![1.0; rows]));
+        for k in 1..=LEGS {
+            s.set(&format!("leg_load_n_{k}"), Col::F64(vec![0.0; rows]))
+                .set(&format!("leg_stroke_m_{k}"), Col::F64(vec![0.0; rows]))
+                .set(&format!("leg_failed_{k}"), Col::Bool(vec![false; rows]));
+        }
+        s.flight()
+    }
+
+    fn legs_of(frame: &SceneFrame) -> Vec<MeshDraw> {
+        frame
+            .draws
+            .iter()
+            .copied()
+            .filter(|d| d.mesh == MeshKind::Leg)
+            .collect()
+    }
+
+    #[test]
+    fn feet_rest_on_the_ground_for_a_settled_v5_flight() {
+        let f = standing_flight();
+        let s = f.sample(0.0);
+        assert!((s.cg_to_base - 14.0).abs() < 1e-9);
+        let frame = scene_at(&f, 0.0, &SceneOptions::default());
+        let eye_z = frame.view.eye.z as f32;
+        let legs = legs_of(&frame);
+        assert_eq!(legs.len(), LEGS);
+        let nozzle = nozzle_world(&s);
+        for (i, d) in legs.iter().enumerate() {
+            let foot = d.model.transform_point3(Vec3::X);
+            assert!(
+                (foot.z + eye_z).abs() < 1e-3,
+                "foot {i} at z = {}",
+                foot.z + eye_z
+            );
+            let hinge = d.model.transform_point3(Vec3::ZERO);
+            let (h_body, _) = leg_segment(i, 1.0, 0.0);
+            let expect = frame.view.rel(nozzle + s.att * h_body);
+            assert!((hinge - expect).length() < 1e-3, "hinge {i}");
+        }
+    }
+
+    #[test]
+    fn legs_follow_gear_pos() {
+        let mut synth = SynthFlight::descent(3);
+        synth
+            .version(Some("5"))
+            .attitude([0.5, -0.5, -0.5, -0.5])
+            .place([0.0, 0.0, 100.0])
+            .set("gear_pos", Col::F64(vec![0.0; 3]));
+        let f = synth.flight();
+        let s = f.sample(0.0);
+        let frame = scene_at(&f, 0.0, &SceneOptions::default());
+        let eye_z = frame.view.eye.z as f32;
+        let nozzle_z = nozzle_world(&s).z as f32;
+        let legs = legs_of(&frame);
+        assert_eq!(legs.len(), LEGS);
+        for d in legs {
+            let foot_z = d.model.transform_point3(Vec3::X).z + eye_z;
+            assert!(foot_z > nozzle_z + 10.0, "stowed foot at {foot_z}");
+        }
+    }
+
+    #[test]
+    fn overloaded_leg_is_tinted() {
+        let rows = 3;
+        let mut synth = SynthFlight::descent(rows);
+        synth
+            .version(Some("5"))
+            .set("gear_pos", Col::F64(vec![1.0; rows]));
+        for k in 1..=LEGS {
+            let load = if k == 1 { 3.2e5 } else { 0.0 };
+            synth
+                .set(&format!("leg_load_n_{k}"), Col::F64(vec![load; rows]))
+                .set(&format!("leg_stroke_m_{k}"), Col::F64(vec![0.0; rows]))
+                .set(&format!("leg_failed_{k}"), Col::Bool(vec![k == 2; rows]));
+        }
+        let f = synth.flight();
+        let legs = legs_of(&scene_at(&f, 0.0, &SceneOptions::default()));
+        assert_eq!(legs[0].tint, crate::palette::LEG_OVER);
+        assert_eq!(legs[1].tint, crate::palette::LEG_FAILED);
+        assert_eq!(legs[2].tint, crate::palette::LEG_OK);
+        assert_eq!(legs[3].tint, crate::palette::LEG_OK);
+    }
+
+    #[test]
+    fn scene_has_four_leg_draws() {
+        let f = SynthFlight::descent(2).flight();
+        let frame = scene_at(&f, 0.0, &SceneOptions::default());
+        assert_eq!(legs_of(&frame).len(), 4);
         assert!(frame.draws.iter().all(|d| d.model.is_finite()));
     }
 

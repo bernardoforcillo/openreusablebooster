@@ -8,7 +8,7 @@
 //! `DRAW_STRIDE`).
 
 use crate::gpu::{DEPTH_FORMAT, Gpu};
-use crate::mesh::{Mesh, Vertex, booster_mesh, ground_mesh, pad_mesh, plume_mesh};
+use crate::mesh::{Mesh, Vertex, booster_mesh, ground_mesh, leg_mesh, pad_mesh, plume_mesh};
 use crate::palette::{AMBIENT, LIGHT_DIR, SKY};
 use crate::scene::{LineVertex, MeshKind, SceneFrame};
 use bytemuck::{Pod, Zeroable};
@@ -51,17 +51,18 @@ struct FrameUniform {
 }
 
 /// Per-draw uniform, matching the `DrawUniform` struct in `mesh.wgsl`
-/// (WGSL size 80 bytes).
+/// (WGSL size 96 bytes: the vec4 `tint` is aligned to 16).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct DrawUniform {
     model: [[f32; 4]; 4],
     unlit: u32,
     _pad: [u32; 3],
+    tint: [f32; 4],
 }
 
 const _: () = assert!(size_of::<FrameUniform>() == 80);
-const _: () = assert!(size_of::<DrawUniform>() == 80);
+const _: () = assert!(size_of::<DrawUniform>() == 96);
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
@@ -155,6 +156,7 @@ pub struct SceneRenderer {
     ground: GpuMesh,
     pad: GpuMesh,
     plume: GpuMesh,
+    leg: GpuMesh,
     depth: Option<(wgpu::TextureView, [u32; 2])>,
 }
 
@@ -219,7 +221,12 @@ fn line_pipeline(
     })
 }
 
-fn uniform_layout(device: &wgpu::Device, label: &str, dynamic: bool) -> wgpu::BindGroupLayout {
+fn uniform_layout(
+    device: &wgpu::Device,
+    label: &str,
+    dynamic: bool,
+    size: usize,
+) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -228,7 +235,7 @@ fn uniform_layout(device: &wgpu::Device, label: &str, dynamic: bool) -> wgpu::Bi
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: dynamic,
-                min_binding_size: wgpu::BufferSize::new(80),
+                min_binding_size: wgpu::BufferSize::new(size as u64),
             },
             count: None,
         }],
@@ -242,8 +249,8 @@ impl SceneRenderer {
             label: Some("mesh.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mesh.wgsl").into()),
         });
-        let frame_layout = uniform_layout(device, "frame", false);
-        let draw_layout = uniform_layout(device, "draw", true);
+        let frame_layout = uniform_layout(device, "frame", false, size_of::<FrameUniform>());
+        let draw_layout = uniform_layout(device, "draw", true, size_of::<DrawUniform>());
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh"),
             bind_group_layouts: &[Some(&frame_layout), Some(&draw_layout)],
@@ -348,6 +355,7 @@ impl SceneRenderer {
             ground: GpuMesh::new(device, &ground_mesh(), "ground"),
             pad: GpuMesh::new(device, &pad_mesh(), "pad"),
             plume: GpuMesh::new(device, &plume_mesh(), "plume"),
+            leg: GpuMesh::new(device, &leg_mesh(), "leg"),
             depth: None,
         }
     }
@@ -358,6 +366,7 @@ impl SceneRenderer {
             MeshKind::Ground => &self.ground,
             MeshKind::Pad => &self.pad,
             MeshKind::Plume => &self.plume,
+            MeshKind::Leg => &self.leg,
         }
     }
 
@@ -420,6 +429,7 @@ impl SceneRenderer {
                     model: d.model.to_cols_array_2d(),
                     unlit: u32::from(d.unlit),
                     _pad: [0; 3],
+                    tint: d.tint,
                 };
                 let at = i * DRAW_STRIDE as usize;
                 bytes[at..at + size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(&u));
