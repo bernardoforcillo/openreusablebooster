@@ -287,7 +287,12 @@ mod tests {
         let mut n = 0;
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
-            if p.extension().is_some_and(|x| x == "toml") {
+            // Campaign files (`*_campaign.toml`) live next to the scenarios
+            // but are not scenarios.
+            let campaign = p
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy().ends_with("_campaign"));
+            if p.extension().is_some_and(|x| x == "toml") && !campaign {
                 let s = Scenario::load(&p).unwrap();
                 assert_eq!(s.initial.offset_en_m, [0.0, 0.0]);
                 assert!(s.faults.is_empty());

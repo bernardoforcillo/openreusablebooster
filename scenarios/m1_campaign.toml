@@ -1,0 +1,40 @@
+# M1 Monte Carlo campaign (Plan 2, Decisions 7-10). The success tolerances and
+# the targets are fixed here before any measurement.
+name = "m1"
+base_scenario = "landing_nominal.toml"   # relative to this file
+runs = 1000
+seed = 2026
+fault_fraction = 0.3
+lateral = "cascade"                      # "cascade" | "zem_zev"
+
+[envelope]
+alt_m = [3000.0, 6000.0]
+descent_mps = [200.0, 350.0]
+offset_radius_m = 500.0
+iip_error_radius_m = 50.0
+tilt_max_deg = 10.0
+tilt_jitter_deg = 5.0
+omega_max_deg_s = 0.5
+prop_base_kg = 2500.0
+prop_margin_frac = [0.05, 0.15]          # fraction of the dry mass, above the base
+
+[faults]
+onset_min_s = 2.0
+onset_after_ignition_s = 3.0
+radar_onset_below_m = 4900.0
+thrust_factor = [0.5, 0.75]
+imu_noise_factor = [10.0, 20.0]
+gnss_noise_factor = [10.0, 20.0]
+radar_noise_factor = [5.0, 10.0]
+
+[success]
+max_vertical_speed_mps = 3.0
+max_horizontal_speed_mps = 1.5
+max_tilt_deg = 5.0
+max_rate_deg_s = 5.0
+max_offset_m = 10.0
+
+[targets]
+min_landing_pct = 95.0
+min_detection_pct = 95.0
+max_false_abort_pct = 1.0
