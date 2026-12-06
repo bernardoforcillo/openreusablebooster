@@ -32,18 +32,35 @@
 //!   aerodynamics are re-evaluated at every RK4 stage (wind at the instant
 //!   the tick starts). If the propellant would run out within the tick, thrust and flow rate
 //!   are scaled so that the propellant reaches exactly 0 at the end of the tick.
-//! - Ground: the lowest point of the vehicle is the base point, the centre
-//!   of the nozzle exit plane (body x = 0), where the landing gear touches
-//!   the ground: `p_base = pos - cg_x(prop) · x_body`. The run ends at the
-//!   first crossing of the base altitude `|p_base| - RE` from > 0 to <= 0,
-//!   with the state linearly interpolated to base altitude 0. The touchdown
-//!   metrics are those of the vehicle (CG velocity, tilt, body rate) at that
-//!   instant; the horizontal offset is the base point's. `initial.alt_m` is
-//!   the CG altitude: a start with the base at or below the ground is an
-//!   immediate contact at t = 0, never flight through the ground.
-//! - The radar altimeter is mounted at the base and measures its altitude
+//! - Ground contact ([`crate::contact`]): four landing legs, deployed and
+//!   locked by the gear actuator (updated with the other actuators in step
+//!   (3)), push on the ground as spring-dampers with regularized Coulomb
+//!   friction; the foot loads are evaluated at every RK4 stage. Only locked,
+//!   intact legs push. Structural probes (nozzle exit and body rings) and the
+//!   feet of an unlocked gear carry no force: touching the ground with them
+//!   is a structural impact. While the gear is locked and a foot is within
+//!   [`CONTACT_SUBSTEP_GATE_M`] of the ground the tick is propagated with
+//!   `n_sub` RK4 sub-steps (stiff friction roll mode, see
+//!   [`crate::contact::CONTACT_RK4_Z`]); otherwise one RK4 step as before.
+//! - The first contact of any foot or probe (lowest point from > 0 to <= 0 in
+//!   a tick) records the [`TouchdownState`], linearly interpolated to the
+//!   crossing; integration continues from the end of the tick. From then on a
+//!   [`ContactMonitor`] ends the run (Settled, TippedOver, LegFailure,
+//!   StructuralImpact, SettleTimeout) with a final telemetry row at the end of
+//!   the tick that carries the end reason. `initial.alt_m` is the CG
+//!   altitude: a start with a probe or an unlocked foot at or below the ground
+//!   is an immediate structural impact at t = 0, never flight through the
+//!   ground; locked feet below the ground at t = 0 are a vehicle standing on
+//!   its legs.
+//! - `base_altitude` (telemetry) is the foot-plane centre (body x =
+//!   `-foot_below_nozzle_m`), the FSW landing reference. The radar altimeter
+//!   stays at the nozzle exit and measures its altitude
 //!   (`Truth::nozzle_altitude`).
 
+use crate::contact::{
+    CONTACT_SUBSTEP_GATE_M, ContactMonitor, ContactObs, FeetLoads, GearSnapshot, contact_substeps,
+    feet_loads, friction_roll_lambda_max, ground_rate_deg_s, ground_speed, probe_check, tilt_deg,
+};
 use crate::dynamics::{Loads, derivatives};
 use crate::integrator::rk4_step;
 use crate::scenario::{Scenario, ScenarioError};
@@ -64,8 +81,8 @@ use sim_models::faults::{
 };
 use sim_models::sensors::{SensorModel, Truth};
 use sim_models::vehicle::{
-    Aero, ConfigError, Engine, EngineOutput, MassProperties, MassProps, SensorsConfig,
-    VehicleConfig,
+    Aero, ConfigError, Engine, EngineOutput, GearAero, GearState, LEGS, LandingGear,
+    MassProperties, MassProps, SensorsConfig, VehicleConfig, structural_probes,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -97,13 +114,55 @@ impl fmt::Display for SimError {
 
 impl std::error::Error for SimError {}
 
+/// Why the run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndReason {
-    GroundContact,
+    /// `duration_s` reached (with or without a contact).
     Timeout,
+    /// At rest on the legs after the first contact.
+    Settled,
+    /// Tilt above `TIP_OVER_DEG` after the first contact.
+    TippedOver,
+    /// A leg load above `leg_max_load_n`.
+    LegFailure,
+    /// A structural probe or an unlocked foot hit the ground.
+    StructuralImpact,
+    /// Not settled `SETTLE_TIMEOUT_S` after the first contact.
+    SettleTimeout,
 }
 
-/// State at ground contact, linearly interpolated to base altitude 0.
+impl EndReason {
+    /// Telemetry code, 1..=6 in the order of `telemetry::END_REASONS`.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Timeout => 1,
+            Self::Settled => 2,
+            Self::TippedOver => 3,
+            Self::LegFailure => 4,
+            Self::StructuralImpact => 5,
+            Self::SettleTimeout => 6,
+        }
+    }
+}
+
+/// State at the end of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EndState {
+    pub t: f64,
+    pub tilt_deg: f64,
+    /// Horizontal distance of the foot-plane centre from the pad, m.
+    pub foot_offset_m: f64,
+    /// Bit i set: leg i + 1 failed.
+    pub failed_legs: u8,
+    /// Largest leg normal load of the run, N.
+    pub peak_leg_load_n: f64,
+    /// Ground-relative CG speed, m/s, and body rate relative to the Earth, deg/s.
+    pub speed_mps: f64,
+    pub rate_deg_s: f64,
+}
+
+/// State at the first ground contact of any foot or probe, linearly
+/// interpolated to the crossing of the lowest point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TouchdownState {
     pub t: f64,
@@ -111,14 +170,13 @@ pub struct TouchdownState {
     pub vel_enu: Vector3<f64>,
     /// Angle between body +x and the local vertical, degrees.
     pub tilt_deg: f64,
-    /// Horizontal distance (E, N) of the base point from the pad, m.
+    /// Horizontal distance (E, N) of the foot-plane centre from the pad, m.
     pub horiz_offset_m: f64,
     pub prop_mass: f64,
-    /// Geometric altitude of the base point of the interpolated state (~0;
-    /// negative only for an immediate contact at t = 0), m.
+    /// Geometric altitude of the lowest contact point (feet and probes) of
+    /// the interpolated state (~0; negative only for a contact at t = 0), m.
     pub alt: f64,
-    /// Geometric altitude of the CG of the interpolated state (~cg_x·cos
-    /// tilt), m.
+    /// Geometric altitude of the CG of the interpolated state, m.
     pub cg_alt: f64,
     /// Inertial angular velocity in body axes, rad/s (interpolated state).
     pub omega_b: Vector3<f64>,
@@ -135,6 +193,7 @@ pub struct RunResult {
     pub first_abort_t: Option<f64>,
     /// Minimum `onset_s` among the faults with `onset_s` <= the final time of the run.
     pub fault_onset_t: Option<f64>,
+    pub end_state: EndState,
 }
 
 /// Aerodynamic loads in body axes.
@@ -150,10 +209,14 @@ pub struct AeroLoads {
 
 /// Aerodynamic forces from the air-relative velocity in body axes.
 ///
+/// The gear increment `gear` is applied to the table coefficients
+/// ([`GearAero::apply`]); `GearAero::NONE` leaves them unchanged.
+///
 /// Returns zero (including Mach and aoa) if `|v_rel_b| < MIN_AIRSPEED` or it is not
 /// finite.
 pub fn aero_loads(
     aero: &dyn Aero,
+    gear: &GearAero,
     v_rel_b: &Vector3<f64>,
     density: f64,
     speed_of_sound: f64,
@@ -175,7 +238,7 @@ pub fn aero_loads(
         0.0
     };
     let aoa = (v_rel_b.x / v).clamp(-1.0, 1.0).acos();
-    let c = aero.coeffs(mach, aoa);
+    let c = gear.apply(aero.coeffs(mach, aoa), aoa, ref_area);
     let qs = 0.5 * density * v * v * ref_area;
     let axial = Vector3::new(-c.ca * qs, 0.0, 0.0);
     let cross = Vector3::new(0.0, v_rel_b.y, v_rel_b.z);
@@ -404,8 +467,10 @@ struct Air {
 
 /// Loads evaluated at the start of a tick.
 struct TickForces {
-    /// Non-gravitational forces (thrust + aero) in body axes.
+    /// Non-gravitational forces (thrust + aero + feet) in body axes.
     nongrav_b: Vector3<f64>,
+    /// Foot loads of the gear snapshot used for the tick.
+    feet: FeetLoads,
     thrust_f_b: Vector3<f64>,
     thrust_t_b: Vector3<f64>,
     mdot: f64,
@@ -450,6 +515,26 @@ struct LogCtx {
     sensors: SensorFrame,
     estimate: Option<NavEstimate>,
     debug: FswDebug,
+    /// Gear actuator state after the last update.
+    gear: GearState,
+    /// Failed legs.
+    failed: [bool; LEGS],
+}
+
+impl LogCtx {
+    fn snapshot(&self) -> GearSnapshot {
+        GearSnapshot {
+            pos: self.gear.pos,
+            locked: self.gear.locked,
+            failed: self.failed,
+        }
+    }
+}
+
+/// Contact bookkeeping of a run.
+struct ContactRun {
+    touchdown: Option<TouchdownState>,
+    peak_leg_load_n: f64,
 }
 
 /// Simulation of a booster with an external flight software.
@@ -467,6 +552,16 @@ pub struct Simulation {
     pad_enu: Matrix3<f64>,
     /// ECEF -> ENU rotation of the pad.
     q_enu_ecef: UnitQuaternion<f64>,
+    gear: LandingGear,
+    /// Structural probes, body axes from the nozzle exit centre.
+    probes: Vec<Vector3<f64>>,
+    /// Upper bound of the distance of any probe or foot (any gear position)
+    /// from the nozzle exit centre, m.
+    reach_m: f64,
+    /// RK4 sub-steps of a contact tick.
+    contact_substeps: u32,
+    /// Fault hook: the gear never locks.
+    gear_lock_fails: bool,
 }
 
 impl Simulation {
@@ -531,7 +626,21 @@ impl Simulation {
         let pad_lat = scenario.pad_lat_deg.to_radians();
         let pad_lon = scenario.pad_lon_deg.to_radians();
         let pad_enu = enu_basis(pad_lat, pad_lon);
+        let gear = vehicle.landing_gear();
+        let probes = structural_probes(&vehicle.geometry, vehicle.landing_gear.probe_spacing_m);
+        let leg_reach = (0..LEGS)
+            .map(|i| gear.hinge_body(i).norm() + gear.leg_length_m())
+            .fold(0.0, f64::max);
+        let reach_m = probes.iter().map(|p| p.norm()).fold(leg_reach, f64::max);
+        let lambda_max =
+            friction_roll_lambda_max(&vehicle.landing_gear, vehicle.mass.dry_inertia[0]);
+        let contact_substeps = contact_substeps(1.0 / f64::from(p), lambda_max);
         Ok(Self {
+            gear,
+            probes,
+            reach_m,
+            contact_substeps,
+            gear_lock_fails: false,
             models,
             sched,
             slots,
@@ -549,6 +658,18 @@ impl Simulation {
 
     pub fn scenario(&self) -> &Scenario {
         &self.scenario
+    }
+
+    /// Fault hook: the gear of the next runs never locks.
+    pub fn set_gear_lock_failure(&mut self, fails: bool) {
+        self.gear_lock_fails = fails;
+    }
+
+    /// Altitudes above the sphere of the four feet of state `s` at gear
+    /// position `pos`, m.
+    pub fn foot_altitudes(&self, s: &RigidBodyState, pos: f64) -> [f64; LEGS] {
+        let cg_x = self.models.mass.properties(s.prop_mass).cg_x;
+        std::array::from_fn(|i| self.point_altitude(s, cg_x, &self.gear.foot_body(i, pos)))
     }
 
     /// Initial state in ECI (= ECEF at t = 0).
@@ -609,7 +730,7 @@ impl Simulation {
         }
     }
 
-    fn aero_at(&self, s: &RigidBodyState, air: &Air, cg_x: f64) -> AeroLoads {
+    fn aero_at(&self, s: &RigidBodyState, air: &Air, cg_x: f64, gear: &GearAero) -> AeroLoads {
         let v_rel_b = s.att_ib.inverse_transform_vector(&air.v_rel_i);
         if air.density <= 0.0 {
             return AeroLoads {
@@ -621,6 +742,7 @@ impl Simulation {
         }
         aero_loads(
             self.models.aero.as_ref(),
+            gear,
             &v_rel_b,
             air.density,
             air.speed_of_sound,
@@ -629,7 +751,9 @@ impl Simulation {
         )
     }
 
-    /// Loads with the actual throttle `throttle` (0 = off).
+    /// Loads with the actual throttle `throttle` (0 = off) and the gear
+    /// `gear`.
+    #[allow(clippy::too_many_arguments)]
     fn forces(
         &self,
         s: &RigidBodyState,
@@ -638,6 +762,7 @@ impl Simulation {
         mp: &MassProps,
         dt: f64,
         t: f64,
+        gear: &GearSnapshot,
     ) -> TickForces {
         let air = self.air(s, t);
         let out = self
@@ -654,9 +779,11 @@ impl Simulation {
             mdot *= k;
         }
         let (thrust_f_b, thrust_t_b) = thrust_loads(thrust, gimbal, mp.cg_x);
-        let a = self.aero_at(s, &air, mp.cg_x);
+        let a = self.aero_at(s, &air, mp.cg_x, &self.gear.aero(gear.pos));
+        let feet = feet_loads(s, mp.cg_x, &self.gear, gear);
         TickForces {
-            nongrav_b: thrust_f_b + a.force_b,
+            nongrav_b: thrust_f_b + a.force_b + feet.force_b,
+            feet,
             thrust_f_b,
             thrust_t_b,
             mdot,
@@ -666,19 +793,56 @@ impl Simulation {
         }
     }
 
-    /// Base point (nozzle exit plane, body x = 0) in ECI: `cg_x(prop)` behind
-    /// the CG along the body x axis.
-    fn base_point_i(&self, s: &RigidBodyState) -> Vector3<f64> {
+    /// Body point `p_body` (origin at the nozzle exit centre) in ECI.
+    fn point_i(&self, s: &RigidBodyState, cg_x: f64, p_body: &Vector3<f64>) -> Vector3<f64> {
+        s.pos_i
+            + s.att_ib
+                .transform_vector(&(p_body - Vector3::new(cg_x, 0.0, 0.0)))
+    }
+
+    /// Geometric altitude of a body point above the sphere, m.
+    fn point_altitude(&self, s: &RigidBodyState, cg_x: f64, p_body: &Vector3<f64>) -> f64 {
+        self.point_i(s, cg_x, p_body).norm() - RE
+    }
+
+    /// Altitude of the nozzle exit centre (radar mount), m.
+    fn nozzle_altitude(&self, s: &RigidBodyState) -> f64 {
         let cg_x = self.models.mass.properties(s.prop_mass).cg_x;
-        s.pos_i - s.att_ib.transform_vector(&Vector3::x()) * cg_x
+        self.point_altitude(s, cg_x, &Vector3::zeros())
     }
 
-    /// Geometric altitude of the base point above the sphere, m.
-    fn base_altitude(&self, s: &RigidBodyState) -> f64 {
-        self.base_point_i(s).norm() - RE
+    /// Altitude of the foot-plane centre (`base_altitude` in telemetry), m.
+    fn foot_plane_altitude(&self, s: &RigidBodyState) -> f64 {
+        let cg_x = self.models.mass.properties(s.prop_mass).cg_x;
+        self.point_altitude(s, cg_x, &self.gear.foot_plane_body())
     }
 
-    fn truth(&self, t: f64, s: &RigidBodyState, specific_force_b: Vector3<f64>) -> Truth {
+    /// Body points of the feet at gear position `pos`.
+    fn foot_points(&self, pos: f64) -> [Vector3<f64>; LEGS] {
+        std::array::from_fn(|i| self.gear.foot_body(i, pos))
+    }
+
+    /// `true` if no probe or foot of `s` can be within 1 m of the ground
+    /// (CG higher than the reach of every point plus 1 m): the probe checks
+    /// are skipped.
+    fn far_from_ground(&self, s: &RigidBodyState, cg_x: f64) -> bool {
+        s.pos_i.norm() - RE > self.reach_m + cg_x.abs() + 1.0
+    }
+
+    /// Altitude of the lowest point (feet at gear position `pos` and
+    /// structural probes), m.
+    fn lowest_point(&self, s: &RigidBodyState, cg_x: f64, pos: f64) -> f64 {
+        let feet = probe_check(s, cg_x, &self.foot_points(pos)).min_altitude_m;
+        feet.min(probe_check(s, cg_x, &self.probes).min_altitude_m)
+    }
+
+    fn truth(
+        &self,
+        t: f64,
+        s: &RigidBodyState,
+        specific_force_b: Vector3<f64>,
+        gear: GearState,
+    ) -> Truth {
         Truth {
             t,
             pos_ecef: eci_to_ecef(&s.pos_i, t),
@@ -687,9 +851,9 @@ impl Simulation {
             omega_b: s.omega_b,
             specific_force_b,
             altitude: s.pos_i.norm() - RE,
-            nozzle_altitude: self.base_altitude(s),
-            gear_pos: 0.0,
-            gear_locked: false,
+            nozzle_altitude: self.nozzle_altitude(s),
+            gear_pos: gear.pos,
+            gear_locked: gear.locked,
         }
     }
 
@@ -752,7 +916,30 @@ impl Simulation {
             throttle_act: ctx.throttle_act,
             gimbal_pitch_act: ctx.gimbal_act[0],
             gimbal_yaw_act: ctx.gimbal_act[1],
-            base_altitude: self.base_altitude(s),
+            base_altitude: self.foot_plane_altitude(s),
+            gear_cmd: ctx.cmd.gear.code(),
+            gear_pos: ctx.gear.pos,
+            gear_locked: ctx.gear.locked,
+            leg_load_n_1: fz.feet.normal_n[0],
+            leg_load_n_2: fz.feet.normal_n[1],
+            leg_load_n_3: fz.feet.normal_n[2],
+            leg_load_n_4: fz.feet.normal_n[3],
+            leg_stroke_m_1: fz.feet.stroke_m[0],
+            leg_stroke_m_2: fz.feet.stroke_m[1],
+            leg_stroke_m_3: fz.feet.stroke_m[2],
+            leg_stroke_m_4: fz.feet.stroke_m[3],
+            leg_failed_1: ctx.failed[0],
+            leg_failed_2: ctx.failed[1],
+            leg_failed_3: ctx.failed[2],
+            leg_failed_4: ctx.failed[3],
+            contact_count: fz.feet.normal_n.iter().filter(|&&n| n > 0.0).count() as u32,
+            foot_altitude: fz
+                .feet
+                .altitude_m
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min),
+            end_reason: 0,
             ..TelemetryRow::default()
         };
         if let Some(i) = ctx.sensors.imu {
@@ -790,7 +977,8 @@ impl Simulation {
         r
     }
 
-    /// Runs the simulation until ground contact or `duration_s`.
+    /// Runs the simulation until an end reason ([`EndReason`]): a terminal
+    /// contact event, settling on the legs or `duration_s`.
     ///
     /// Every call restarts from the initial state with fresh generators and
     /// sensors brought back to power-on: two calls with the same FSW
@@ -817,7 +1005,15 @@ impl Simulation {
             .collect();
         let mut gimbal = self.vehicle.gimbal();
         let mut throttle = self.vehicle.throttle();
+        let mut gear_act = self.vehicle.gear_actuator(self.scenario.initial.gear_pos);
+        gear_act.set_lock_failure(self.gear_lock_fails);
         let max_gimbal = gimbal.max_angle;
+        let gear_cfg = &self.vehicle.landing_gear;
+        let (leg_max_load, impact_speed) = (
+            gear_cfg.leg_max_load_n,
+            gear_cfg.structural_impact_speed_mps,
+        );
+        let mut monitor = ContactMonitor::new(gear_cfg.structural_contact_max_s);
 
         let mut st = self.initial_state();
         let mut ctx = LogCtx {
@@ -829,19 +1025,47 @@ impl Simulation {
             sensors: SensorFrame::default(),
             estimate: fsw.estimate(),
             debug: fsw.debug(),
+            gear: gear_act.state(),
+            failed: [false; LEGS],
+        };
+        let mut cr = ContactRun {
+            touchdown: None,
+            peak_leg_load_n: 0.0,
         };
         let mut first_abort_t: Option<f64> = None;
         let mut pending = SensorFrame::default();
         let mut rows = Vec::new();
         let mut tick: u64 = 0;
 
-        // Start with the base already at or below the ground (CG altitude
-        // below cg_x, or a rounding of alt_m > 0): immediate contact at
-        // t = 0, never flight through the ground.
-        if self.base_altitude(&st) <= 0.0 {
+        // Start: a structural probe or an unlocked foot at or below the
+        // ground (CG altitude below the vehicle's reach, or a rounding of
+        // alt_m > 0) is an immediate structural impact at t = 0, never flight
+        // through the ground. Locked feet below the ground are a vehicle
+        // standing on its legs: its first contact is at t = 0.
+        {
             let mp = self.models.mass.properties(st.prop_mass);
-            let fz = self.forces(&st, 0.0, gimbal.angle(), &mp, dt, 0.0);
-            return self.contact(0.0, &st, &ctx, &fz, rows, first_abort_t);
+            let snap = ctx.snapshot();
+            let low = self.lowest_point(&st, mp.cg_x, snap.pos);
+            if low <= 0.0 || low.is_nan() {
+                cr.touchdown = Some(self.touchdown_state(0.0, &st, low));
+            }
+            let probes = probe_check(&st, mp.cg_x, &self.probes);
+            let loose =
+                !snap.locked && probe_check(&st, mp.cg_x, &self.foot_points(snap.pos)).in_contact;
+            if probes.in_contact || loose {
+                let fz = self.forces(&st, 0.0, gimbal.angle(), &mp, dt, 0.0, &snap);
+                cr.peak_leg_load_n = max_load(&fz.feet);
+                return self.finish(
+                    0.0,
+                    &st,
+                    &ctx,
+                    &fz,
+                    rows,
+                    EndReason::StructuralImpact,
+                    &cr,
+                    first_abort_t,
+                );
+            }
         }
 
         loop {
@@ -849,24 +1073,39 @@ impl Simulation {
             let mp = self.models.mass.properties(st.prop_mass);
 
             if tick >= sc.end_tick {
-                if tick.is_multiple_of(sc.telemetry) {
-                    let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
-                    rows.push(self.row(t, &st, &ctx, &fz));
-                }
-                return RunResult {
-                    telemetry: Telemetry { rows },
-                    end: EndReason::Timeout,
-                    touchdown: None,
-                    final_status: ctx.status,
+                let fz = self.forces(
+                    &st,
+                    ctx.throttle_act,
+                    ctx.gimbal_act,
+                    &mp,
+                    dt,
+                    t,
+                    &ctx.snapshot(),
+                );
+                return self.finish(
+                    t,
+                    &st,
+                    &ctx,
+                    &fz,
+                    rows,
+                    EndReason::Timeout,
+                    &cr,
                     first_abort_t,
-                    fault_onset_t: self.fault_onset(t),
-                };
+                );
             }
 
-            // (1) Sensors: truth with the actuator loads in effect;
+            // (1) Sensors: truth with the actuator and foot loads in effect;
             // measurement queued, delivered to the FSW after the latency.
-            let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
-            let truth = self.truth(t, &st, fz.nongrav_b / mp.mass);
+            let fz = self.forces(
+                &st,
+                ctx.throttle_act,
+                ctx.gimbal_act,
+                &mp,
+                dt,
+                t,
+                &ctx.snapshot(),
+            );
+            let truth = self.truth(t, &st, fz.nongrav_b / mp.mass, ctx.gear);
             for (m, run) in self.models.sensors.iter_mut().zip(&mut sensors) {
                 if tick.is_multiple_of(run.slot.every) {
                     let mut f = SensorFrame::default();
@@ -898,54 +1137,131 @@ impl Simulation {
                 }
             }
 
-            // (3) Actuators and step loads.
+            // (3) Actuators (gimbal, throttle, gear) and step loads.
             let cmd = ctx.cmd;
             ctx.gimbal_act = gimbal.update([cmd.gimbal_pitch_rad, cmd.gimbal_yaw_rad], dt);
             ctx.throttle_act = throttle.update(cmd.engine_on, cmd.throttle, dt);
-            let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
+            ctx.gear = gear_act.update(cmd.gear, dt);
+            let snap = ctx.snapshot();
+            let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t, &snap);
 
             // (4) Telemetry.
             if tick.is_multiple_of(sc.telemetry) {
                 rows.push(self.row(t, &st, &ctx, &fz));
             }
 
-            // (5) RK4 step.
-            let mut next = rk4_step(&st, dt, |s| {
+            // (5) RK4 step, sub-stepped while a locked foot is near the ground.
+            let f = |s: &RigidBodyState| {
                 let air = self.air(s, t);
-                let a = self.aero_at(s, &air, mp.cg_x);
-                let force_b = fz.thrust_f_b + a.force_b;
+                let a = self.aero_at(s, &air, mp.cg_x, &self.gear.aero(snap.pos));
+                let mut force_b = fz.thrust_f_b + a.force_b;
+                let mut torque_b = fz.thrust_t_b + a.torque_b;
+                if snap.locked {
+                    let feet = feet_loads(s, mp.cg_x, &self.gear, &snap);
+                    force_b += feet.force_b;
+                    torque_b += feet.torque_b;
+                }
                 let force_i = s.att_ib.transform_vector(&force_b)
                     + self.models.gravity.accel_i(&s.pos_i) * mp.mass;
                 let loads = Loads {
                     force_i,
-                    torque_b: fz.thrust_t_b + a.torque_b,
+                    torque_b,
                     mdot: fz.mdot,
                 };
                 derivatives(s, mp.mass, &mp.inertia_b, &loads)
-            });
+            };
+            let lowest_intact = (0..LEGS)
+                .filter(|&i| !snap.failed[i])
+                .map(|i| fz.feet.altitude_m[i])
+                .fold(f64::INFINITY, f64::min);
+            let mut next = if snap.locked && lowest_intact < CONTACT_SUBSTEP_GATE_M {
+                let n = self.contact_substeps;
+                let h = dt / f64::from(n);
+                let mut s = st;
+                for _ in 0..n {
+                    s = rk4_step(&s, h, f);
+                }
+                s
+            } else {
+                rk4_step(&st, dt, f)
+            };
             next.prop_mass = if fz.exhausts {
                 0.0
             } else {
                 next.prop_mass.max(0.0)
             };
 
-            // Ground contact: base altitude from > 0 to <= 0 in the tick.
-            let a0 = self.base_altitude(&st);
-            let a1 = self.base_altitude(&next);
-            if a0 > 0.0 && a1 <= 0.0 {
-                let f = a0 / (a0 - a1);
-                let td_state = lerp_state(&st, &next, f);
-                let t_td = t + f * dt;
-                let mp_td = self.models.mass.properties(td_state.prop_mass);
-                let fz_td = self.forces(
-                    &td_state,
+            // (6) Contact at the end of the tick.
+            let t_next = (tick + 1) as f64 / hz_f;
+            let mp_n = self.models.mass.properties(next.prop_mass);
+            let feet_n = feet_loads(&next, mp_n.cg_x, &self.gear, &snap);
+            let far = self.far_from_ground(&next, mp_n.cg_x);
+            let probes_n = if far {
+                None
+            } else {
+                Some(probe_check(&next, mp_n.cg_x, &self.probes))
+            };
+            let loose_n = if far || snap.locked {
+                None
+            } else {
+                Some(probe_check(&next, mp_n.cg_x, &self.foot_points(snap.pos)))
+            };
+            if cr.touchdown.is_none() {
+                let feet_low = feet_n
+                    .altitude_m
+                    .iter()
+                    .copied()
+                    .fold(f64::INFINITY, f64::min);
+                let a1 = probes_n.map_or(feet_low, |p| p.min_altitude_m.min(feet_low));
+                if a1.is_nan() || a1 <= 0.0 {
+                    let a0 = self.lowest_point(&st, mp.cg_x, snap.pos);
+                    let f = if a0 > 0.0 && a1 <= 0.0 {
+                        a0 / (a0 - a1)
+                    } else {
+                        // Non-finite state: record it at the end of the tick.
+                        1.0
+                    };
+                    let td_state = lerp_state(&st, &next, f);
+                    let cg_td = self.models.mass.properties(td_state.prop_mass).cg_x;
+                    let low = self.lowest_point(&td_state, cg_td, snap.pos);
+                    cr.touchdown = Some(self.touchdown_state(t + f * dt, &td_state, low));
+                }
+            }
+            cr.peak_leg_load_n = cr.peak_leg_load_n.max(max_load(&feet_n));
+            let mut leg_overload = false;
+            for i in 0..LEGS {
+                // A NaN load is a failure too.
+                if feet_n.normal_n[i] > leg_max_load || feet_n.normal_n[i].is_nan() {
+                    ctx.failed[i] = true;
+                    leg_overload = true;
+                }
+            }
+            let probe_contact = probes_n.is_some_and(|p| p.in_contact);
+            let loose_contact = loose_n.is_some_and(|p| p.in_contact);
+            let impact =
+                probes_n.is_some_and(|p| p.in_contact && p.max_closing_speed_mps > impact_speed);
+            let obs = ContactObs {
+                t: t_next,
+                contact: feet_n.normal_n.iter().any(|&n| n > 0.0) || probe_contact || loose_contact,
+                leg_overload,
+                structural_impact: loose_contact || impact,
+                probe_contact,
+                tilt_deg: tilt_deg(&next),
+                speed_mps: ground_speed(&next),
+                rate_deg_s: ground_rate_deg_s(&next),
+                engine_off: fz.thrust.is_nan() || fz.thrust <= 0.0,
+            };
+            if let Some(reason) = monitor.update(&obs) {
+                let fz_n = self.forces(
+                    &next,
                     ctx.throttle_act,
                     ctx.gimbal_act,
-                    &mp_td,
+                    &mp_n,
                     dt,
-                    t_td,
+                    t_next,
+                    &ctx.snapshot(),
                 );
-                return self.contact(t_td, &td_state, &ctx, &fz_td, rows, first_abort_t);
+                return self.finish(t_next, &next, &ctx, &fz_n, rows, reason, &cr, first_abort_t);
             }
 
             st = next;
@@ -953,41 +1269,68 @@ impl Simulation {
         }
     }
 
-    /// Ends the run at ground contact in state `td` at time `t`.
-    fn contact(
+    /// First-contact metrics of state `s` at time `t`; `low` is the altitude
+    /// of its lowest contact point.
+    fn touchdown_state(&self, t: f64, s: &RigidBodyState, low: f64) -> TouchdownState {
+        let (_, v) = self.enu(t, s);
+        TouchdownState {
+            t,
+            vel_enu: v,
+            tilt_deg: tilt_deg(s),
+            horiz_offset_m: self.foot_plane_offset(t, s),
+            prop_mass: s.prop_mass,
+            alt: low,
+            cg_alt: s.pos_i.norm() - RE,
+            omega_b: s.omega_b,
+        }
+    }
+
+    /// Horizontal distance of the foot-plane centre from the pad, m.
+    fn foot_plane_offset(&self, t: f64, s: &RigidBodyState) -> f64 {
+        let cg_x = self.models.mass.properties(s.prop_mass).cg_x;
+        let p = self.point_i(s, cg_x, &self.gear.foot_plane_body());
+        let enu = self.pad_enu.transpose() * (eci_to_ecef(&p, t) - self.pad_origin);
+        enu.x.hypot(enu.y)
+    }
+
+    /// Ends the run in state `s` at time `t`: final telemetry row carrying the
+    /// end reason, end state.
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
         &self,
         t: f64,
-        td: &RigidBodyState,
+        s: &RigidBodyState,
         ctx: &LogCtx,
         fz: &TickForces,
         mut rows: Vec<TelemetryRow>,
+        end: EndReason,
+        cr: &ContactRun,
         first_abort_t: Option<f64>,
     ) -> RunResult {
-        let row = self.row(t, td, ctx, fz);
-        let (_, v) = self.enu(t, td);
-        let up = td.pos_i.normalize();
-        let nose = td.att_ib.transform_vector(&Vector3::x());
-        let tilt = nose.dot(&up).clamp(-1.0, 1.0).acos().to_degrees();
-        let base =
-            self.pad_enu.transpose() * (eci_to_ecef(&self.base_point_i(td), t) - self.pad_origin);
-        let touchdown = TouchdownState {
-            t,
-            vel_enu: v,
-            tilt_deg: tilt,
-            horiz_offset_m: base.x.hypot(base.y),
-            prop_mass: td.prop_mass,
-            alt: row.base_altitude,
-            cg_alt: row.altitude,
-            omega_b: td.omega_b,
-        };
+        let mut row = self.row(t, s, ctx, fz);
+        row.end_reason = end.code();
         rows.push(row);
+        let failed_legs = ctx
+            .failed
+            .iter()
+            .enumerate()
+            .fold(0u8, |m, (i, &f)| if f { m | (1 << i) } else { m });
         RunResult {
             telemetry: Telemetry { rows },
-            end: EndReason::GroundContact,
-            touchdown: Some(touchdown),
+            end,
+            touchdown: cr.touchdown,
             final_status: ctx.status,
             first_abort_t,
             fault_onset_t: self.fault_onset(t),
+            end_state: EndState {
+                t,
+                tilt_deg: tilt_deg(s),
+                foot_offset_m: self.foot_plane_offset(t, s),
+                failed_legs,
+                peak_leg_load_n: cr.peak_leg_load_n,
+                speed_mps: ground_speed(s),
+                rate_deg_s: ground_rate_deg_s(s),
+            },
         }
     }
 
@@ -1000,6 +1343,11 @@ impl Simulation {
             .filter(|&o| o <= t_end)
             .min_by(f64::total_cmp)
     }
+}
+
+/// Largest leg normal load, N.
+fn max_load(f: &FeetLoads) -> f64 {
+    f.normal_n.iter().copied().fold(0.0, f64::max)
 }
 
 fn earth_rate() -> Vector3<f64> {

@@ -28,7 +28,7 @@ impl RunRecord {
     pub fn new(spec: RunSpec, summary: RunSummary, tol: &Tolerances) -> RunRecord {
         let outcome = classify(&summary, spec.fault.as_ref(), tol);
         let landed_despite_fault = outcome == Outcome::MissedFault
-            && summary.end == EndReason::GroundContact
+            && summary.end == EndReason::Settled
             && summary
                 .touchdown
                 .as_ref()
@@ -187,7 +187,7 @@ mod tests {
 
     fn contact(vz: f64) -> RunSummary {
         RunSummary {
-            end: EndReason::GroundContact,
+            end: EndReason::Settled,
             touchdown: Some(TouchdownState {
                 t: 30.0,
                 vel_enu: Vector3::new(0.1, 0.1, -vz),

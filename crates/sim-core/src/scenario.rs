@@ -43,6 +43,9 @@ pub struct InitialConfig {
     /// the same altitude.
     #[serde(default)]
     pub offset_en_m: [f64; 2],
+    /// Initial gear position in [0, 1] (0 = stowed, default); 1 starts locked.
+    #[serde(default)]
+    pub gear_pos: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +139,9 @@ impl Scenario {
         for v in i.offset_en_m {
             finite("initial.offset_en_m", v)?;
         }
+        if !(0.0..=1.0).contains(&i.gear_pos) {
+            return bad("initial.gear_pos", "must be in [0, 1]");
+        }
         self.validate_faults()?;
         for v in self.env.wind_enu_mps {
             finite("env.wind_enu_mps", v)?;
@@ -219,6 +225,7 @@ mod tests {
     fn scenario_toml_roundtrip() {
         let mut s: Scenario = DROP.parse().unwrap();
         s.initial.offset_en_m = [12.5, -300.0];
+        s.initial.gear_pos = 0.25;
         s.faults = vec![
             FaultSpec::SensorStuck {
                 sensor: SensorId::Gnss,
@@ -279,6 +286,20 @@ mod tests {
     }
 
     #[test]
+    fn gear_pos_must_be_in_0_1() {
+        let mut s: Scenario = DROP.parse().unwrap();
+        for ok in [0.0, 0.5, 1.0] {
+            s.initial.gear_pos = ok;
+            assert!(s.validate().is_ok(), "{ok}");
+        }
+        for bad in [-1e-9, 1.0 + 1e-9, f64::NAN, f64::INFINITY] {
+            s.initial.gear_pos = bad;
+            let err = s.validate().expect_err("accepted").to_string();
+            assert!(err.contains("gear_pos"), "{err}");
+        }
+    }
+
+    #[test]
     fn old_scenarios_still_parse() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scenarios");
         let mut n = 0;
@@ -292,6 +313,7 @@ mod tests {
             if p.extension().is_some_and(|x| x == "toml") && !campaign {
                 let s = Scenario::load(&p).unwrap();
                 assert_eq!(s.initial.offset_en_m, [0.0, 0.0]);
+                assert_eq!(s.initial.gear_pos, 0.0);
                 assert!(s.faults.is_empty());
                 n += 1;
             }

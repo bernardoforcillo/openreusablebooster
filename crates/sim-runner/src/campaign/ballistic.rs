@@ -2,9 +2,10 @@
 //! point and to predict the ignition instant of the flight software.
 //!
 //! The point mass is the CG (`alt_m` is the CG altitude, as in a scenario).
-//! Ground contact, the radar and the flight software use the base point
-//! (nozzle exit plane), `cg_x(prop)` below the CG of a vertical vehicle: the
-//! fall uses the base height `h_base = h − cg_x` for the impact, the radar
+//! Ground contact and the flight software use the foot plane (deployed
+//! landing gear, `foot_offset_m` below the nozzle exit plane), `cg_x(prop) +
+//! foot_offset_m` below the CG of a vertical vehicle: the fall uses the base
+//! height `h_base = h − cg_x − foot_offset_m` for the impact, the radar
 //! threshold and the ignition prediction.
 
 use crate::wiring::vehicle_params;
@@ -103,14 +104,14 @@ impl Ballistic {
         find_ignition: bool,
     ) -> BallisticResult {
         let m = self.params.dry_mass + prop_kg;
-        // Height of the CG above the base point of a vertical vehicle.
-        let cg_x = self.params.mass_props(prop_kg).cg_x;
+        // Height of the CG above the foot plane of a vertical vehicle.
+        let base_h = self.params.mass_props(prop_kg).cg_x + self.params.foot_offset_m;
         let mut p = [0.0, 0.0, alt_m];
         let mut v = vel_enu;
         let mut r = BallisticResult {
             impact_en: [f64::NAN; 2],
             t_fall: f64::NAN,
-            t_below_radar: if alt_m - cg_x < self.radar_below_m {
+            t_below_radar: if alt_m - base_h < self.radar_below_m {
                 0.0
             } else {
                 f64::NAN
@@ -124,7 +125,7 @@ impl Ballistic {
         for k in 0..MAX_STEPS {
             let t = k as f64 * DT;
             if look_for_ignition && k % IGN_EVERY == 0 {
-                let (h, v_d) = (p[2] - cg_x, -v[2]);
+                let (h, v_d) = (p[2] - base_h, -v[2]);
                 let pred = ignition_prediction(&self.params, h, v_d, m, prop_kg, 1.0);
                 if pred.h_stop <= H_IGN {
                     r.t_ign_pred = t;
@@ -149,16 +150,16 @@ impl Ballistic {
                 p_new[i] += DT * v_mid[i];
                 v_new[i] += DT * a2[i];
             }
-            if p_new[2] <= cg_x {
+            if p_new[2] <= base_h {
                 // Linear interpolation to base height 0.
-                let f = (p[2] - cg_x) / (p[2] - p_new[2]);
+                let f = (p[2] - base_h) / (p[2] - p_new[2]);
                 r.impact_en = [p[0] + f * (p_new[0] - p[0]), p[1] + f * (p_new[1] - p[1])];
                 r.t_fall = t + f * DT;
                 break;
             }
             p = p_new;
             v = v_new;
-            if r.t_below_radar.is_nan() && p[2] - cg_x < self.radar_below_m {
+            if r.t_below_radar.is_nan() && p[2] - base_h < self.radar_below_m {
                 r.t_below_radar = (k + 1) as f64 * DT;
             }
         }
@@ -219,6 +220,26 @@ mod tests {
         let d = r.impact_en[0].hypot(r.impact_en[1]);
         assert!(d > 0.3 * 50.0 * r.t_fall && d < 50.0 * r.t_fall, "{r:?}");
         assert!((r.impact_en[1] / r.impact_en[0] + 4.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn impact_at_foot_plane_height() {
+        // The fall ends when the foot plane, cg_x + foot_offset_m below the
+        // CG, reaches the ground: a 10 m drop of the feet, ~1.43 s (drag at
+        // ~14 m/s near sea level adds well under 1 %).
+        let v = booster();
+        let b = Ballistic::new(&v, 4900.0).unwrap();
+        let p = b.params();
+        assert_eq!(p.foot_offset_m, v.landing_gear.foot_below_nozzle_m);
+        assert_eq!(p.foot_offset_m, 0.5);
+        let h0 = p.mass_props(0.0).cg_x + p.foot_offset_m;
+        let r = b.fall(h0 + 10.0, [0.0; 3], 0.0, false);
+        let want = (2.0 * 10.0 / G).sqrt();
+        assert!(
+            r.t_fall > want && r.t_fall < want * 1.01,
+            "{} vs {want}",
+            r.t_fall
+        );
     }
 
     #[test]

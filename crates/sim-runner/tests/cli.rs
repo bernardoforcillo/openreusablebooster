@@ -36,7 +36,7 @@ fn drop_telemetry() -> Telemetry {
     let v = VehicleConfig::load(&repo("vehicles/booster.toml")).unwrap();
     let s = Scenario::load(&repo("scenarios/drop_5km.toml")).unwrap();
     let r = Simulation::new(v, s).unwrap().run(&mut NullFsw);
-    assert_eq!(r.end, EndReason::GroundContact);
+    assert_eq!(r.end, EndReason::StructuralImpact);
     r.telemetry
 }
 
@@ -144,7 +144,7 @@ fn cli_runs_and_writes_file() {
     let stdout = text(&o.stdout);
     assert!(o.status.success(), "stderr: {}", text(&o.stderr));
     assert!(out.exists());
-    assert!(stdout.contains("GroundContact"), "stdout: {stdout}");
+    assert!(stdout.contains("StructuralImpact"), "stdout: {stdout}");
     // The file is the same telemetry as the in-process simulation.
     assert_bitwise_eq(&drop_telemetry(), &read_parquet(&out).unwrap());
 }
@@ -403,6 +403,6 @@ fn cli_runs_gnc() {
     assert!(o.status.success(), "stderr: {}", text(&o.stderr));
     assert!(out.exists());
     assert!(stdout.contains("fsw: gnc"), "{stdout}");
-    assert!(stdout.contains("GroundContact"), "{stdout}");
+    assert!(stdout.contains("Settled"), "{stdout}");
     assert!(stdout.contains("fault code: 0x0000"), "{stdout}");
 }

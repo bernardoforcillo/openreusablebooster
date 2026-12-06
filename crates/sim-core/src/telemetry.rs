@@ -4,4 +4,4 @@
 //! by the viewer and Python bindings without depending on the simulator); the core
 //! uses them without the `parquet` feature, so it does not depend on arrow/parquet.
 
-pub use ::telemetry::{ColumnKind, SCHEMA_VERSION, Telemetry, TelemetryRow};
+pub use ::telemetry::{ColumnKind, END_REASONS, SCHEMA_VERSION, Telemetry, TelemetryRow};
