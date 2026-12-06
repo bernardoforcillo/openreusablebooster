@@ -36,7 +36,9 @@ fn iip_aiming_lands_near_pad_with_null_fsw() {
         worst = worst.max(td.horiz_offset_m);
     }
     println!("max impact offset over 10 runs: {worst:.2} m");
-    assert!(worst <= 100.0, "{worst}");
+    // Aiming at 0 m the observed misses are under 10 m (9.65 m worst over
+    // these seeded runs): 15 m catches an aiming error of a few metres.
+    assert!(worst <= 15.0, "{worst}");
 }
 
 fn cli(args: &[&str]) -> std::process::Output {
