@@ -1,7 +1,7 @@
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use viewer::camera::{Orbit, booster_focus, camera_view};
+use viewer::camera::{Camera, CameraMode};
 use viewer::flight::Flight;
 use viewer::gpu::{COLOR_FORMAT, Gpu};
 use viewer::offscreen::render_scene_image;
@@ -23,6 +23,9 @@ struct Args {
     /// Screenshot size in pixels.
     #[arg(long, value_name = "WxH", default_value = "1280x720", value_parser = parse_size)]
     size: (u32, u32),
+    /// Screenshot camera.
+    #[arg(long, value_enum, default_value = "follow")]
+    camera: CameraMode,
 }
 
 /// Allowed side lengths for `--size`.
@@ -63,7 +66,7 @@ fn main() -> ExitCode {
         eprintln!("avviso: {w}");
     }
     match &args.screenshot {
-        Some(png) => screenshot(&flight, png, args.t, args.size),
+        Some(png) => screenshot(&flight, png, args.t, args.size, args.camera),
         None => {
             let (a, b) = flight.t_range();
             let schema = match flight.schema_version {
@@ -79,9 +82,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// Headless screenshot with the default follow camera.
+/// Headless screenshot with the chosen camera in its initial setup.
 /// Exit codes (Decision 8): 0 ok, 1 write failed, 3 no GPU adapter.
-fn screenshot(flight: &Flight, png: &Path, t: Option<f64>, (w, h): (u32, u32)) -> ExitCode {
+fn screenshot(
+    flight: &Flight,
+    png: &Path,
+    t: Option<f64>,
+    (w, h): (u32, u32),
+    mode: CameraMode,
+) -> ExitCode {
     let gpu = match Gpu::headless() {
         Ok(g) => g,
         Err(e) => {
@@ -91,8 +100,9 @@ fn screenshot(flight: &Flight, png: &Path, t: Option<f64>, (w, h): (u32, u32)) -
     };
     let t = t.unwrap_or(flight.t_range().0);
     let sample = flight.sample(t);
-    let focus = booster_focus(&sample);
-    let view = camera_view(Orbit::FOLLOW_DEFAULT.eye(focus), focus, w as f32 / h as f32);
+    let mut camera = Camera::for_flight(flight);
+    camera.mode = mode;
+    let view = camera.view(&sample, w as f32 / h as f32);
     let frame = build_scene(flight, &sample, view, &SceneOptions::default());
     let mut renderer = SceneRenderer::new(&gpu, COLOR_FORMAT);
     let image = render_scene_image(&gpu, &mut renderer, &frame, w, h);

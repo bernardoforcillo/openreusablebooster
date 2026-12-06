@@ -71,3 +71,35 @@ fn cli_writes_screenshot() {
     let p = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
     assert!(is_booster(p), "centre pixel {p:?}");
 }
+
+#[test]
+fn cli_camera_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("still.parquet");
+    still([0.0, 0.0, 1000.0], UP).write_parquet(&path).unwrap();
+    let png_path = dir.path().join("orbit.png");
+    let bad = viewer()
+        .arg(&path)
+        .args(["--camera", "sideways"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    let out = viewer()
+        .arg(&path)
+        .args(["--screenshot"])
+        .arg(&png_path)
+        .args(["--size", "320x240", "--camera", "orbit"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(3) {
+        if std::env::var("VIEWER_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+            panic!("VIEWER_REQUIRE_GPU=1 but no GPU adapter: {err}");
+        }
+        println!("SKIP: no GPU adapter ({})", err.trim());
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(png_path.exists());
+}

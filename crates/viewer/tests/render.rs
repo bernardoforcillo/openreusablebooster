@@ -5,7 +5,7 @@ mod common;
 
 use common::{UP, count, gpu, is_booster, is_ground, is_pad, is_sky, still};
 use glam::{DVec3, Mat4, Vec3};
-use viewer::camera::{Orbit, booster_focus, camera_view};
+use viewer::camera::{Camera, CameraMode, Orbit, booster_focus, camera_view};
 use viewer::gpu::{COLOR_FORMAT, Gpu};
 use viewer::offscreen::{Image, render_scene_image};
 use viewer::render::{MAX_DRAWS, SceneRenderer};
@@ -133,4 +133,41 @@ fn many_draws_use_dynamic_offsets() {
         all(&img),
         all(&one)
     );
+}
+
+#[test]
+fn orbit_view_shows_whole_descent() {
+    let Some(gpu) = gpu() else { return };
+    // At ~1.6 km the booster is ~2.7 px wide at this size.
+    let (w, h) = (1280, 960);
+    let flight = SynthFlight::descent(101).flight();
+    let mut cam = Camera::for_flight(&flight);
+    cam.mode = CameraMode::Orbit;
+    let s = flight.sample(5.0);
+    let view = cam.view(&s, w as f32 / h as f32);
+    // No overlays: from Task 6 the thrust arrow would cover the booster.
+    let opts = SceneOptions {
+        trajectory: false,
+        estimate: false,
+        vectors: false,
+    };
+    let frame = build_scene(&flight, &s, view, &opts);
+    let mut r = SceneRenderer::new(gpu, COLOR_FORMAT);
+    let img = render_scene_image(gpu, &mut r, &frame, w, h);
+    let around = |p: DVec3, half: u32, pred: fn([u8; 4]) -> bool| {
+        let (x, y) = view.to_pixel(p, w, h).expect("visible point");
+        let (x, y) = (x as u32, y as u32);
+        count(
+            &img,
+            x.saturating_sub(half),
+            y.saturating_sub(half),
+            x + half + 1,
+            y + half + 1,
+            pred,
+        )
+    };
+    let booster = around(booster_focus(&s), 2, is_booster);
+    assert!(booster >= 3, "booster pixels in the 5x5 window: {booster}");
+    let pad = around(DVec3::new(0.0, 0.0, 0.05), 3, is_pad);
+    assert!(pad >= 1, "pad pixels in the 7x7 window: {pad}");
 }

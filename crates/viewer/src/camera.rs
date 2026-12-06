@@ -8,6 +8,7 @@
 //! Profondita' reverse-Z con proiezione infinita: il piano vicino va a 1,
 //! l'infinito a 0 (`Depth32Float`, clear a 0, confronto `Greater`).
 
+use crate::flight::Flight;
 use crate::mesh::{BOOSTER_CG_X_M, BOOSTER_LENGTH_M};
 use crate::sample::Sample;
 use glam::{DVec3, Mat4, Vec3, Vec4};
@@ -121,6 +122,136 @@ pub fn booster_focus(sample: &Sample) -> DVec3 {
     sample.pos + sample.att * DVec3::new(BOOSTER_LENGTH_M / 2.0 - BOOSTER_CG_X_M, 0.0, 0.0)
 }
 
+/// Closest the camera may get to its focus.
+pub const MIN_DISTANCE_M: f64 = 5.0;
+/// Farthest the camera may get from its focus.
+pub const MAX_DISTANCE_M: f64 = 2.0e6;
+/// Elevation limit (89°): at ±90° the view direction would be parallel to
+/// the up axis.
+pub const MAX_PITCH_RAD: f64 = 89.0 * PI / 180.0;
+
+/// Mouse rotation rate, radians per pixel.
+const ROTATE_RAD_PER_PX: f64 = 0.005;
+/// Distance factor per wheel line (positive lines zoom in).
+const ZOOM_PER_LINE: f64 = 0.9;
+/// Margin of the orbit fit around the bounding sphere.
+const ORBIT_FIT_MARGIN: f64 = 1.2;
+/// Minimum initial distance of the orbit camera.
+const ORBIT_MIN_FIT_M: f64 = 50.0;
+
+impl Orbit {
+    /// Mouse drag: `yaw -= 0.005·dx`, `pitch += 0.005·dy`, pitch limited to
+    /// ±`MAX_PITCH_RAD`. Non-finite input is ignored.
+    pub fn rotate(&mut self, dx_px: f64, dy_px: f64) {
+        if !(dx_px.is_finite() && dy_px.is_finite()) {
+            return;
+        }
+        self.yaw_rad -= ROTATE_RAD_PER_PX * dx_px;
+        self.pitch_rad =
+            (self.pitch_rad + ROTATE_RAD_PER_PX * dy_px).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+    }
+
+    /// Mouse wheel: `distance *= 0.9^lines`, limited to
+    /// `[MIN_DISTANCE_M, MAX_DISTANCE_M]`. Non-finite input is ignored.
+    pub fn zoom(&mut self, wheel_lines: f64) {
+        if !wheel_lines.is_finite() {
+            return;
+        }
+        self.distance_m = (self.distance_m * ZOOM_PER_LINE.powf(wheel_lines))
+            .clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
+    }
+}
+
+/// Which camera is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CameraMode {
+    /// Chase camera centred on the booster.
+    Follow,
+    /// Fixed-target camera framing the whole trajectory and the pad.
+    Orbit,
+}
+
+/// Both cameras, each keeping its own parameters across mode switches.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub mode: CameraMode,
+    pub follow: Orbit,
+    pub orbit: Orbit,
+    pub orbit_target: DVec3,
+}
+
+impl Camera {
+    /// `Follow` mode with `FOLLOW_DEFAULT`. The orbit camera looks at the
+    /// centre of the AABB of `bounds() ∪ {pad origin}` from the south, 20°
+    /// above the horizon, far enough for the bounding sphere (radius `r`,
+    /// half the AABB diagonal) to fit the vertical field of view with a 20%
+    /// margin: `clamp(1.2·r / sin(FOVY/2), 50, MAX_DISTANCE_M)`. The fit
+    /// assumes aspect >= 1 (the horizontal field is then at least as wide).
+    pub fn for_flight(flight: &Flight) -> Camera {
+        let (lo, hi) = match flight.bounds() {
+            Some((lo, hi)) => (lo.min(DVec3::ZERO), hi.max(DVec3::ZERO)),
+            None => (DVec3::ZERO, DVec3::ZERO),
+        };
+        let orbit_target = (lo + hi) / 2.0;
+        let r = (hi - lo).length() / 2.0;
+        let half_fovy = f64::from(FOVY_RAD) / 2.0;
+        let distance_m =
+            (ORBIT_FIT_MARGIN * r / half_fovy.sin()).clamp(ORBIT_MIN_FIT_M, MAX_DISTANCE_M);
+        Camera {
+            mode: CameraMode::Follow,
+            follow: Orbit::FOLLOW_DEFAULT,
+            orbit: Orbit {
+                yaw_rad: -PI / 2.0,
+                pitch_rad: 20.0 * PI / 180.0,
+                distance_m,
+            },
+            orbit_target,
+        }
+    }
+
+    /// Parameters of the active camera (the one mouse input changes).
+    pub fn active_mut(&mut self) -> &mut Orbit {
+        match self.mode {
+            CameraMode::Follow => &mut self.follow,
+            CameraMode::Orbit => &mut self.orbit,
+        }
+    }
+
+    fn active(&self) -> &Orbit {
+        match self.mode {
+            CameraMode::Follow => &self.follow,
+            CameraMode::Orbit => &self.orbit,
+        }
+    }
+
+    /// Switches between `Follow` and `Orbit`; each keeps its parameters.
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            CameraMode::Follow => CameraMode::Orbit,
+            CameraMode::Orbit => CameraMode::Follow,
+        };
+    }
+
+    /// Point looked at: the booster centre in `Follow` (or `orbit_target`
+    /// when that is not finite, e.g. a diverged run), `orbit_target` in
+    /// `Orbit`.
+    pub fn focus(&self, sample: &Sample) -> DVec3 {
+        match self.mode {
+            CameraMode::Follow => {
+                let f = booster_focus(sample);
+                if f.is_finite() { f } else { self.orbit_target }
+            }
+            CameraMode::Orbit => self.orbit_target,
+        }
+    }
+
+    /// View of the active camera at `sample`.
+    pub fn view(&self, sample: &Sample, aspect: f32) -> CameraView {
+        let focus = self.focus(sample);
+        camera_view(self.active().eye(focus), focus, aspect)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +310,137 @@ mod tests {
             (c - (s.pos + DVec3::new(0.0, 0.0, 5.6))).length() < 1e-9,
             "{c}"
         );
+    }
+
+    const DEG: f64 = PI / 180.0;
+
+    #[test]
+    fn orbit_eye_geometry() {
+        let o = Orbit {
+            yaw_rad: -90.0 * DEG,
+            pitch_rad: 0.0,
+            distance_m: 100.0,
+        };
+        let e = o.eye(DVec3::ZERO);
+        assert!((e - DVec3::new(0.0, -100.0, 0.0)).length() < 1e-9, "{e}");
+    }
+
+    #[test]
+    fn rotate_and_zoom_clamp() {
+        let mut o = Orbit::FOLLOW_DEFAULT;
+        o.rotate(0.0, 1e6);
+        assert_eq!(o.pitch_rad, MAX_PITCH_RAD);
+        o.rotate(0.0, -1e7);
+        assert_eq!(o.pitch_rad, -MAX_PITCH_RAD);
+        let yaw = o.yaw_rad;
+        o.rotate(100.0, 0.0);
+        assert!((o.yaw_rad - (yaw - 0.5)).abs() < 1e-12);
+        o.zoom(-1000.0);
+        assert_eq!(o.distance_m, MAX_DISTANCE_M);
+        o.zoom(1000.0);
+        assert_eq!(o.distance_m, MIN_DISTANCE_M);
+        o.distance_m = 100.0;
+        o.zoom(1.0);
+        assert!((o.distance_m - 90.0).abs() < 1e-9);
+        let before = o;
+        o.rotate(f64::NAN, 1.0);
+        o.zoom(f64::INFINITY);
+        assert_eq!(o, before);
+    }
+
+    #[test]
+    fn orbit_fit_contains_trajectory() {
+        // descent(101): pos (0,0,1000)→(0,0,500), est_pos = pos + (3,0,0).
+        let f = crate::synth::SynthFlight::descent(101).flight();
+        let mut cam = Camera::for_flight(&f);
+        assert_eq!(cam.mode, CameraMode::Follow);
+        assert_eq!(cam.follow, Orbit::FOLLOW_DEFAULT);
+        assert!(
+            (cam.orbit_target - DVec3::new(1.5, 0.0, 500.0)).length() < 1e-9,
+            "{}",
+            cam.orbit_target
+        );
+        assert!((cam.orbit.yaw_rad + 90.0 * DEG).abs() < 1e-12);
+        assert!((cam.orbit.pitch_rad - 20.0 * DEG).abs() < 1e-12);
+        cam.toggle_mode();
+        let v = cam.view(&f.sample(5.0), 16.0 / 9.0);
+        let mut points = vec![
+            DVec3::ZERO,
+            DVec3::new(30.0, 0.0, 0.05),
+            DVec3::new(-30.0, 0.0, 0.05),
+            DVec3::new(0.0, 30.0, 0.05),
+            DVec3::new(0.0, -30.0, 0.05),
+        ];
+        for k in 0..8 {
+            points.push(DVec3::new(
+                if k & 1 == 0 { 0.0 } else { 3.0 },
+                0.0,
+                if k & 2 == 0 { 0.0 } else { 1000.0 },
+            ));
+        }
+        for p in points {
+            let ndc = v.project(p).expect("in front of the camera");
+            assert!(ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0, "{p} -> {ndc}");
+        }
+    }
+
+    #[test]
+    fn orbit_fit_without_bounds_targets_pad() {
+        let mut f = crate::synth::SynthFlight::descent(3).flight();
+        f.pos.fill(DVec3::NAN);
+        f.est_pos = None;
+        let cam = Camera::for_flight(&f);
+        assert_eq!(cam.orbit_target, DVec3::ZERO);
+        assert_eq!(cam.orbit.distance_m, 50.0);
+    }
+
+    #[test]
+    fn follow_tracks_booster() {
+        let f = crate::synth::SynthFlight::descent(101).flight();
+        let mut cam = Camera::for_flight(&f);
+        let (s0, s5) = (f.sample(0.0), f.sample(5.0));
+        assert_ne!(cam.focus(&s0), cam.focus(&s5));
+        for s in [&s0, &s5] {
+            let focus = cam.focus(s);
+            assert_eq!(focus, booster_focus(s));
+            let p = cam.view(s, 1.5).project(focus).unwrap();
+            assert!(p.x.abs() < 1e-5 && p.y.abs() < 1e-5, "{p}");
+        }
+        cam.toggle_mode();
+        assert_eq!(cam.mode, CameraMode::Orbit);
+        assert_eq!(cam.focus(&s0), cam.focus(&s5));
+        assert_eq!(cam.focus(&s0), cam.orbit_target);
+    }
+
+    #[test]
+    fn follow_falls_back_when_position_not_finite() {
+        let mut s = crate::synth::SynthFlight::descent(101);
+        let mut u = vec![f64::NAN; 101];
+        u[0] = 1000.0;
+        s.set("pos_u", crate::synth::Col::F64(u));
+        let f = s.flight();
+        let cam = Camera::for_flight(&f);
+        let sample = f.sample(5.0);
+        assert!(!sample.pos.is_finite());
+        assert_eq!(cam.focus(&sample), cam.orbit_target);
+        assert!(cam.orbit_target.is_finite());
+        assert!(cam.view(&sample, 1.5).view_proj.is_finite());
+    }
+
+    #[test]
+    fn toggle_keeps_each_mode_parameters() {
+        let f = crate::synth::SynthFlight::descent(101).flight();
+        let mut cam = Camera::for_flight(&f);
+        let orbit = cam.orbit;
+        cam.active_mut().rotate(100.0, 0.0);
+        let follow = cam.follow;
+        assert_ne!(follow, Orbit::FOLLOW_DEFAULT);
+        cam.toggle_mode();
+        assert_eq!(cam.orbit, orbit);
+        cam.active_mut().zoom(3.0);
+        cam.toggle_mode();
+        assert_eq!(cam.mode, CameraMode::Follow);
+        assert_eq!(cam.follow, follow);
+        assert_ne!(cam.orbit, orbit);
     }
 }
