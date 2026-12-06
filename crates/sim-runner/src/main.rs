@@ -8,6 +8,9 @@ use clap::{Parser, Subcommand};
 use sim_core::scenario::Scenario;
 use sim_core::sim::{RunResult, Simulation};
 use sim_models::vehicle::VehicleConfig;
+use sim_runner::campaign::config::{LateralCfg, load};
+use sim_runner::campaign::report::{M1Metrics, metrics, write_outputs};
+use sim_runner::campaign::runner::run_campaign;
 use sim_runner::fsw_stubs::FswChoice;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,6 +27,8 @@ struct Cli {
 enum Command {
     /// Esegue uno scenario e salva la telemetria in Parquet.
     Run(RunArgs),
+    /// Runs a Monte Carlo campaign and writes summary, metrics and failures.
+    Campaign(CampaignArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -46,10 +51,47 @@ struct RunArgs {
     out: PathBuf,
 }
 
+#[derive(Debug, clap::Args)]
+struct CampaignArgs {
+    /// Vehicle TOML file.
+    #[arg(long)]
+    vehicle: PathBuf,
+    /// Campaign TOML file.
+    #[arg(long)]
+    campaign: PathBuf,
+    /// Number of runs (replaces the campaign file).
+    #[arg(long)]
+    runs: Option<u64>,
+    /// Campaign seed (replaces the campaign file).
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Worker threads (default: available parallelism).
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Lateral guidance law (replaces the campaign file).
+    #[arg(long, value_parser = parse_lateral)]
+    lateral: Option<LateralCfg>,
+    /// Exit with code 3 if the M1 targets are not met.
+    #[arg(long)]
+    require_pass: bool,
+    /// Output folder (summary.csv, metrics.txt, failures/).
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn parse_lateral(s: &str) -> Result<LateralCfg, String> {
+    match s {
+        "cascade" => Ok(LateralCfg::Cascade),
+        "zem_zev" => Ok(LateralCfg::ZemZev),
+        _ => Err(format!("expected 'cascade' or 'zem_zev', found '{s}'")),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Run(args) => run(&args),
+        Command::Campaign(args) => return campaign(&args),
     };
     match result {
         Ok(summary) => {
@@ -139,4 +181,72 @@ first abort: {}
         out.display()
     );
     s
+}
+
+fn campaign(args: &CampaignArgs) -> ExitCode {
+    match run_campaign_cli(args) {
+        Ok((text, passed)) => {
+            print!("{text}");
+            if args.require_pass && !passed {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_campaign_cli(args: &CampaignArgs) -> Result<(String, bool), String> {
+    let vehicle = VehicleConfig::load(&args.vehicle).map_err(|e| with_path(&args.vehicle, e))?;
+    let (mut cfg, base) = load(&args.campaign)?;
+    if let Some(runs) = args.runs {
+        cfg.runs = runs;
+    }
+    if let Some(seed) = args.seed {
+        cfg.seed = seed;
+    }
+    if let Some(lateral) = args.lateral {
+        cfg.lateral = lateral;
+    }
+    cfg.validate().map_err(|e| format!("campaign: {e}"))?;
+    let threads = args
+        .threads
+        .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
+        .unwrap_or(1)
+        .max(1);
+    let records = run_campaign(&cfg, &vehicle, &base, threads)?;
+    let m = metrics(&records, &cfg.targets);
+    write_outputs(&args.out, &records, &m).map_err(|e| with_path(&args.out, e))?;
+    let mut text = format!(
+        "campaign: {}\nruns: {}\nseed: {}\nthreads: {threads}\nlateral law: {:?}\n",
+        cfg.name, cfg.runs, cfg.seed, cfg.lateral
+    );
+    text += &metrics_report(&m);
+    text += &format!("output: {}\n", args.out.display());
+    Ok((text, m.passed))
+}
+
+fn metrics_report(m: &M1Metrics) -> String {
+    format!(
+        "nominal runs: {}\n  landed: {} ({:.2} %)\n  false aborts: {} ({:.2} %)\n\
+         runs with a fault: {}\n  detected: {} ({:.2} %)\n  false aborts before the fault: {}\n  \
+         missed but landed: {}\n  isolation ok: {}\nrejected draws: {}\nM1: {}\n",
+        m.nominal_runs,
+        m.landed,
+        m.landing_pct,
+        m.false_aborts_nominal,
+        m.false_abort_pct,
+        m.fault_runs,
+        m.detected,
+        m.detection_pct,
+        m.false_aborts_fault_runs,
+        m.missed_landed,
+        m.isolation_ok,
+        m.rejected_draws,
+        if m.passed { "PASSED" } else { "NOT PASSED" }
+    )
 }
