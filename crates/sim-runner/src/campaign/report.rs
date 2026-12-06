@@ -208,6 +208,12 @@ fn metrics_text(m: &M1Metrics) -> String {
 /// Writes `summary.csv`, `metrics.txt` and `failures/run_<i>.toml` in `dir`.
 pub fn write_outputs(dir: &Path, records: &[RunRecord], m: &M1Metrics) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    // A re-run into the same folder must not keep stale failure scenarios.
+    match std::fs::remove_dir_all(dir.join("failures")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let mut csv = String::from(CSV_HEADER);
     csv.push('\n');
     for r in records {
@@ -366,5 +372,21 @@ mod tests {
         let txt = std::fs::read_to_string(dir.path().join("metrics.txt")).unwrap();
         assert!(txt.contains("false_abort_bit.sensor_timeout = 0\n"));
         assert!(txt.contains("passed = true\n"));
+    }
+
+    #[test]
+    fn rerun_removes_stale_failures() {
+        let targets = Targets {
+            min_landing_pct: 0.0,
+            min_detection_pct: 0.0,
+            max_false_abort_pct: 100.0,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bad = vec![RunRecord::crashed(spec(1, None), "x".into())];
+        write_outputs(dir.path(), &bad, &metrics(&bad, &targets)).unwrap();
+        assert!(dir.path().join("failures/run_1.toml").exists());
+        let good = vec![record(1, Outcome::Landed, None, 0, false)];
+        write_outputs(dir.path(), &good, &metrics(&good, &targets)).unwrap();
+        assert!(!dir.path().join("failures/run_1.toml").exists());
     }
 }
