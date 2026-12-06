@@ -4,9 +4,9 @@ use crate::campaign::ballistic::Ballistic;
 use crate::campaign::config::CampaignConfig;
 use crate::campaign::sampler::{RunSpec, sample_run};
 use crate::fsw_stubs::FswChoice;
-use crate::outcome::{Outcome, RunSummary, Tolerances, classify, landed_within};
+use crate::outcome::{Outcome, RunSummary, Tolerances, classify, landed};
 use sim_core::scenario::Scenario;
-use sim_core::sim::{EndReason, Simulation};
+use sim_core::sim::Simulation;
 use sim_models::vehicle::VehicleConfig;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,7 @@ pub struct RunRecord {
     /// `None` if the run panicked or could not be built.
     pub summary: Option<RunSummary>,
     pub outcome: Outcome,
-    /// A missed fault whose touchdown was nevertheless within tolerances.
+    /// A missed fault whose run nevertheless ended as a landing (`landed`).
     pub landed_despite_fault: bool,
     pub error: Option<String>,
 }
@@ -27,12 +27,7 @@ pub struct RunRecord {
 impl RunRecord {
     pub fn new(spec: RunSpec, summary: RunSummary, tol: &Tolerances) -> RunRecord {
         let outcome = classify(&summary, spec.fault.as_ref(), tol);
-        let landed_despite_fault = outcome == Outcome::MissedFault
-            && summary.end == EndReason::Settled
-            && summary
-                .touchdown
-                .as_ref()
-                .is_some_and(|td| landed_within(td, tol));
+        let landed_despite_fault = outcome == Outcome::MissedFault && landed(&summary, tol);
         RunRecord {
             spec,
             summary: Some(summary),
@@ -134,7 +129,7 @@ mod tests {
     use super::*;
     use msgs::{FswMode, FswStatus};
     use nalgebra::Vector3;
-    use sim_core::sim::TouchdownState;
+    use sim_core::sim::{EndReason, EndState, TouchdownState};
     use sim_models::faults::{FaultSpec, SensorId};
     use std::path::Path;
 
@@ -185,12 +180,12 @@ mod tests {
         }
     }
 
-    fn contact(vz: f64) -> RunSummary {
+    fn contact(end: EndReason) -> RunSummary {
         RunSummary {
-            end: EndReason::Settled,
+            end,
             touchdown: Some(TouchdownState {
                 t: 30.0,
-                vel_enu: Vector3::new(0.1, 0.1, -vz),
+                vel_enu: Vector3::new(0.1, 0.1, -1.0),
                 tilt_deg: 1.0,
                 horiz_offset_m: 2.0,
                 prop_mass: 50.0,
@@ -204,6 +199,12 @@ mod tests {
             },
             first_abort_t: None,
             fault_onset_t: Some(5.0),
+            end_state: EndState {
+                t: 40.0,
+                tilt_deg: 1.0,
+                foot_offset_m: 2.0,
+                ..EndState::default()
+            },
         }
     }
 
@@ -214,10 +215,14 @@ mod tests {
             onset_s: 5.0,
         };
         let tol = Tolerances::M1;
-        let ok = RunRecord::new(spec(Some(fault.clone())), contact(1.0), &tol);
+        let ok = RunRecord::new(spec(Some(fault.clone())), contact(EndReason::Settled), &tol);
         assert_eq!(ok.outcome, Outcome::MissedFault);
         assert!(ok.landed_despite_fault);
-        let hard = RunRecord::new(spec(Some(fault.clone())), contact(4.0), &tol);
+        let hard = RunRecord::new(
+            spec(Some(fault.clone())),
+            contact(EndReason::TippedOver),
+            &tol,
+        );
         assert_eq!(hard.outcome, Outcome::MissedFault);
         assert!(!hard.landed_despite_fault);
         let c = RunRecord::crashed(spec(Some(fault)), "x".into());

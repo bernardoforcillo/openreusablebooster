@@ -1,14 +1,17 @@
-//! Landing success criteria, judged on the true state at ground contact, and
-//! the classification of a campaign run.
+//! Landing success criteria and the classification of a campaign run. The M1
+//! verdict is judged on the settled end state; the first-contact thresholds
+//! remain as reported metrics.
 
 use msgs::FswStatus;
 use serde::Deserialize;
-use sim_core::sim::{EndReason, RunResult, TouchdownState};
+use sim_core::sim::{EndReason, EndState, RunResult, TouchdownState};
 use sim_models::faults::{FaultSpec, SensorId};
 
-/// Touchdown tolerances, all evaluated at the first ground contact (of any
-/// foot or probe); the horizontal offset is the foot-plane centre's, the
-/// velocities, tilt and rate are the vehicle's (Decision 8, amended).
+/// Landing tolerances. The first five are evaluated at the first ground
+/// contact (of any foot or probe) and are reported metrics only; the verdict
+/// uses `max_settled_tilt_deg` and `max_offset_m` on the end state. The
+/// horizontal offset is the foot-plane centre's, the velocities, tilt and rate
+/// are the vehicle's (Decision 8, amended by Piano 4).
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tolerances {
@@ -19,6 +22,8 @@ pub struct Tolerances {
     pub max_rate_deg_s: f64,
     /// Horizontal distance from the pad, m.
     pub max_offset_m: f64,
+    /// Tilt at the end of a settled run, deg (strict <).
+    pub max_settled_tilt_deg: f64,
 }
 
 impl Tolerances {
@@ -29,12 +34,26 @@ impl Tolerances {
         max_tilt_deg: 5.0,
         max_rate_deg_s: 5.0,
         max_offset_m: 10.0,
+        max_settled_tilt_deg: 10.0,
     };
 }
 
-/// `true` if every touchdown quantity is within `tol` and propellant is left.
+/// The M1 verdict: `Settled`, end tilt < `max_settled_tilt_deg`, no failed
+/// leg, end foot offset <= `max_offset_m`, propellant > 0 at first contact.
 /// Written so that a NaN quantity always fails.
-pub fn landed_within(td: &TouchdownState, tol: &Tolerances) -> bool {
+pub fn landed(r: &RunSummary, tol: &Tolerances) -> bool {
+    let e = &r.end_state;
+    r.end == EndReason::Settled
+        && e.tilt_deg < tol.max_settled_tilt_deg
+        && e.failed_legs == 0
+        && e.foot_offset_m <= tol.max_offset_m
+        && r.touchdown.as_ref().is_some_and(|td| td.prop_mass > 0.0)
+}
+
+/// `true` if every first-contact quantity is within `tol` and propellant is
+/// left (reported metric, no longer the verdict). Written so that a NaN
+/// quantity always fails.
+pub fn first_contact_within(td: &TouchdownState, tol: &Tolerances) -> bool {
     let v = td.vel_enu;
     let rate = td.omega_b.y.hypot(td.omega_b.z).to_degrees();
     v.z.abs() <= tol.max_vertical_speed_mps
@@ -72,6 +91,7 @@ pub struct RunSummary {
     pub final_status: FswStatus,
     pub first_abort_t: Option<f64>,
     pub fault_onset_t: Option<f64>,
+    pub end_state: EndState,
 }
 
 impl RunSummary {
@@ -82,6 +102,7 @@ impl RunSummary {
             final_status: r.final_status,
             first_abort_t: r.first_abort_t,
             fault_onset_t: r.fault_onset_t,
+            end_state: r.end_state,
         }
     }
 }
@@ -104,10 +125,8 @@ pub fn classify(r: &RunSummary, fault: Option<&FaultSpec>, tol: &Tolerances) -> 
     let code = r.final_status.fault_code;
     match (r.fault_onset_t, r.first_abort_t) {
         (None, Some(_)) => Outcome::FalseAbort,
-        (None, None) => match &r.touchdown {
-            Some(td) if r.end == EndReason::Settled && landed_within(td, tol) => Outcome::Landed,
-            _ => Outcome::Crash,
-        },
+        (None, None) if landed(r, tol) => Outcome::Landed,
+        (None, None) => Outcome::Crash,
         (Some(onset), Some(t)) if t < onset => Outcome::FalseAbort,
         (Some(_), Some(_)) if code != 0 => {
             if fault.is_none_or(|f| code & sensor_bits(f) != 0) {
@@ -166,20 +185,21 @@ mod tests {
                 t.max_horizontal_speed_mps,
                 t.max_tilt_deg,
                 t.max_rate_deg_s,
-                t.max_offset_m
+                t.max_offset_m,
+                t.max_settled_tilt_deg
             ],
-            [3.0, 1.5, 5.0, 5.0, 10.0]
+            [3.0, 1.5, 5.0, 5.0, 10.0, 10.0]
         );
     }
 
     #[test]
     fn each_tolerance_is_checked() {
         let tol = Tolerances::M1;
-        assert!(landed_within(&good(), &tol));
+        assert!(first_contact_within(&good(), &tol));
         // Roll rate (omega_x) is not part of the criterion.
         let mut td = good();
         td.omega_b.x = 10.0;
-        assert!(landed_within(&td, &tol));
+        assert!(first_contact_within(&td, &tol));
 
         let rate = 5.1f64.to_radians() / 2f64.sqrt();
         let bad: [fn(&mut TouchdownState); 8] = [
@@ -195,13 +215,13 @@ mod tests {
         for (i, f) in bad.iter().enumerate() {
             let mut td = good();
             f(&mut td);
-            assert!(!landed_within(&td, &tol), "case {i}");
+            assert!(!first_contact_within(&td, &tol), "case {i}");
         }
         let mut td = good();
         td.omega_b = Vector3::new(0.0, rate, rate);
-        assert!(!landed_within(&td, &tol));
+        assert!(!first_contact_within(&td, &tol));
         td.omega_b = Vector3::new(0.0, 0.95 * rate, 0.95 * rate);
-        assert!(landed_within(&td, &tol));
+        assert!(first_contact_within(&td, &tol));
     }
 
     fn summary(
@@ -222,7 +242,71 @@ mod tests {
             final_status: FswStatus { mode, fault_code },
             first_abort_t,
             fault_onset_t,
+            ..settled()
         }
+    }
+
+    fn settled() -> RunSummary {
+        RunSummary {
+            end: EndReason::Settled,
+            touchdown: Some(good()),
+            final_status: FswStatus {
+                mode: FswMode::Touchdown,
+                fault_code: 0,
+            },
+            first_abort_t: None,
+            fault_onset_t: None,
+            end_state: EndState {
+                t: 40.0,
+                tilt_deg: 1.0,
+                foot_offset_m: 3.0,
+                failed_legs: 0,
+                ..EndState::default()
+            },
+        }
+    }
+
+    #[test]
+    fn landed_requires_settled_upright_intact_near_pad() {
+        let tol = Tolerances::M1;
+        assert!(landed(&settled(), &tol));
+        let bad: [fn(&mut RunSummary); 12] = [
+            |r| r.end = EndReason::TippedOver,
+            |r| r.end = EndReason::LegFailure,
+            |r| r.end = EndReason::SettleTimeout,
+            |r| r.end = EndReason::Timeout,
+            |r| r.end_state.tilt_deg = 10.0,
+            |r| r.end_state.tilt_deg = f64::NAN,
+            |r| r.end_state.failed_legs = 0b0001,
+            |r| r.end_state.foot_offset_m = 10.01,
+            |r| r.end_state.foot_offset_m = f64::NAN,
+            |r| r.touchdown = None,
+            |r| r.touchdown.as_mut().unwrap().prop_mass = 0.0,
+            |r| r.end = EndReason::StructuralImpact,
+        ];
+        for (i, f) in bad.iter().enumerate() {
+            let mut r = settled();
+            f(&mut r);
+            assert!(!landed(&r, &tol), "case {i}");
+        }
+    }
+
+    #[test]
+    fn hard_first_contact_that_settles_is_landed() {
+        let mut r = settled();
+        r.touchdown.as_mut().unwrap().vel_enu.z = -4.0;
+        assert!(!first_contact_within(
+            r.touchdown.as_ref().unwrap(),
+            &Tolerances::M1
+        ));
+        assert_eq!(classify(&r, None, &Tolerances::M1), Outcome::Landed);
+    }
+
+    #[test]
+    fn timeout_after_contact_is_not_landed() {
+        let mut r = settled();
+        r.end = EndReason::Timeout;
+        assert_eq!(classify(&r, None, &Tolerances::M1), Outcome::Crash);
     }
 
     #[test]
@@ -242,7 +326,10 @@ mod tests {
                 summary(Some(good()), gc, Some(12.0), 0x0100, None),
                 Outcome::FalseAbort,
             ),
-            (summary(Some(hard), gc, None, 0, None), Outcome::Crash),
+            (
+                summary(Some(hard), EndReason::TippedOver, None, 0, None),
+                Outcome::Crash,
+            ),
             (
                 summary(None, EndReason::Timeout, None, 0, None),
                 Outcome::Crash,
@@ -333,7 +420,7 @@ mod tests {
             },
             first_abort_t: Some(14.5),
             fault_onset_t: Some(13.0),
-            end_state: EndState::default(),
+            end_state: settled().end_state,
         };
         let s = RunSummary::from_result(&r);
         assert_eq!(
