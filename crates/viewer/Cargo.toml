@@ -16,6 +16,8 @@ clap = { workspace = true }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 png = { workspace = true }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

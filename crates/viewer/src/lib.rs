@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod flight;
+pub mod frame;
 pub mod gpu;
 pub mod mesh;
 pub mod offscreen;
@@ -9,4 +10,7 @@ pub mod palette;
 pub mod render;
 pub mod sample;
 pub mod scene;
+pub mod state;
 pub mod synth;
+pub mod timeline;
+pub mod ui;

@@ -114,3 +114,10 @@ pub fn is_velocity(p: [u8; 4]) -> bool {
 pub fn is_thrust(p: [u8; 4]) -> bool {
     p[0] >= 220 && p[1] <= 140 && p[2] <= 120
 }
+
+/// egui dark-theme panel fill (grey ≈ 27): every channel in [20, 35] and
+/// max − min ≤ 4.
+pub fn is_panel(p: [u8; 4]) -> bool {
+    let (lo, hi) = min_max(p);
+    lo >= 20 && hi <= 35 && hi - lo <= 4
+}

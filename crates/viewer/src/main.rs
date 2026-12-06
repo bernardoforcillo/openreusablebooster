@@ -1,12 +1,12 @@
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use viewer::camera::{Camera, CameraMode};
+use viewer::camera::CameraMode;
 use viewer::flight::Flight;
+use viewer::frame::FrameRenderer;
 use viewer::gpu::{COLOR_FORMAT, Gpu};
-use viewer::offscreen::render_scene_image;
-use viewer::render::SceneRenderer;
-use viewer::scene::{SceneOptions, build_scene};
+use viewer::offscreen::render_frame_image;
+use viewer::state::ViewerState;
 
 /// Visualizzatore 3D dei voli registrati.
 #[derive(Parser)]
@@ -26,6 +26,9 @@ struct Args {
     /// Screenshot camera.
     #[arg(long, value_enum, default_value = "follow")]
     camera: CameraMode,
+    /// Screenshot of the scene only, without the panels.
+    #[arg(long)]
+    no_ui: bool,
 }
 
 /// Allowed side lengths for `--size`.
@@ -66,7 +69,15 @@ fn main() -> ExitCode {
         eprintln!("avviso: {w}");
     }
     match &args.screenshot {
-        Some(png) => screenshot(&flight, png, args.t, args.size, args.camera),
+        Some(png) => {
+            let mut state = ViewerState::new(&flight, &file_label(&args.file));
+            // Apply the flags before drawing: the state starts at t_start
+            // with the follow camera.
+            state.playback.seek(args.t.unwrap_or(flight.t_range().0));
+            state.camera.mode = args.camera;
+            state.show_ui = !args.no_ui;
+            screenshot(&flight, &mut state, png, args.size)
+        }
         None => {
             let (a, b) = flight.t_range();
             let schema = match flight.schema_version {
@@ -82,14 +93,22 @@ fn main() -> ExitCode {
     }
 }
 
-/// Headless screenshot with the chosen camera in its initial setup.
-/// Exit codes (Decision 8): 0 ok, 1 write failed, 3 no GPU adapter.
+/// File name shown in the status bar (the whole path if it has none).
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Headless screenshot of the frame described by `state`, panels included
+/// unless `state.show_ui` is false (Decision 8).
+/// Exit codes: 0 ok, 1 write failed, 3 no GPU adapter.
 fn screenshot(
     flight: &Flight,
+    state: &mut ViewerState,
     png: &Path,
-    t: Option<f64>,
     (w, h): (u32, u32),
-    mode: CameraMode,
 ) -> ExitCode {
     let gpu = match Gpu::headless() {
         Ok(g) => g,
@@ -98,14 +117,8 @@ fn screenshot(
             return ExitCode::from(3);
         }
     };
-    let t = t.unwrap_or(flight.t_range().0);
-    let sample = flight.sample(t);
-    let mut camera = Camera::for_flight(flight);
-    camera.mode = mode;
-    let view = camera.view(&sample, w as f32 / h as f32);
-    let frame = build_scene(flight, &sample, view, &SceneOptions::default());
-    let mut renderer = SceneRenderer::new(&gpu, COLOR_FORMAT);
-    let image = render_scene_image(&gpu, &mut renderer, &frame, w, h);
+    let mut fr = FrameRenderer::new(&gpu, COLOR_FORMAT);
+    let (image, _) = render_frame_image(&gpu, &mut fr, state, flight, w, h);
     if let Err(e) = image.write_png(png) {
         eprintln!("error: writing {}: {e}", png.display());
         return ExitCode::from(1);
@@ -113,7 +126,7 @@ fn screenshot(
     println!(
         "screenshot: {} ({w}x{h}, t = {:.2} s)",
         png.display(),
-        sample.t
+        state.playback.t
     );
     ExitCode::SUCCESS
 }
