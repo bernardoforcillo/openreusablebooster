@@ -1,6 +1,7 @@
 //! Sampling a `Flight` at any instant of the timeline.
 
 use crate::flight::Flight;
+use crate::gear::LEGS;
 use glam::{DQuat, DVec3};
 
 /// Flight state at an instant: continuous quantities interpolated, discrete ones
@@ -27,9 +28,19 @@ pub struct Sample {
     pub fault_code: u32,
     pub fault_active: Option<u32>,
     pub est_pos: Option<DVec3>,
-    /// Distance from the CG to the base (nozzle exit plane) along the body
-    /// axis, m (`Flight::cg_to_base`, interpolated).
+    /// Distance from the CG to the nozzle exit plane along the body axis, m
+    /// (`Flight::cg_to_base`, interpolated).
     pub cg_to_base: f64,
+    /// Gear position in [0, 1], interpolated; 1.0 (deployed) when absent.
+    pub gear_pos: f64,
+    /// Leg normal loads, N, interpolated; 0 when absent.
+    pub leg_load: [f64; LEGS],
+    /// Leg strokes, m, interpolated; 0 when absent.
+    pub leg_stroke: [f64; LEGS],
+    /// Leg failed flags, held; false when absent.
+    pub leg_failed: [bool; LEGS],
+    /// End reason code (`Flight::end_reason`).
+    pub end_reason: Option<u32>,
 }
 
 /// Plume level (Decision 5): 0 without thrust; otherwise the
@@ -52,6 +63,10 @@ pub fn plume_level(thrust: f64, engine_on: bool, throttle: f64, throttle_act: Op
 
 fn lerp(a: f64, b: f64, w: f64) -> f64 {
     a + (b - a) * w
+}
+
+fn lerp_legs(a: [f64; LEGS], b: [f64; LEGS], w: f64) -> [f64; LEGS] {
+    std::array::from_fn(|k| lerp(a[k], b[k], w))
 }
 
 fn lerp2(a: [f64; 2], b: [f64; 2], w: f64) -> [f64; 2] {
@@ -102,6 +117,17 @@ impl Flight {
             fault_active: self.fault_active.as_ref().map(|v| v[i]),
             est_pos: self.est_pos.as_ref().and_then(|v| v[i]),
             cg_to_base: lerp(self.cg_to_base[i], self.cg_to_base[j], w),
+            gear_pos: self.gear_pos.as_ref().map_or(1.0, |v| lerp(v[i], v[j], w)),
+            leg_load: self
+                .leg_load
+                .as_ref()
+                .map_or([0.0; LEGS], |v| lerp_legs(v[i], v[j], w)),
+            leg_stroke: self
+                .leg_stroke
+                .as_ref()
+                .map_or([0.0; LEGS], |v| lerp_legs(v[i], v[j], w)),
+            leg_failed: self.leg_failed.as_ref().map_or([false; LEGS], |v| v[i]),
+            end_reason: self.end_reason,
         }
     }
 
@@ -236,6 +262,40 @@ mod tests {
         s.set("base_altitude", Col::F64(vec![1000.0 - 14.0, 995.0 - 15.0]));
         let f = s.flight();
         assert!((f.sample(0.05).cg_to_base - 14.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gear_and_leg_values_interpolate_and_hold() {
+        let mut s = SynthFlight::descent(2);
+        s.set("gear_pos", Col::F64(vec![0.0, 0.5]))
+            .set("leg_failed_1", Col::Bool(vec![false, true]));
+        for k in 1..=4 {
+            let load = if k == 2 { vec![0.0, 1e5] } else { vec![0.0; 2] };
+            s.set(&format!("leg_load_n_{k}"), Col::F64(load))
+                .set(&format!("leg_stroke_m_{k}"), Col::F64(vec![0.0, 0.1]));
+            if k > 1 {
+                s.set(&format!("leg_failed_{k}"), Col::Bool(vec![false; 2]));
+            }
+        }
+        let a = s.flight().sample(0.05);
+        assert!((a.gear_pos - 0.25).abs() < 1e-12);
+        assert!((a.leg_load[1] - 5e4).abs() < 1e-6);
+        assert!((a.leg_stroke[3] - 0.05).abs() < 1e-12);
+        assert_eq!(a.leg_failed, [false; LEGS]);
+        assert_eq!(
+            s.flight().sample(0.1).leg_failed,
+            [true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn missing_gear_columns_default_to_deployed_unloaded() {
+        let a = SynthFlight::descent(2).flight().sample(0.05);
+        assert_eq!(a.gear_pos, 1.0);
+        assert_eq!(a.leg_load, [0.0; LEGS]);
+        assert_eq!(a.leg_stroke, [0.0; LEGS]);
+        assert_eq!(a.leg_failed, [false; LEGS]);
+        assert_eq!(a.end_reason, None);
     }
 
     #[test]

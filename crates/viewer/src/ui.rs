@@ -77,6 +77,19 @@ pub fn mode_name(code: u32) -> &'static str {
     }
 }
 
+/// Name of an end reason code (`telemetry::END_REASONS`).
+pub fn end_reason_name(code: u32) -> &'static str {
+    match code {
+        1 => "timeout",
+        2 => "settled",
+        3 => "tipped_over",
+        4 => "leg_failure",
+        5 => "structural_impact",
+        6 => "settle_timeout",
+        _ => "unknown",
+    }
+}
+
 fn mode_color(code: u32) -> Color32 {
     match code {
         2 => MODE_LANDING_BURN,
@@ -155,6 +168,9 @@ pub fn status_text(sample: &Sample) -> String {
     if let Some(inj) = &s.injected {
         text.push_str(&format!(" | injected: {inj}"));
     }
+    if let Some(code) = sample.end_reason {
+        text.push_str(&format!(" | end: {}", end_reason_name(code)));
+    }
     text
 }
 
@@ -175,6 +191,11 @@ fn status_bar(ui: &mut egui::Ui, sample: &Sample) {
         ui.separator();
         ui.label("injected:");
         ui.colored_label(FAULT, inj);
+    }
+    if let Some(code) = sample.end_reason {
+        ui.separator();
+        ui.label("end:");
+        ui.label(end_reason_name(code));
     }
 }
 
@@ -512,6 +533,24 @@ mod tests {
         s.set("fault_active", Col::U32(vec![0; 3]));
         let text = status_text(&s.flight().sample(0.0));
         assert!(!text.contains("injected"), "{text}");
+    }
+
+    #[test]
+    fn end_reason_names_match_telemetry() {
+        for (c, n) in telemetry::END_REASONS {
+            assert_eq!(end_reason_name(c), n);
+        }
+        assert_eq!(end_reason_name(0), "unknown");
+    }
+
+    #[test]
+    fn status_shows_the_end_reason() {
+        let mut s = SynthFlight::descent(3);
+        s.set("end_reason", Col::U32(vec![0, 0, 2]));
+        let text = status_text(&s.flight().sample(0.1));
+        assert!(text.ends_with("| end: settled"), "{text}");
+        let text = status_text(&SynthFlight::descent(3).flight().sample(0.1));
+        assert!(!text.contains("end:"), "{text}");
     }
 
     #[test]

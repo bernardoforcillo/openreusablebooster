@@ -4,6 +4,7 @@
 //! other than its own: only the core columns are needed (present since v1);
 //! everything else is optional and unknown columns are ignored.
 
+use crate::gear::{FOOT_BELOW_NOZZLE_M, LEGS};
 use crate::mesh::{BOOSTER_CG_X_M, BOOSTER_LENGTH_M};
 use arrow::array::{Array, Float64Array};
 use arrow::compute::cast;
@@ -46,7 +47,7 @@ pub const CORE_COLUMNS: [&str; 21] = [
     "thrust",
 ];
 /// Columns the viewer uses when present.
-pub const OPTIONAL_COLUMNS: [&str; 11] = [
+pub const OPTIONAL_COLUMNS: [&str; 25] = [
     "throttle_act",
     "gimbal_pitch_act",
     "gimbal_yaw_act",
@@ -58,6 +59,20 @@ pub const OPTIONAL_COLUMNS: [&str; 11] = [
     "dbg_pos_sigma",
     "fault_active",
     "base_altitude",
+    "gear_pos",
+    "leg_load_n_1",
+    "leg_load_n_2",
+    "leg_load_n_3",
+    "leg_load_n_4",
+    "leg_stroke_m_1",
+    "leg_stroke_m_2",
+    "leg_stroke_m_3",
+    "leg_stroke_m_4",
+    "leg_failed_1",
+    "leg_failed_2",
+    "leg_failed_3",
+    "leg_failed_4",
+    "end_reason",
 ];
 
 /// Below this `cos(tilt)` the CG-to-base distance is not derived from the
@@ -179,9 +194,19 @@ pub struct Flight {
     pub est_t: Option<Vec<f64>>,
     pub pos_sigma: Option<Vec<f64>>,
     pub fault_active: Option<Vec<u32>>,
-    /// Distance from the CG to the base (nozzle exit plane) along the body
-    /// axis, per row, m: see [`cg_to_base`].
+    /// Distance from the CG to the nozzle exit plane along the body axis, per
+    /// row, m: see [`cg_to_base`].
     pub cg_to_base: Vec<f64>,
+    /// Gear position per row in [0, 1] (v5).
+    pub gear_pos: Option<Vec<f64>>,
+    /// Normal load per leg, N (v5).
+    pub leg_load: Option<Vec<[f64; LEGS]>>,
+    /// Stroke per leg, m (v5).
+    pub leg_stroke: Option<Vec<[f64; LEGS]>>,
+    /// Leg failed flags (v5).
+    pub leg_failed: Option<Vec<[bool; LEGS]>>,
+    /// Code of the last row when the column exists and is non-zero.
+    pub end_reason: Option<u32>,
 }
 
 /// CG-to-base distance per row from the v4 column `base_altitude`:
@@ -189,7 +214,12 @@ pub struct Flight {
 /// body +x axis from the ENU up axis. A row without a usable value (column
 /// missing, non-finite values, tilt too large, result outside the booster)
 /// holds the previous usable one, or [`BOOSTER_CG_X_M`] before the first.
-pub fn cg_to_base(altitude: &[f64], base_altitude: Option<&[f64]>, att: &[DQuat]) -> Vec<f64> {
+pub fn cg_to_base(
+    altitude: &[f64],
+    base_altitude: Option<&[f64]>,
+    att: &[DQuat],
+    base_below_nozzle: f64,
+) -> Vec<f64> {
     let Some(base) = base_altitude else {
         return vec![BOOSTER_CG_X_M; att.len()];
     };
@@ -199,7 +229,7 @@ pub fn cg_to_base(altitude: &[f64], base_altitude: Option<&[f64]>, att: &[DQuat]
         .map(|(q, (&alt, &base))| {
             let cos_tilt = (*q * DVec3::X).z;
             if cos_tilt.is_finite() && cos_tilt >= MIN_COS_TILT_FOR_BASE {
-                let d = (alt - base) / cos_tilt;
+                let d = (alt - base) / cos_tilt - base_below_nozzle;
                 if d.is_finite() && d > 0.0 && d < BOOSTER_LENGTH_M {
                     held = d;
                 }
@@ -310,6 +340,28 @@ impl Flight {
             None
         };
 
+        let per_leg = |prefix: &str| -> Option<Vec<[f64; LEGS]>> {
+            let cols: Vec<&[f64]> = (1..=LEGS)
+                .map(|k| opt(&format!("{prefix}{k}")))
+                .collect::<Option<_>>()?;
+            Some(
+                (0..n)
+                    .map(|i| std::array::from_fn(|k| cols[k][i]))
+                    .collect(),
+            )
+        };
+        let leg_failed = per_leg("leg_failed_")
+            .map(|v| v.iter().map(|r| r.map(|x| x != 0.0)).collect::<Vec<_>>());
+        let end_reason = opt("end_reason")
+            .and_then(|v| v.last().copied())
+            .filter(|x| x.is_finite() && *x >= 1.0)
+            .map(|x| x as u32);
+        let base_below_nozzle = if schema_version.is_some_and(|v| v >= 5) {
+            FOOT_BELOW_NOZZLE_M
+        } else {
+            0.0
+        };
+
         Ok(Flight {
             schema_version,
             warnings,
@@ -330,7 +382,12 @@ impl Flight {
             est_t,
             pos_sigma: opt("dbg_pos_sigma").map(<[f64]>::to_vec),
             fault_active: opt("fault_active").map(to_u32),
-            cg_to_base: cg_to_base(c("altitude"), opt("base_altitude"), &att),
+            cg_to_base: cg_to_base(c("altitude"), opt("base_altitude"), &att, base_below_nozzle),
+            gear_pos: opt("gear_pos").map(<[f64]>::to_vec),
+            leg_load: per_leg("leg_load_n_"),
+            leg_stroke: per_leg("leg_stroke_m_"),
+            leg_failed,
+            end_reason,
             att,
             t,
         })
@@ -426,17 +483,20 @@ mod tests {
             29.0,
             20.0 - 14.1 * 30f64.to_radians().cos(),
         ];
-        let d = cg_to_base(&alt, Some(&base), &att);
+        let d = cg_to_base(&alt, Some(&base), &att, 0.0);
         let want = [14.2, 14.1, 14.1, 14.1, 14.1];
         for (i, (a, b)) in d.iter().zip(want).enumerate() {
             assert!((a - b).abs() < 1e-9, "row {i}: {a} vs {b}");
         }
         // No usable row yet, or no column: the reference distance.
-        let d = cg_to_base(&[10.0], Some(&[f64::NAN]), &[up]);
+        let d = cg_to_base(&[10.0], Some(&[f64::NAN]), &[up], 0.0);
         assert_eq!(d, [BOOSTER_CG_X_M]);
-        assert_eq!(cg_to_base(&alt, None, &att), [BOOSTER_CG_X_M; 5]);
+        assert_eq!(cg_to_base(&alt, None, &att, 0.0), [BOOSTER_CG_X_M; 5]);
         // Outside the booster: rejected.
-        assert_eq!(cg_to_base(&[100.0], Some(&[0.0]), &[up]), [BOOSTER_CG_X_M]);
+        assert_eq!(
+            cg_to_base(&[100.0], Some(&[0.0]), &[up], 0.0),
+            [BOOSTER_CG_X_M]
+        );
     }
 
     #[test]
@@ -451,6 +511,65 @@ mod tests {
         assert!(f.cg_to_base.iter().all(|d| (d - 14.3).abs() < 1e-9));
         let f = roundtrip(&SynthFlight::descent(10)).unwrap();
         assert_eq!(f.cg_to_base, vec![BOOSTER_CG_X_M; 10]);
+    }
+
+    fn upright_flight(version: &str, rows: usize) -> SynthFlight {
+        let mut s = SynthFlight::descent(rows);
+        s.version(Some(version))
+            .attitude([0.5, -0.5, -0.5, -0.5])
+            .set("altitude", Col::F64(vec![100.0; rows]))
+            .set("base_altitude", Col::F64(vec![100.0 - 14.5; rows]));
+        s
+    }
+
+    #[test]
+    fn v5_base_altitude_is_the_foot_plane() {
+        let f = roundtrip(&upright_flight("5", 3)).unwrap();
+        assert!(f.cg_to_base.iter().all(|d| (d - 14.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn v4_base_altitude_is_the_nozzle() {
+        let f = roundtrip(&upright_flight("4", 3)).unwrap();
+        assert!(f.cg_to_base.iter().all(|d| (d - 14.5).abs() < 1e-9));
+    }
+
+    #[test]
+    fn v5_gear_columns_are_read() {
+        let mut s = upright_flight("5", 3);
+        s.set("gear_pos", Col::F64(vec![0.0, 0.5, 1.0]))
+            .set("leg_load_n_2", Col::F64(vec![0.0, 1e5, 2e5]))
+            .set("leg_failed_3", Col::Bool(vec![false, false, true]))
+            .set("end_reason", Col::U32(vec![0, 0, 4]));
+        for k in [1, 3, 4] {
+            s.set(&format!("leg_load_n_{k}"), Col::F64(vec![0.0; 3]));
+        }
+        for k in 1..=4 {
+            s.set(&format!("leg_stroke_m_{k}"), Col::F64(vec![0.0; 3]));
+        }
+        for k in [1, 2, 4] {
+            s.set(&format!("leg_failed_{k}"), Col::Bool(vec![false; 3]));
+        }
+        let f = roundtrip(&s).unwrap();
+        assert!(f.warnings.is_empty());
+        assert_eq!(f.gear_pos.unwrap(), [0.0, 0.5, 1.0]);
+        assert_eq!(f.leg_load.unwrap()[2][1], 2e5);
+        assert_eq!(f.leg_stroke.unwrap()[1], [0.0; LEGS]);
+        let failed = f.leg_failed.unwrap();
+        assert_eq!(failed[2], [false, false, true, false]);
+        assert_eq!(failed[1], [false; LEGS]);
+        assert_eq!(f.end_reason, Some(4));
+    }
+
+    #[test]
+    fn v4_file_has_no_gear_columns_and_no_end_reason() {
+        let f = roundtrip(&upright_flight("4", 3)).unwrap();
+        assert!(f.gear_pos.is_none());
+        assert!(f.leg_load.is_none());
+        assert!(f.leg_stroke.is_none());
+        assert!(f.leg_failed.is_none());
+        assert!(f.end_reason.is_none());
+        assert!(f.warnings.is_empty());
     }
 
     #[test]
