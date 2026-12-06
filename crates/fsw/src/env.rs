@@ -1,37 +1,37 @@
-//! Ambiente noto a bordo: Terra sferica rotante, gravita' J2, atmosfera US76
-//! nei primi 20 km e frame ENU del pad.
+//! Environment known on board: rotating spherical Earth, J2 gravity, US76
+//! atmosphere in the first 20 km and the pad ENU frame.
 //!
-//! Le formule ripetono quelle dei modelli del simulatore (`PointMassJ2`,
-//! `UsStd1976`, `earth::enu_basis`): il FSW non puo' dipendere da
-//! `sim-models`, e il Task 5 confronta i due lati numericamente.
+//! The formulas repeat those of the simulator models (`PointMassJ2`,
+//! `UsStd1976`, `earth::enu_basis`): the FSW cannot depend on
+//! `sim-models`, and Task 5 compares the two sides numerically.
 
 use crate::math::{Mat3, Quat, Vec3};
 
-/// Velocita' angolare della Terra, rad/s.
+/// Angular velocity of the Earth, rad/s.
 pub const OMEGA_EARTH: f64 = 7.2921159e-5;
-/// Raggio terrestre equatoriale (Terra sferica), m.
+/// Equatorial Earth radius (spherical Earth), m.
 pub const RE: f64 = 6378137.0;
-/// Parametro gravitazionale terrestre, m^3/s^2.
+/// Earth gravitational parameter, m^3/s^2.
 pub const MU: f64 = 3.986004418e14;
-/// Coefficiente zonale J2.
+/// Zonal coefficient J2.
 pub const J2: f64 = 1.08262668e-3;
-/// Accelerazione di gravita' standard, m/s^2.
+/// Standard gravity acceleration, m/s^2.
 pub const G0: f64 = 9.80665;
 
 const R_AIR: f64 = 287.05287;
 const GAMMA: f64 = 1.4;
 const P0: f64 = 101_325.0;
 const T0: f64 = 288.15;
-/// Gradiente termico della troposfera, K/m.
+/// Tropospheric lapse rate, K/m.
 const LAPSE0: f64 = -0.0065;
-/// Base della tropopausa (quota geopotenziale), m.
+/// Base of the tropopause (geopotential altitude), m.
 const H_TROPO: f64 = 11_000.0;
-/// Limite superiore del modello (quota geopotenziale), m.
+/// Upper limit of the model (geopotential altitude), m.
 const H_MAX: f64 = 20_000.0;
 
-/// Gravita' (punto massa piu' J2) in ECEF, m/s^2. Stessa formula di
-/// `PointMassJ2::accel_i`: il campo e' assialsimmetrico, quindi vale in
-/// qualsiasi frame con l'asse z sull'asse terrestre.
+/// Gravity (point mass plus J2) in ECEF, m/s^2. Same formula as
+/// `PointMassJ2::accel_i`: the field is axisymmetric, so it holds in
+/// any frame with the z axis on the Earth axis.
 pub fn gravity_ecef(p: Vec3) -> Vec3 {
     let r2 = p.dot(p);
     let r = libm::sqrt(r2);
@@ -47,7 +47,7 @@ pub fn gravity_ecef(p: Vec3) -> Vec3 {
     ) + central
 }
 
-/// Stato dell'atmosfera a una quota.
+/// Atmosphere state at an altitude.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Atmo {
     /// Pa.
@@ -60,16 +60,16 @@ pub struct Atmo {
     pub speed_of_sound: f64,
 }
 
-/// Atmosfera US Standard 1976 alla quota GEOMETRICA `alt_m`, convertita in
-/// geopotenziale con `RE·z/(RE+z)`. Solo gli strati 0–11 km e 11–20 km
-/// (geopotenziali): fuori range la quota e' saturata a 0 e a 20 km, e NaN vale
-/// 0, quindi i valori restano sempre finiti.
+/// US Standard 1976 atmosphere at the GEOMETRIC altitude `alt_m`, converted to
+/// geopotential with `RE·z/(RE+z)`. Only the 0–11 km and 11–20 km layers
+/// (geopotential): out of range the altitude is saturated at 0 and at 20 km, and NaN gives
+/// 0, so the values are always finite.
 pub fn atmosphere(alt_m: f64) -> Atmo {
     let h = if alt_m.is_nan() {
         0.0
     } else {
-        // Si satura la quota geometrica prima della conversione, che perde
-        // senso per z <= -RE e da' NaN per z infinita.
+        // The geometric altitude is saturated before the conversion, which loses
+        // meaning for z <= -RE and gives NaN for infinite z.
         let z = alt_m.clamp(0.0, 1.0e7);
         (RE * z / (RE + z)).clamp(0.0, H_MAX)
     };
@@ -90,17 +90,17 @@ pub fn atmosphere(alt_m: f64) -> Atmo {
     }
 }
 
-/// Frame ENU del pad, fisso alla Terra, sulla sfera di raggio `RE`.
+/// Pad ENU frame, fixed to the Earth, on the sphere of radius `RE`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PadFrame {
-    /// Origine del frame (il pad a quota 0) in ECEF, m.
+    /// Origin of the frame (the pad at altitude 0) in ECEF, m.
     pub origin_ecef: Vec3,
-    /// Colonne E, N, U espresse in ECEF: porta un vettore da ENU a ECEF.
+    /// Columns E, N, U expressed in ECEF: takes a vector from ENU to ECEF.
     pub c_enu_ecef: Mat3,
 }
 
 impl PadFrame {
-    /// Pad a latitudine e longitudine (sferiche) in radianti.
+    /// Pad at (spherical) latitude and longitude in radians.
     pub fn new(lat_rad: f64, lon_rad: f64) -> Self {
         let (sl, cl) = (libm::sin(lat_rad), libm::cos(lat_rad));
         let (so, co) = (libm::sin(lon_rad), libm::cos(lon_rad));
@@ -113,47 +113,47 @@ impl PadFrame {
         }
     }
 
-    /// Punto ECEF -> ENU del pad.
+    /// ECEF point -> pad ENU.
     pub fn to_enu(&self, p_ecef: Vec3) -> Vec3 {
         self.vec_to_enu(p_ecef - self.origin_ecef)
     }
 
-    /// Punto ENU del pad -> ECEF.
+    /// Pad ENU point -> ECEF.
     pub fn to_ecef(&self, p_enu: Vec3) -> Vec3 {
         self.origin_ecef + self.vec_to_ecef(p_enu)
     }
 
-    /// Vettore (velocita', forza, ...) da assi ECEF ad assi ENU.
+    /// Vector (velocity, force, ...) from ECEF axes to ENU axes.
     pub fn vec_to_enu(&self, v_ecef: Vec3) -> Vec3 {
         self.c_enu_ecef.transpose().mul_vec(v_ecef)
     }
 
-    /// Vettore da assi ENU ad assi ECEF.
+    /// Vector from ENU axes to ECEF axes.
     pub fn vec_to_ecef(&self, v_enu: Vec3) -> Vec3 {
         self.c_enu_ecef.mul_vec(v_enu)
     }
 
-    /// Quota sopra la sfera di raggio `RE` di un punto ENU, m.
+    /// Altitude above the sphere of radius `RE` of an ENU point, m.
     pub fn altitude(&self, p_enu: Vec3) -> f64 {
         self.to_ecef(p_enu).norm() - RE
     }
 
-    /// Velocita' angolare della Terra in assi ENU, rad/s.
+    /// Angular velocity of the Earth in ENU axes, rad/s.
     pub fn earth_rate_enu(&self) -> Vec3 {
         self.vec_to_enu(Vec3::new(0.0, 0.0, OMEGA_EARTH))
     }
 
-    /// Gravita' apparente nel frame rotante in assi ENU: gravita' piu' il
-    /// termine centrifugo `−ω × (ω × r)`, cioe' la gravita' privata della
-    /// parte che serve a tenere il punto in rotazione con la Terra. Il
-    /// termine di Coriolis dipende dalla velocita' e non e' incluso.
+    /// Apparent gravity in the rotating frame in ENU axes: gravity plus the
+    /// centrifugal term `−ω × (ω × r)`, i.e. gravity minus the part that is
+    /// needed to keep the point rotating with the Earth. The Coriolis term
+    /// depends on the velocity and is not included.
     pub fn gravity_enu(&self, p_enu: Vec3) -> Vec3 {
         let r = self.to_ecef(p_enu);
         let w = Vec3::new(0.0, 0.0, OMEGA_EARTH);
         self.vec_to_enu(gravity_ecef(r) - w.cross(w.cross(r)))
     }
 
-    /// Quaternione da ENU a ECEF (`q_ecef_enu().to_mat() == c_enu_ecef`).
+    /// Quaternion from ENU to ECEF (`q_ecef_enu().to_mat() == c_enu_ecef`).
     pub fn q_ecef_enu(&self) -> Quat {
         Quat::from_mat(&self.c_enu_ecef)
     }
@@ -195,7 +195,7 @@ mod tests {
             let a = atmosphere(h);
             assert!((a.pressure / top.pressure - 1.0).abs() < 1e-12);
         }
-        // US76 a 20 km geopotenziali: ~5474.9 Pa.
+        // US76 at 20 km geopotential: ~5474.9 Pa.
         assert!((top.pressure / 5474.9 - 1.0).abs() < 5e-4);
         assert_eq!(atmosphere(f64::NAN), atmosphere(0.0));
     }
@@ -225,26 +225,26 @@ mod tests {
                 assert!((x - e).abs() < 1e-15);
             }
         }
-        // U lungo la verticale del pad, origine sulla sfera.
+        // U along the pad vertical, origin on the sphere.
         let u = p.vec_to_ecef(Vec3::new(0.0, 0.0, 1.0));
         assert!((u - p.origin_ecef.normalized()).norm() < 1e-15);
         assert!((p.origin_ecef.norm() - RE).abs() < 1e-6);
         let v = Vec3::new(1.0, -2.0, 0.5);
         assert!((p.q_ecef_enu().rotate(v) - p.vec_to_ecef(v)).norm() < 1e-14);
-        // La rotazione terrestre in ENU: nessuna componente Est.
+        // Earth rotation in ENU: no East component.
         let w = p.earth_rate_enu();
         assert!(w.x.abs() < 1e-20 && (w.norm() - OMEGA_EARTH).abs() < 1e-18);
     }
 
     #[test]
     fn gravity_enu_includes_centrifugal_term() {
-        // All'equatore il termine centrifugo riduce la gravita' di Ω²RE.
+        // At the equator the centrifugal term reduces gravity by Ω²RE.
         let p = PadFrame::new(0.0, 0.0);
         let g = p.gravity_enu(Vec3::ZERO);
         let g0 = gravity_ecef(Vec3::new(RE, 0.0, 0.0)).norm();
         assert!((g.z + (g0 - OMEGA_EARTH * OMEGA_EARTH * RE)).abs() < 1e-12);
         assert!(g.x.abs() < 1e-12 && g.y.abs() < 1e-12);
-        // Al polo il termine centrifugo e' nullo.
+        // At the pole the centrifugal term is zero.
         let p = PadFrame::new(core::f64::consts::FRAC_PI_2, 0.0);
         let g = p.gravity_enu(Vec3::ZERO);
         assert!((g.norm() - gravity_ecef(Vec3::new(0.0, 0.0, RE)).norm()).abs() < 1e-12);

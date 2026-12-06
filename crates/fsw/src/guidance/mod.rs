@@ -1,6 +1,6 @@
-//! Guida di atterraggio: canale verticale polinomiale, previsione dello
-//! stop (logica d'accensione), calibrazione della resistenza e canale
-//! laterale (cascata o ZEM/ZEV) con la direzione di spinta.
+//! Landing guidance: polynomial vertical channel, stop prediction
+//! (ignition logic), drag calibration and lateral channel
+//! (cascade or ZEM/ZEV) with the thrust direction.
 
 pub mod drag;
 pub mod lateral;
