@@ -1,11 +1,11 @@
-//! Lettura e scrittura della telemetria in formato Parquet.
+//! Reading and writing telemetry in Parquet format.
 //!
-//! Una colonna per campo di [`TelemetryRow`], con lo stesso nome
-//! ([`TelemetryRow::COLUMNS`]) e senza valori nulli. Tipi
-//! ([`TelemetryRow::KINDS`]): `Float64` per i campi `f64` (copiati bit per
-//! bit, NaN e -0.0 compresi), `Boolean` per i flag, `UInt32` per `mode`,
-//! `fault_code` e `invalid_cmd_count`. Compressione Snappy. La versione dello
-//! schema e' nei metadati chiave-valore del file ([`SCHEMA_VERSION_KEY`]).
+//! One column per field of [`TelemetryRow`], with the same name
+//! ([`TelemetryRow::COLUMNS`]) and no null values. Types
+//! ([`TelemetryRow::KINDS`]): `Float64` for `f64` fields (copied bit for
+//! bit, NaN and -0.0 included), `Boolean` for flags, `UInt32` for `mode`,
+//! `fault_code` and `invalid_cmd_count`. Snappy compression. The schema
+//! version is in the file's key-value metadata ([`SCHEMA_VERSION_KEY`]).
 
 use crate::{ColumnKind, SCHEMA_VERSION, Telemetry, TelemetryRow};
 use arrow::array::{Array, ArrayRef, BooleanArray, Float64Array, RecordBatch, UInt32Array};
@@ -22,7 +22,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Chiave dei metadati Parquet con la versione dello schema.
+/// Parquet metadata key holding the schema version.
 pub const SCHEMA_VERSION_KEY: &str = "orb.telemetry.schema_version";
 
 #[derive(Debug)]
@@ -30,17 +30,17 @@ pub enum TelemetryError {
     Io(std::io::Error),
     Parquet(ParquetError),
     Arrow(ArrowError),
-    /// Il file non ha le colonne, i tipi o la versione attesi.
+    /// The file does not have the expected columns, types or version.
     Schema(String),
 }
 
 impl fmt::Display for TelemetryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "errore di I/O: {e}"),
-            Self::Parquet(e) => write!(f, "errore Parquet: {e}"),
-            Self::Arrow(e) => write!(f, "errore Arrow: {e}"),
-            Self::Schema(s) => write!(f, "schema di telemetria non valido: {s}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Parquet(e) => write!(f, "Parquet error: {e}"),
+            Self::Arrow(e) => write!(f, "Arrow error: {e}"),
+            Self::Schema(s) => write!(f, "invalid telemetry schema: {s}"),
         }
     }
 }
@@ -113,8 +113,8 @@ fn to_batch(t: &Telemetry) -> Result<RecordBatch, TelemetryError> {
     Ok(RecordBatch::try_new(schema(), columns)?)
 }
 
-/// Scrive la telemetria in un file Parquet (creato o sovrascritto), con
-/// [`SCHEMA_VERSION`] nei metadati.
+/// Writes the telemetry to a Parquet file (created or overwritten), with
+/// [`SCHEMA_VERSION`] in the metadata.
 pub fn write_parquet(t: &Telemetry, path: &Path) -> Result<(), TelemetryError> {
     let batch = to_batch(t)?;
     let file = File::create(path)?;
@@ -148,18 +148,18 @@ fn version_of(b: &ParquetRecordBatchReaderBuilder<File>) -> Result<Option<u32>, 
         return Ok(None);
     };
     let text = v.value.as_deref().unwrap_or("");
-    text.parse()
-        .map(Some)
-        .map_err(|_| TelemetryError::Schema(format!("{SCHEMA_VERSION_KEY} non numerica: '{text}'")))
+    text.parse().map(Some).map_err(|_| {
+        TelemetryError::Schema(format!("{SCHEMA_VERSION_KEY} is not numeric: '{text}'"))
+    })
 }
 
-/// Versione dello schema dichiarata dal file (`None` per i file della
-/// versione 1, che non la scrivevano).
+/// Schema version declared by the file (`None` for version 1 files, which
+/// did not write it).
 pub fn schema_version(path: &Path) -> Result<Option<u32>, TelemetryError> {
     version_of(&builder(path)?)
 }
 
-/// Colonna `name` del batch, del tipo concreto `A`, senza nulli.
+/// Column `name` of the batch, of concrete type `A`, without nulls.
 fn column<'a, A: Array + 'static>(
     batch: &'a RecordBatch,
     name: &str,
@@ -167,15 +167,15 @@ fn column<'a, A: Array + 'static>(
 ) -> Result<&'a A, TelemetryError> {
     let col = batch
         .column_by_name(name)
-        .ok_or_else(|| TelemetryError::Schema(format!("colonna mancante: {name}")))?;
+        .ok_or_else(|| TelemetryError::Schema(format!("missing column: {name}")))?;
     if col.null_count() > 0 {
         return Err(TelemetryError::Schema(format!(
-            "colonna {name}: valori nulli"
+            "column {name}: null values"
         )));
     }
     col.as_any().downcast_ref::<A>().ok_or_else(|| {
         TelemetryError::Schema(format!(
-            "colonna {name}: tipo {} invece di {}",
+            "column {name}: type {} instead of {}",
             col.data_type(),
             data_type(kind)
         ))
@@ -215,16 +215,16 @@ fn append_batch(batch: &RecordBatch, out: &mut Vec<TelemetryRow>) -> Result<(), 
     Ok(())
 }
 
-/// Legge una telemetria scritta da [`write_parquet`]. Errore `Schema` se la
-/// versione del file non e' [`SCHEMA_VERSION`] o mancano colonne.
+/// Reads a telemetry file written by [`write_parquet`]. `Schema` error if the
+/// file version is not [`SCHEMA_VERSION`] or columns are missing.
 pub fn read_parquet(path: &Path) -> Result<Telemetry, TelemetryError> {
     let b = builder(path)?;
     match version_of(&b)? {
         Some(SCHEMA_VERSION) => {}
         v => {
             return Err(TelemetryError::Schema(format!(
-                "versione {} invece di {SCHEMA_VERSION}",
-                v.map_or("1 (assente)".to_string(), |v| v.to_string())
+                "version {} instead of {SCHEMA_VERSION}",
+                v.map_or("1 (absent)".to_string(), |v| v.to_string())
             )));
         }
     }
@@ -236,7 +236,7 @@ pub fn read_parquet(path: &Path) -> Result<Telemetry, TelemetryError> {
     Ok(Telemetry { rows })
 }
 
-/// Nomi delle colonne del file, nell'ordine dello schema.
+/// Column names of the file, in schema order.
 pub fn column_names(path: &Path) -> Result<Vec<String>, TelemetryError> {
     Ok(builder(path)?
         .schema()
@@ -303,7 +303,7 @@ mod tests {
         let ok = dir.path().join("ok.parquet");
         write_parquet(&Telemetry::default(), &ok).unwrap();
         assert_eq!(schema_version(&ok).unwrap(), Some(SCHEMA_VERSION));
-        for (meta, label) in [(None, "1 (assente)"), (Some("99"), "99")] {
+        for (meta, label) in [(None, "1 (absent)"), (Some("99"), "99")] {
             let p = dir.path().join(format!("v{label}.parquet"));
             all_f64(&p, meta);
             let e = read_parquet(&p).unwrap_err();
@@ -313,7 +313,7 @@ mod tests {
             );
         }
         let p = dir.path().join("bad.parquet");
-        all_f64(&p, Some("due"));
+        all_f64(&p, Some("two"));
         assert!(matches!(schema_version(&p), Err(TelemetryError::Schema(_))));
     }
 

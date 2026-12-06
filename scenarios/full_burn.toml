@@ -1,5 +1,5 @@
-# Accensione continua da 1 km con poco propellente: da eseguire con
-# --fsw const:1.0. Il propellente si esaurisce in volo, poi il booster ricade.
+# Continuous burn from 1 km with little propellant: run with
+# --fsw const:1.0. The propellant runs out in flight, then the booster falls back.
 name = "full_burn"
 seed = 42
 duration_s = 30.0

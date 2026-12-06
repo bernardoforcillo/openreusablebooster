@@ -14,42 +14,42 @@ pub enum FswMode {
 }
 
 impl FswMode {
-    /// Codice numerico stabile (telemetria).
+    /// Stable numeric code (telemetry).
     pub const fn code(self) -> u32 {
         self as u8 as u32
     }
 }
 
-/// `fault_code` 0 indica nessun guasto.
+/// `fault_code` 0 means no fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct FswStatus {
     pub mode: FswMode,
     pub fault_code: u16,
 }
 
-/// Stima di navigazione del FSW, esposta al simulatore solo per la
-/// telemetria (confronto stima/verita'): il simulatore non la usa mai per
-/// la fisica.
+/// FSW navigation estimate, exposed to the simulator for telemetry only
+/// (estimate vs. truth comparison): the simulator never uses it for the
+/// physics.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavEstimate {
-    /// Istante a cui si riferisce la stima.
+    /// Time the estimate refers to.
     pub t: TimeNs,
-    /// Posizione stimata in ECEF, m.
+    /// Estimated position in ECEF, m.
     pub pos_ecef: [f64; 3],
-    /// Velocita' stimata relativa alla Terra, assi ECEF, m/s.
+    /// Estimated Earth-relative velocity, ECEF axes, m/s.
     pub vel_ecef: [f64; 3],
-    /// Assetto stimato: quaternione `[w, x, y, z]` che ruota vettori dal
-    /// corpo a ECEF.
+    /// Estimated attitude: quaternion `[w, x, y, z]` rotating vectors from
+    /// the body frame to ECEF.
     pub q_ecef_b: [f64; 4],
 }
 
-/// Canale diagnostico del FSW (solo telemetria). I valori assenti sono NaN.
+/// FSW diagnostic channel (telemetry only). Absent values are NaN.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FswDebug {
     pub pos_sigma_m: f64,
     pub vel_sigma_mps: f64,
     pub att_sigma_rad: f64,
-    /// `h_stop_design`: previsione usata per l'accensione.
+    /// `h_stop_design`: prediction used for ignition.
     pub h_stop_m: f64,
     pub k_cal: f64,
     pub thrust_ratio: f64,
@@ -73,12 +73,12 @@ impl Default for FswDebug {
 pub trait FlightComputer {
     fn step(&mut self, t: TimeNs, sensors: &SensorFrame) -> CommandFrame;
     fn status(&self) -> FswStatus;
-    /// Ultima stima di navigazione, letta dal simulatore dopo ogni `step`.
-    /// `None` (default) se il FSW non stima lo stato.
+    /// Latest navigation estimate, read by the simulator after each `step`.
+    /// `None` (default) if the FSW does not estimate the state.
     fn estimate(&self) -> Option<NavEstimate> {
         None
     }
-    /// Canale diagnostico, letto dal simulatore per la telemetria.
+    /// Diagnostic channel, read by the simulator for telemetry.
     fn debug(&self) -> FswDebug {
         FswDebug::default()
     }

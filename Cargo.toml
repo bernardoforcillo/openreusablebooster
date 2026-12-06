@@ -45,10 +45,10 @@ egui_plot = "0.39.0"
 winit = "0.30.13"
 egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "links"] }
 
-# I test integrano corse da decine di secondi simulati a 1 kHz e i test a ciclo
-# chiuso del FSW: con opt-level 0 una caduta da 5 km richiede ~1 minuto.
-# opt-level 2 su tutto il workspace, dipendenze comprese, li porta a pochi
-# secondi; i risultati non cambiano perché Rust non riordina le operazioni in
-# virgola mobile.
+# The tests integrate runs of tens of simulated seconds at 1 kHz and the FSW
+# closed-loop tests: at opt-level 0 a 5 km drop takes ~1 minute.
+# opt-level 2 across the whole workspace, dependencies included, brings them
+# down to a few seconds; results do not change because Rust does not reorder
+# floating-point operations.
 [profile.dev]
 opt-level = 2

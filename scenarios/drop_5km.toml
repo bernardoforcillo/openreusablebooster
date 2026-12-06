@@ -1,5 +1,5 @@
-# Caduta libera da 5 km con atmosfera, senza vento e senza spinta.
-# Da eseguire con --fsw null (predefinito).
+# Free fall from 5 km with atmosphere, no wind and no thrust.
+# Run with --fsw null (the default).
 name = "drop_5km"
 seed = 42
 duration_s = 120.0

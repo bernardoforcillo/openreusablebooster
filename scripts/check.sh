@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Quality gate: esegue i controlli in ordine, fermandosi al primo errore.
+# Quality gate: runs the checks in order, stopping at the first error.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -19,7 +19,7 @@ cargo build -p msgs --target aarch64-unknown-none
 echo "==> cargo build (fsw, aarch64-unknown-none)"
 cargo build -p fsw --target aarch64-unknown-none
 
-echo "==> confini delle dipendenze"
+echo "==> dependency boundaries"
 bash scripts/check-boundaries.sh
 
-echo "OK: tutti i controlli superati"
+echo "OK: all checks passed"

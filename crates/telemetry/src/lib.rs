@@ -1,22 +1,23 @@
-//! Schema della telemetria di una corsa e I/O Parquet.
+//! Telemetry schema of a run and Parquet I/O.
 //!
-//! Questo crate e' l'unica definizione dello schema: il simulatore lo scrive,
-//! viewer e binding Python lo leggono senza dipendere dal simulatore. Dipende
-//! solo da arrow/parquet, e solo con la feature `parquet` (attiva di default):
-//! il nucleo del simulatore usa i tipi senza la feature.
+//! This crate is the single definition of the schema: the simulator writes
+//! it, the viewer and Python bindings read it without depending on the
+//! simulator. It depends only on arrow/parquet, and only with the `parquet`
+//! feature (on by default): the simulator core uses the types without the
+//! feature.
 //!
-//! Ogni riga contiene, allo stesso istante `t`:
-//! - lo stato vero (posizione, velocita', assetto, velocita' angolare, massa);
-//! - il comando del FSW (sanificato) e la risposta reale degli attuatori;
-//! - le ultime letture dei sensori consegnate al FSW (`imu_*`, `gnss_*`,
+//! Each row contains, at the same instant `t`:
+//! - the true state (position, velocity, attitude, angular velocity, mass);
+//! - the FSW command (sanitized) and the actual actuator response;
+//! - the latest sensor readings delivered to the FSW (`imu_*`, `gnss_*`,
 //!   `radar_*`);
-//! - l'ultima stima di navigazione dichiarata dal FSW (`est_*`), nello stesso
-//!   frame dello stato vero, per confrontare stima e verita'.
+//! - the latest navigation estimate declared by the FSW (`est_*`), in the
+//!   same frame as the true state, to compare estimate and truth.
 //!
-//! Frame: posizione e velocita' in ENU locale al pad, con origine nel punto
-//! della sfera di raggio RE sotto il pad (all'istante iniziale
-//! `pos_u = initial.alt_m`); velocita' relativa alla Terra rotante. I
-//! quaternioni `(w, x, y, z)` ruotano vettori dal frame corpo all'ENU del pad.
+//! Frame: position and velocity in ENU local to the pad, with origin at the
+//! point of the sphere of radius RE below the pad (at the initial instant
+//! `pos_u = initial.alt_m`); velocity relative to the rotating Earth. The
+//! quaternions `(w, x, y, z)` rotate vectors from the body frame to the pad ENU.
 
 #[cfg(feature = "parquet")]
 mod parquet_io;
@@ -26,17 +27,17 @@ pub use parquet_io::{
     SCHEMA_VERSION_KEY, TelemetryError, column_names, read_parquet, schema_version, write_parquet,
 };
 
-/// Versione dello schema, scritta nei metadati chiave-valore del file Parquet.
+/// Schema version, written in the key-value metadata of the Parquet file.
 ///
-/// - 1: solo stato vero e comandi (Piano 1, file senza chiave di versione).
-/// - 2: aggiunte risposta degli attuatori, letture dei sensori e stima del FSW.
-/// - 3: aggiunti il canale di debug del FSW (`dbg_*`) e la maschera dei guasti
-///   iniettati (`fault_active`).
+/// - 1: true state and commands only (Plan 1, files without a version key).
+/// - 2: added actuator response, sensor readings and FSW estimate.
+/// - 3: added the FSW debug channel (`dbg_*`) and the injected-fault mask
+///   (`fault_active`).
 /// - 4: added `base_altitude`, the altitude of the nozzle exit plane (ground
 ///   contact point and radar mount); `altitude` stays the CG altitude.
 pub const SCHEMA_VERSION: u32 = 4;
 
-/// Tipo di una colonna nel file.
+/// Type of a column in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
     Float64,
@@ -44,7 +45,7 @@ pub enum ColumnKind {
     UInt32,
 }
 
-/// Conversione senza perdita tra il tipo di un campo e `f64`.
+/// Lossless conversion between a field's type and `f64`.
 trait Column: Copy {
     const KIND: ColumnKind;
     fn to_f64(self) -> f64;
@@ -81,33 +82,33 @@ impl Column for u32 {
     }
 }
 
-/// Definisce `TelemetryRow` e, dalla stessa lista, nomi, tipi e ordine delle
-/// colonne: un solo punto da modificare quando lo schema cambia.
+/// Defines `TelemetryRow` and, from the same list, the names, types and order
+/// of the columns: a single place to edit when the schema changes.
 macro_rules! telemetry_row {
     ($( $(#[$doc:meta])* $name:ident : $ty:ident ),* $(,)?) => {
-        /// Una riga di telemetria con campi piatti (vedi doc del crate).
+        /// A telemetry row with flat fields (see the crate docs).
         #[derive(Debug, Clone, Copy, PartialEq, Default)]
         pub struct TelemetryRow {
             $( $(#[$doc])* pub $name: $ty, )*
         }
 
         impl TelemetryRow {
-            /// Numero di colonne.
+            /// Number of columns.
             pub const N_COLUMNS: usize = [$(stringify!($name)),*].len();
 
-            /// Nomi delle colonne, nello stesso ordine di `values`.
+            /// Column names, in the same order as `values`.
             pub const COLUMNS: [&'static str; Self::N_COLUMNS] = [$(stringify!($name)),*];
 
-            /// Tipi delle colonne, nell'ordine di `COLUMNS`.
+            /// Column types, in the order of `COLUMNS`.
             pub const KINDS: [ColumnKind; Self::N_COLUMNS] = [$(<$ty as Column>::KIND),*];
 
-            /// Tutti i campi come `f64` (booleani 0/1, interi esatti),
-            /// nell'ordine di `COLUMNS`.
+            /// All fields as `f64` (booleans 0/1, exact integers),
+            /// in the order of `COLUMNS`.
             pub fn values(&self) -> [f64; Self::N_COLUMNS] {
                 [$( Column::to_f64(self.$name) ),*]
             }
 
-            /// Inverso di `values`.
+            /// Inverse of `values`.
             #[allow(unused_assignments)]
             pub fn from_values(v: &[f64; Self::N_COLUMNS]) -> Self {
                 let mut i = 0;
@@ -124,7 +125,7 @@ macro_rules! telemetry_row {
 }
 
 telemetry_row! {
-    /// Tempo di missione, s.
+    /// Mission time, s.
     t: f64,
     pos_e: f64,
     pos_n: f64,
@@ -136,47 +137,47 @@ telemetry_row! {
     q_x: f64,
     q_y: f64,
     q_z: f64,
-    /// Velocita' angolare inerziale in assi corpo, rad/s.
+    /// Inertial angular velocity in body axes, rad/s.
     omega_x: f64,
     omega_y: f64,
     omega_z: f64,
     prop_mass: f64,
-    /// Comando effettivo dopo la sanificazione (zero-order hold).
+    /// Effective command after sanitization (zero-order hold).
     throttle: f64,
     gimbal_pitch: f64,
     gimbal_yaw: f64,
     engine_on: bool,
-    /// `FswMode` come indice: Coast 0, Ignition 1, LandingBurn 2, Touchdown 3, Abort 4.
+    /// `FswMode` as an index: Coast 0, Ignition 1, LandingBurn 2, Touchdown 3, Abort 4.
     mode: u32,
     fault_code: u32,
-    /// Numero cumulativo di campi di comando non finiti ricevuti dal FSW.
+    /// Cumulative count of non-finite command fields received from the FSW.
     invalid_cmd_count: u32,
-    /// Quota geometrica sopra la sfera, m (of the CG; see `base_altitude`).
+    /// Geometric altitude above the sphere, m (of the CG; see `base_altitude`).
     altitude: f64,
-    /// Mach rispetto all'aria (0 senza atmosfera).
+    /// Mach relative to the air (0 without atmosphere).
     mach: f64,
-    /// Spinta effettiva, N.
+    /// Effective thrust, N.
     thrust: f64,
-    /// Manetta reale dopo ritardo d'accensione e risposta del primo ordine
-    /// (0 = motore spento).
+    /// Actual throttle after ignition delay and first-order response
+    /// (0 = engine off).
     throttle_act: f64,
-    /// Angoli reali del gimbal (dopo l'attuatore), rad.
+    /// Actual gimbal angles (after the actuator), rad.
     gimbal_pitch_act: f64,
     gimbal_yaw_act: f64,
-    /// `true` se il FSW ha gia' ricevuto almeno un campione IMU. I campi
-    /// `imu_*` sono l'ultimo campione consegnato (0 se nessuno); `imu_t` e'
-    /// l'istante di misura, s, che con la latenza precede `t`.
+    /// `true` if the FSW has already received at least one IMU sample. The
+    /// `imu_*` fields are the latest delivered sample (0 if none); `imu_t` is
+    /// the measurement time, s, which precedes `t` by the latency.
     imu_valid: bool,
     imu_t: f64,
-    /// Forza specifica misurata in assi corpo, m/s^2.
+    /// Measured specific force in body axes, m/s^2.
     imu_ax: f64,
     imu_ay: f64,
     imu_az: f64,
-    /// Velocita' angolare misurata in assi corpo, rad/s.
+    /// Measured angular velocity in body axes, rad/s.
     imu_gx: f64,
     imu_gy: f64,
     imu_gz: f64,
-    /// Ultimo fix GNSS consegnato (stesse regole di `imu_*`), ECEF.
+    /// Latest delivered GNSS fix (same rules as `imu_*`), ECEF.
     gnss_valid: bool,
     gnss_t: f64,
     gnss_px: f64,
@@ -185,14 +186,14 @@ telemetry_row! {
     gnss_vx: f64,
     gnss_vy: f64,
     gnss_vz: f64,
-    /// Ultima distanza radar consegnata (stesse regole di `imu_*`), m.
+    /// Latest delivered radar range (same rules as `imu_*`), m.
     radar_valid: bool,
     radar_t: f64,
     radar_range: f64,
-    /// `true` se il FSW dichiara una stima di navigazione. I campi `est_*`
-    /// sono quella stima convertita nel frame dello stato vero (0 se assente).
+    /// `true` if the FSW declares a navigation estimate. The `est_*` fields
+    /// are that estimate converted to the true-state frame (0 if absent).
     est_valid: bool,
-    /// Istante a cui si riferisce la stima, s.
+    /// Time the estimate refers to, s.
     est_t: f64,
     est_pos_e: f64,
     est_pos_n: f64,
@@ -204,21 +205,21 @@ telemetry_row! {
     est_q_x: f64,
     est_q_y: f64,
     est_q_z: f64,
-    /// Canale di debug del FSW (NaN se assente), tenuto costante tra due
-    /// passi come la stima. Sigma di posizione, m.
+    /// FSW debug channel (NaN if absent), held constant between two
+    /// steps like the estimate. Position sigma, m.
     dbg_pos_sigma: f64,
-    /// Sigma di velocita', m/s.
+    /// Velocity sigma, m/s.
     dbg_vel_sigma: f64,
-    /// Sigma d'assetto, gradi.
+    /// Attitude sigma, degrees.
     dbg_att_sigma_deg: f64,
-    /// Previsione usata per l'accensione (`h_stop_design`), m.
+    /// Prediction used for ignition (`h_stop_design`), m.
     dbg_h_stop: f64,
     dbg_k_cal: f64,
     dbg_thrust_ratio: f64,
-    /// Misure di navigazione rifiutate (cumulativo).
+    /// Rejected navigation measurements (cumulative).
     dbg_nav_rejects: u32,
-    /// Bitmask dei guasti iniettati attivi (verita' di scenario, non vista dal
-    /// FSW): IMU 1, GNSS 2, radar 4, spinta 8.
+    /// Bitmask of active injected faults (scenario truth, not seen by the
+    /// FSW): IMU 1, GNSS 2, radar 4, thrust 8.
     fault_active: u32,
     /// Geometric altitude above the sphere of the base point (nozzle exit
     /// plane, body x = 0): the ground contact point and the radar mount, m.

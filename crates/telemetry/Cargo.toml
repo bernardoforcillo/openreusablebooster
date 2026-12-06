@@ -5,12 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Schema della telemetria delle corse e I/O Parquet, indipendente dal simulatore"
+description = "Run telemetry schema and Parquet I/O, independent of the simulator"
 
 [features]
 default = ["parquet"]
-# Lettura e scrittura Parquet. Il nucleo del simulatore usa solo i tipi e
-# non dipende da arrow/parquet.
+# Parquet reading and writing. The simulator core uses only the types and
+# does not depend on arrow/parquet.
 parquet = ["dep:arrow", "dep:parquet"]
 
 [dependencies]

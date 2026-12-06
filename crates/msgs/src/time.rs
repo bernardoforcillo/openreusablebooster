@@ -1,4 +1,4 @@
-/// Tempo di missione in nanosecondi.
+/// Mission time in nanoseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct TimeNs(pub u64);
 
@@ -7,12 +7,12 @@ impl TimeNs {
         self.0 as f64 / 1e9
     }
 
-    /// Differenza `self - earlier` in secondi, con segno.
+    /// Signed difference `self - earlier` in seconds.
     pub fn secs_since(self, earlier: TimeNs) -> f64 {
         (self.0 as i128 - earlier.0 as i128) as f64 / 1e9
     }
 
-    /// Arrotonda al nanosecondo più vicino. Input negativi (e NaN) saturano a 0.
+    /// Rounds to the nearest nanosecond. Negative inputs (and NaN) saturate to 0.
     pub fn from_secs_f64(s: f64) -> Self {
         TimeNs((s * 1e9 + 0.5) as u64)
     }
