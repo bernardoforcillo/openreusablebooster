@@ -3,12 +3,31 @@
 use crate::camera::CameraMode;
 use crate::charts::ChartSeries;
 use crate::flight::Flight;
+use crate::palette::{EST_TRAJ, THRUST, TRUE_TRAJ, VELOCITY};
 use crate::sample::Sample;
 use crate::state::ViewerState;
 use crate::timeline::SPEEDS;
 use egui::Color32;
 use egui::text::{LayoutJob, TextFormat};
 use egui_plot::{Line, LineStyle, Plot, VLine};
+
+/// Legend of the scene colours shown in the top bar: label and linear RGBA.
+pub const LEGEND: [(&str, [f32; 4]); 4] = [
+    ("true", TRUE_TRAJ),
+    ("estimated", EST_TRAJ),
+    ("velocity", VELOCITY),
+    ("thrust", THRUST),
+];
+
+/// Colour square followed by its label, for one `LEGEND` entry.
+fn legend_item(ui: &mut egui::Ui, label: &str, rgba: [f32; 4]) {
+    let color: Color32 =
+        egui::Rgba::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]).into();
+    let side = ui.text_style_height(&egui::TextStyle::Body) * 0.8;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, color);
+    ui.label(label);
+}
 
 /// Vertical inner margin of the top and bottom bars, in points. Larger than
 /// egui's default (2) so that the outer rows of pixels are always plain
@@ -200,6 +219,10 @@ pub fn draw_ui(
                 ui.separator();
             }
             status_bar(ui, sample);
+            for (label, rgba) in LEGEND {
+                ui.separator();
+                legend_item(ui, label, rgba);
+            }
             for w in &flight.warnings {
                 ui.separator();
                 ui.colored_label(egui::Color32::YELLOW, w);
@@ -354,6 +377,15 @@ mod tests {
     use super::*;
 
     use crate::synth::{Col, SynthFlight};
+
+    #[test]
+    fn legend_labels_present() {
+        let get = |name: &str| LEGEND.iter().find(|(l, _)| *l == name).map(|(_, c)| *c);
+        assert_eq!(get("true"), Some(TRUE_TRAJ));
+        assert_eq!(get("estimated"), Some(EST_TRAJ));
+        assert_eq!(get("velocity"), Some(VELOCITY));
+        assert_eq!(get("thrust"), Some(THRUST));
+    }
 
     #[test]
     fn mode_names() {

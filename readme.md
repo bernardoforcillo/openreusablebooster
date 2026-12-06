@@ -63,6 +63,27 @@ print(df.select("t", "altitude", "mach", "thrust", "prop_mass").tail())
 
 Options: `--seed <u64>` overrides the scenario seed, and `--fsw null|const:<throttle>` picks a stand-in flight computer until the real flight software lands.
 
+## 3D viewer
+
+```bash
+cargo run --release -p viewer -- out/drop.parquet
+# Headless frame, same drawing code as the window (exit code 3 without a GPU)
+cargo run --release -p viewer -- out/drop.parquet   --screenshot out/drop.png --t 15 --size 1280x720 [--camera orbit] [--no-ui]
+```
+
+| Key / mouse | Action |
+|---|---|
+| `Space` | play / pause |
+| `Left` / `Right` | seek -1 s / +1 s (`Shift`: 10 s) |
+| `Home` / `End` | jump to start / end |
+| `[` `-` / `]` `+` | slower / faster playback |
+| `c` | switch orbit and follow camera |
+| `t` / `e` / `v` | toggle trajectories / estimate / vectors |
+| `h` | hide or show the panels |
+| Left drag / wheel | rotate / zoom the camera |
+
+Legend: true trajectory yellow, estimated trajectory magenta, velocity cyan, thrust red. The engine plume is drawn only while thrust is above zero (even with `engine_on`); velocity and thrust vectors start at the center of mass and are drawn on top of the scene.
+
 ## Repository layout
 
 ```
@@ -72,6 +93,7 @@ crates/
   sim-core/    # dynamics, integrator, simulation loop with pluggable models, scenarios
   telemetry/   # telemetry schema and Parquet I/O (no simulator dependency)
   sim-runner/  # command-line runner
+  viewer/      # 3D flight viewer (wgpu, egui), reads telemetry only
 vehicles/      # vehicle definitions (TOML)
 scenarios/     # simulation scenarios (TOML)
 scripts/       # quality gate

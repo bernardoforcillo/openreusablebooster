@@ -63,6 +63,29 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
     Ok((side(w)?, side(h)?))
 }
 
+/// Start time from `--t`: `None` is the start of the flight; values outside
+/// the range are clamped to it and non-finite ones become the start, both
+/// with a warning.
+pub fn resolve_time(requested: Option<f64>, t_range: (f64, f64)) -> (f64, Option<String>) {
+    let (a, b) = t_range;
+    let Some(t) = requested else {
+        return (a, None);
+    };
+    if !t.is_finite() {
+        return (a, Some(format!("--t {t} is not finite: using {a:.2}")));
+    }
+    if t < a || t > b {
+        let used = t.clamp(a, b);
+        return (
+            used,
+            Some(format!(
+                "--t {t} outside the range [{a:.2}, {b:.2}] s: using {used:.2}"
+            )),
+        );
+    }
+    (t, None)
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let flight = match viewer::flight::load_flight(&args.file) {
@@ -90,7 +113,11 @@ fn main() -> ExitCode {
     let mut state = ViewerState::new(&flight, &file_label(&args.file));
     // Apply the flags before drawing: the state starts at t_start with the
     // follow camera.
-    state.playback.seek(args.t.unwrap_or(flight.t_range().0));
+    let (t0, warning) = resolve_time(args.t, flight.t_range());
+    if let Some(w) = warning {
+        eprintln!("warning: {w}");
+    }
+    state.playback.seek(t0);
     state.camera.mode = args.camera;
     state.show_ui = !args.no_ui;
     match &args.screenshot {
@@ -156,6 +183,24 @@ fn screenshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_time_clamps_with_warning() {
+        let r = (0.0, 33.94);
+        assert_eq!(resolve_time(None, r), (0.0, None));
+        assert_eq!(resolve_time(Some(15.0), r), (15.0, None));
+        let (t, w) = resolve_time(Some(99.0), r);
+        assert_eq!(t, 33.94);
+        let w = w.expect("warning");
+        assert!(w.contains("99") && w.contains("33.94"), "{w}");
+        let (t, w) = resolve_time(Some(-5.0), r);
+        assert_eq!(t, 0.0);
+        assert!(w.is_some());
+        let (t, w) = resolve_time(Some(f64::NAN), r);
+        assert_eq!(t, 0.0);
+        assert!(w.is_some());
+        assert!(resolve_time(Some(f64::INFINITY), r).1.is_some());
+    }
 
     #[test]
     fn parse_size_accepts_and_rejects() {
