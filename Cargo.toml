@@ -14,13 +14,13 @@ unsafe_code = "forbid"
 all = "warn"
 
 [workspace.dependencies]
-# Crate interni.
+# Internal crates.
 msgs = { path = "crates/msgs" }
 sim-models = { path = "crates/sim-models" }
 sim-core = { path = "crates/sim-core" }
 telemetry = { path = "crates/telemetry", default-features = false }
 fsw = { path = "crates/fsw" }
-# Esterni.
+# External crates.
 libm = "0.2"
 nalgebra = "0.35"
 approx = "0.7"

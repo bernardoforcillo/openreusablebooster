@@ -500,7 +500,7 @@ impl Simulation {
         let end_tick = (scenario.duration_s * f64::from(p)).round() as u64;
         if end_tick == 0 {
             return Err(SimError::InvalidScenario(ScenarioError::Invalid(
-                "duration_s: inferiore a un tick".into(),
+                "duration_s: shorter than one tick".into(),
             )));
         }
         let sched = Schedule {

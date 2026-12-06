@@ -277,8 +277,8 @@ mod tests {
             .iter()
             .map(|v| v.pos[1].hypot(v.pos[2]))
             .fold(0.0_f32, f32::max);
-        assert!(max_r <= 5.3, "raggio massimo {max_r}");
-        assert!((max_r - 5.204).abs() < 1e-3, "raggio massimo {max_r}");
+        assert!(max_r <= 5.3, "maximum radius {max_r}");
+        assert!((max_r - 5.204).abs() < 1e-3, "maximum radius {max_r}");
     }
 
     #[test]

@@ -96,7 +96,7 @@ fn main() -> ExitCode {
         }
     };
     for w in &flight.warnings {
-        eprintln!("avviso: {w}");
+        eprintln!("warning: {w}");
     }
     if args.info {
         let (a, b) = flight.t_range();
