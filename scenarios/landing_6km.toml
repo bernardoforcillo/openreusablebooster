@@ -1,0 +1,25 @@
+# Landing from 6 km, above the radar range: navigation starts with GNSS only.
+# Descent at 300 m/s with the nose tilted 4 deg towards azimuth 30 deg.
+# Run with --fsw gnc. Propellant: 2500 kg base + 15 % of the dry mass (22200 kg).
+name = "landing_6km"
+seed = 42
+duration_s = 120.0
+pad_lat_deg = 28.5
+pad_lon_deg = -80.6
+
+[initial]
+alt_m = 6000.0
+vel_enu_mps = [0.0, 0.0, -300.0]
+tilt_deg = 4.0
+tilt_azimuth_deg = 30.0
+prop_mass_kg = 5830.0
+omega_b = [0.0, 0.0, 0.0]
+
+[env]
+atmosphere = true
+wind_enu_mps = [0.0, 0.0, 0.0]
+
+[rates]
+physics_hz = 1000
+fsw_hz = 100
+telemetry_hz = 100

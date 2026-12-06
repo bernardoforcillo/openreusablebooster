@@ -1,6 +1,11 @@
-//! Software di volo di prova, finche' il crate `fsw` non esiste (Piano 2).
+//! Test flight software and the command-line choice of the flight software.
 
+use crate::wiring::fsw_config;
+use fsw::GncFsw;
+use fsw::config::LateralLaw;
 use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, SensorFrame, TimeNs};
+use sim_core::sim::Simulation;
+use sim_models::vehicle::VehicleConfig;
 use std::fmt;
 use std::str::FromStr;
 
@@ -45,20 +50,30 @@ impl FlightComputer for ConstantThrottleFsw {
     }
 }
 
-/// Scelta del FSW da riga di comando: `null` oppure `const:<throttle>` con
-/// `throttle` finito in [0, 1].
+/// Flight software chosen on the command line: `null`, `const:<throttle>`
+/// with `throttle` finite in [0, 1], `gnc` (cascade lateral law) or
+/// `gnc:zem_zev`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FswChoice {
     Null,
     Const(f64),
+    /// The complete flight software with the given lateral law.
+    Gnc(LateralLaw),
 }
 
 impl FswChoice {
-    pub fn build(self) -> Box<dyn FlightComputer> {
-        match self {
+    /// Builds the flight software for `sim`; `gnc` loads its boot
+    /// configuration from the vehicle and the scenario.
+    pub fn build(
+        self,
+        vehicle: &VehicleConfig,
+        sim: &Simulation,
+    ) -> Result<Box<dyn FlightComputer>, String> {
+        Ok(match self {
             Self::Null => Box::new(NullFsw),
             Self::Const(throttle) => Box::new(ConstantThrottleFsw { throttle }),
-        }
+            Self::Gnc(law) => Box::new(GncFsw::new(fsw_config(vehicle, sim, law)?)),
+        })
     }
 }
 
@@ -67,6 +82,8 @@ impl fmt::Display for FswChoice {
         match self {
             Self::Null => write!(f, "null"),
             Self::Const(t) => write!(f, "const:{t}"),
+            Self::Gnc(LateralLaw::Cascade) => write!(f, "gnc"),
+            Self::Gnc(LateralLaw::ZemZev) => write!(f, "gnc:zem_zev"),
         }
     }
 }
@@ -75,11 +92,16 @@ impl FromStr for FswChoice {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s == "null" {
-            return Ok(Self::Null);
+        match s {
+            "null" => return Ok(Self::Null),
+            "gnc" => return Ok(Self::Gnc(LateralLaw::Cascade)),
+            "gnc:zem_zev" => return Ok(Self::Gnc(LateralLaw::ZemZev)),
+            _ => {}
         }
         let Some(v) = s.strip_prefix("const:") else {
-            return Err(format!("atteso 'null' o 'const:<throttle>', trovato '{s}'"));
+            return Err(format!(
+                "expected 'null', 'const:<throttle>', 'gnc' or 'gnc:zem_zev', found '{s}'"
+            ));
         };
         let t: f64 = v
             .parse()
@@ -103,7 +125,19 @@ mod tests {
         assert_eq!("const:1.0".parse::<FswChoice>(), Ok(FswChoice::Const(1.0)));
         assert_eq!("const:0".parse::<FswChoice>(), Ok(FswChoice::Const(0.0)));
         assert_eq!("const:0.5".parse::<FswChoice>(), Ok(FswChoice::Const(0.5)));
+        assert_eq!(
+            "gnc".parse::<FswChoice>(),
+            Ok(FswChoice::Gnc(LateralLaw::Cascade))
+        );
+        assert_eq!(
+            "gnc:zem_zev".parse::<FswChoice>(),
+            Ok(FswChoice::Gnc(LateralLaw::ZemZev))
+        );
         for bad in [
+            "gnc:",
+            "gnc:cascade",
+            "gnc:zemzev",
+            "GNC",
             "",
             "Null",
             "const",
@@ -120,11 +154,28 @@ mod tests {
     }
 
     #[test]
+    fn display_is_symmetric() {
+        for c in [
+            FswChoice::Null,
+            FswChoice::Const(0.7),
+            FswChoice::Gnc(LateralLaw::Cascade),
+            FswChoice::Gnc(LateralLaw::ZemZev),
+        ] {
+            assert_eq!(c.to_string().parse::<FswChoice>(), Ok(c), "{c}");
+        }
+        assert_eq!(FswChoice::Gnc(LateralLaw::Cascade).to_string(), "gnc");
+        assert_eq!(
+            FswChoice::Gnc(LateralLaw::ZemZev).to_string(),
+            "gnc:zem_zev"
+        );
+    }
+
+    #[test]
     fn stubs_command() {
         let s = SensorFrame::default();
         assert_eq!(NullFsw.step(TimeNs(0), &s), CommandFrame::SAFE);
         assert_eq!(NullFsw.status().mode, FswMode::Coast);
-        let mut c = FswChoice::Const(0.7).build();
+        let mut c: Box<dyn FlightComputer> = Box::new(ConstantThrottleFsw { throttle: 0.7 });
         let cmd = c.step(TimeNs(5), &s);
         assert!(cmd.engine_on);
         assert_eq!(cmd.throttle, 0.7);

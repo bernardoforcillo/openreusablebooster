@@ -1,5 +1,5 @@
 //! `sim-runner run --vehicle <toml> --scenario <toml> [--seed <u64>]
-//! [--fsw null|const:<throttle>] --out <file.parquet>`
+//! [--fsw null|const:<throttle>|gnc|gnc:zem_zev] --out <file.parquet>`
 //!
 //! Esegue uno scenario, scrive la telemetria in Parquet e stampa un
 //! riepilogo su stdout. Errori su stderr con exit code 1.
@@ -37,7 +37,8 @@ struct RunArgs {
     /// Seme che sostituisce quello dello scenario.
     #[arg(long)]
     seed: Option<u64>,
-    /// Software di volo: `null` oppure `const:<throttle>` con throttle in [0, 1].
+    /// Flight software: `null`, `const:<throttle>` with throttle in [0, 1],
+    /// `gnc` (cascade lateral law) or `gnc:zem_zev`.
     #[arg(long, default_value = "null")]
     fsw: FswChoice,
     /// File Parquet di uscita (le cartelle mancanti vengono create).
@@ -74,14 +75,14 @@ fn run(args: &RunArgs) -> Result<String, String> {
     }
     let seed = scenario.seed;
     let name = scenario.name.clone();
-    let mut sim = Simulation::new(vehicle, scenario).map_err(|e| {
+    let mut sim = Simulation::new(vehicle.clone(), scenario).map_err(|e| {
         format!(
             "{} + {}: {e}",
             args.vehicle.display(),
             args.scenario.display()
         )
     })?;
-    let mut fsw = args.fsw.build();
+    let mut fsw = args.fsw.build(&vehicle, &sim)?;
     let result = sim.run(fsw.as_mut());
     if let Some(dir) = args.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| with_path(&args.out, e))?;
@@ -96,9 +97,9 @@ fn summary(name: &str, seed: u64, fsw: FswChoice, r: &RunResult, out: &Path) -> 
         r.end
     );
     s += &format!(
-        "modalita' finale: {:?}
-codice guasto: 0x{:04x}
-primo abort: {}
+        "final mode: {:?}
+fault code: 0x{:04x}
+first abort: {}
 ",
         r.final_status.mode,
         r.final_status.fault_code,
