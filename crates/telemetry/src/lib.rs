@@ -35,7 +35,19 @@ pub use parquet_io::{
 ///   (`fault_active`).
 /// - 4: added `base_altitude`, the altitude of the nozzle exit plane (ground
 ///   contact point and radar mount); `altitude` stays the CG altitude.
-pub const SCHEMA_VERSION: u32 = 4;
+/// - 5: landing gear and ground contact columns; `base_altitude` is the foot
+///   plane.
+pub const SCHEMA_VERSION: u32 = 5;
+
+/// End reason codes and names (single definition, shared with sim-core and the viewer).
+pub const END_REASONS: [(u32, &str); 6] = [
+    (1, "timeout"),
+    (2, "settled"),
+    (3, "tipped_over"),
+    (4, "leg_failure"),
+    (5, "structural_impact"),
+    (6, "settle_timeout"),
+];
 
 /// Type of a column in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,10 +233,35 @@ telemetry_row! {
     /// Bitmask of active injected faults (scenario truth, not seen by the
     /// FSW): IMU 1, GNSS 2, radar 4, thrust 8.
     fault_active: u32,
-    /// Geometric altitude above the sphere of the base point (nozzle exit
-    /// plane, body x = 0): the ground contact point and the radar mount, m.
-    /// The run ends when it reaches 0.
+    /// Geometric altitude of the foot-plane centre (body x =
+    /// -foot_below_nozzle_m on the axis): the FSW landing reference. Schema
+    /// <= 4: nozzle exit plane.
     base_altitude: f64,
+    /// Gear command of the FSW (`GearCommand::code`: 0 stow, 1 deploy).
+    gear_cmd: u32,
+    /// Gear position: 0 stowed, 1 down.
+    gear_pos: f64,
+    gear_locked: bool,
+    /// Normal load of leg i (body azimuths 45, 135, 225, 315 deg), N.
+    leg_load_n_1: f64,
+    leg_load_n_2: f64,
+    leg_load_n_3: f64,
+    leg_load_n_4: f64,
+    /// Stroke (penetration of the spring-damper foot) of leg i, m.
+    leg_stroke_m_1: f64,
+    leg_stroke_m_2: f64,
+    leg_stroke_m_3: f64,
+    leg_stroke_m_4: f64,
+    leg_failed_1: bool,
+    leg_failed_2: bool,
+    leg_failed_3: bool,
+    leg_failed_4: bool,
+    /// Legs with a positive normal load.
+    contact_count: u32,
+    /// Lowest of the four current foot points above the sphere, m.
+    foot_altitude: f64,
+    /// 0 on every row except the last, which carries the run's end reason code.
+    end_reason: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -249,7 +286,7 @@ mod tests {
         assert_eq!(r.values(), v);
         assert_eq!(r.t, 1.0);
         assert!(r.engine_on && r.imu_valid && r.est_valid);
-        assert_eq!(r.base_altitude, TelemetryRow::N_COLUMNS as f64);
+        assert_eq!(r.end_reason, TelemetryRow::N_COLUMNS as u32);
         let idx = |n| TelemetryRow::COLUMNS.iter().position(|c| *c == n).unwrap();
         assert_eq!(r.mode, (idx("mode") + 1) as u32);
         assert_eq!(r.thrust, (idx("thrust") + 1) as f64);
@@ -284,6 +321,37 @@ mod tests {
         assert_eq!(kind("thrust"), ColumnKind::Float64);
         assert_eq!(kind("altitude"), ColumnKind::Float64);
         assert_eq!(kind("base_altitude"), ColumnKind::Float64);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
+    }
+
+    #[test]
+    fn v5_contact_columns_and_kinds() {
+        assert_eq!(SCHEMA_VERSION, 5);
+        let kind =
+            |n| TelemetryRow::KINDS[TelemetryRow::COLUMNS.iter().position(|c| *c == n).unwrap()];
+        for b in ["gear_locked", "leg_failed_1", "leg_failed_4"] {
+            assert_eq!(kind(b), ColumnKind::Boolean, "{b}");
+        }
+        for u in ["gear_cmd", "contact_count", "end_reason"] {
+            assert_eq!(kind(u), ColumnKind::UInt32, "{u}");
+        }
+        for f in [
+            "gear_pos",
+            "leg_load_n_1",
+            "leg_load_n_4",
+            "leg_stroke_m_1",
+            "leg_stroke_m_4",
+            "foot_altitude",
+        ] {
+            assert_eq!(kind(f), ColumnKind::Float64, "{f}");
+        }
+        assert_eq!(*TelemetryRow::COLUMNS.last().unwrap(), "end_reason");
+    }
+
+    #[test]
+    fn end_reason_codes_are_unique_and_named() {
+        let codes: Vec<u32> = END_REASONS.iter().map(|r| r.0).collect();
+        assert_eq!(codes, [1, 2, 3, 4, 5, 6]);
+        assert!(END_REASONS.iter().all(|r| !r.1.is_empty()));
     }
 }
