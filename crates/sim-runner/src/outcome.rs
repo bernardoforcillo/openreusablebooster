@@ -6,7 +6,9 @@ use serde::Deserialize;
 use sim_core::sim::{EndReason, RunResult, TouchdownState};
 use sim_models::faults::{FaultSpec, SensorId};
 
-/// Touchdown tolerances, all evaluated at the CG contact (Decision 8).
+/// Touchdown tolerances, all evaluated at ground contact of the base point
+/// (nozzle exit plane); the horizontal offset is the base point's, the
+/// velocities, tilt and rate are the vehicle's (Decision 8, amended).
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tolerances {
@@ -135,6 +137,7 @@ mod tests {
             horiz_offset_m: 3.0,
             prop_mass: 100.0,
             alt: 0.0,
+            cg_alt: 13.0,
             omega_b: Vector3::new(0.3, 0.02, -0.02),
         }
     }

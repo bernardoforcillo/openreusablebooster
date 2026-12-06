@@ -32,10 +32,17 @@
 //!   aerodinamica sono rivalutate in ogni stadio RK4 (il vento all'istante
 //!   d'inizio tick). Se nel tick il propellente finirebbe, spinta e portata
 //!   sono scalate cosi' che il propellente arrivi esattamente a 0 a fine tick.
-//! - Suolo: la corsa finisce al primo passaggio della quota da > 0 a <= 0,
-//!   con lo stato interpolato a quota 0. `Scenario::validate` impone
-//!   `initial.alt_m > 0`; uno stato iniziale a quota <= 0 (solo per
-//!   arrotondamento) e' contatto immediato a t = 0.
+//! - Ground: the lowest point of the vehicle is the base point, the centre
+//!   of the nozzle exit plane (body x = 0), where the landing gear touches
+//!   the ground: `p_base = pos - cg_x(prop) · x_body`. The run ends at the
+//!   first crossing of the base altitude `|p_base| - RE` from > 0 to <= 0,
+//!   with the state linearly interpolated to base altitude 0. The touchdown
+//!   metrics are those of the vehicle (CG velocity, tilt, body rate) at that
+//!   instant; the horizontal offset is the base point's. `initial.alt_m` is
+//!   the CG altitude: a start with the base at or below the ground is an
+//!   immediate contact at t = 0, never flight through the ground.
+//! - The radar altimeter is mounted at the base and measures its altitude
+//!   (`Truth::base_altitude`).
 
 use crate::dynamics::{Loads, derivatives};
 use crate::integrator::rk4_step;
@@ -96,7 +103,7 @@ pub enum EndReason {
     Timeout,
 }
 
-/// Stato al contatto col suolo, interpolato linearmente a quota 0.
+/// State at ground contact, linearly interpolated to base altitude 0.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TouchdownState {
     pub t: f64,
@@ -104,11 +111,15 @@ pub struct TouchdownState {
     pub vel_enu: Vector3<f64>,
     /// Angolo tra +x corpo e la verticale locale, gradi.
     pub tilt_deg: f64,
-    /// Distanza orizzontale (E, N) dal pad, m.
+    /// Horizontal distance (E, N) of the base point from the pad, m.
     pub horiz_offset_m: f64,
     pub prop_mass: f64,
-    /// Quota geometrica dello stato interpolato (~0), m.
+    /// Geometric altitude of the base point of the interpolated state (~0;
+    /// negative only for an immediate contact at t = 0), m.
     pub alt: f64,
+    /// Geometric altitude of the CG of the interpolated state (~cg_x·cos
+    /// tilt), m.
+    pub cg_alt: f64,
     /// Velocita' angolare inerziale in assi corpo, rad/s (stato interpolato).
     pub omega_b: Vector3<f64>,
 }
@@ -651,6 +662,18 @@ impl Simulation {
         }
     }
 
+    /// Base point (nozzle exit plane, body x = 0) in ECI: `cg_x(prop)` behind
+    /// the CG along the body x axis.
+    fn base_point_i(&self, s: &RigidBodyState) -> Vector3<f64> {
+        let cg_x = self.models.mass.properties(s.prop_mass).cg_x;
+        s.pos_i - s.att_ib.transform_vector(&Vector3::x()) * cg_x
+    }
+
+    /// Geometric altitude of the base point above the sphere, m.
+    fn base_altitude(&self, s: &RigidBodyState) -> f64 {
+        self.base_point_i(s).norm() - RE
+    }
+
     fn truth(&self, t: f64, s: &RigidBodyState, specific_force_b: Vector3<f64>) -> Truth {
         Truth {
             t,
@@ -660,6 +683,7 @@ impl Simulation {
             omega_b: s.omega_b,
             specific_force_b,
             altitude: s.pos_i.norm() - RE,
+            base_altitude: self.base_altitude(s),
         }
     }
 
@@ -722,6 +746,7 @@ impl Simulation {
             throttle_act: ctx.throttle_act,
             gimbal_pitch_act: ctx.gimbal_act[0],
             gimbal_yaw_act: ctx.gimbal_act[1],
+            base_altitude: self.base_altitude(s),
             ..TelemetryRow::default()
         };
         if let Some(i) = ctx.sensors.imu {
@@ -804,10 +829,10 @@ impl Simulation {
         let mut rows = Vec::new();
         let mut tick: u64 = 0;
 
-        // Partenza gia' a quota <= 0 (possibile solo per arrotondamento:
-        // `Scenario::validate` impone alt_m > 0): contatto immediato a t = 0,
-        // mai volo sotto il terreno.
-        if st.pos_i.norm() - RE <= 0.0 {
+        // Start with the base already at or below the ground (CG altitude
+        // below cg_x, or a rounding of alt_m > 0): immediate contact at
+        // t = 0, never flight through the ground.
+        if self.base_altitude(&st) <= 0.0 {
             let mp = self.models.mass.properties(st.prop_mass);
             let fz = self.forces(&st, 0.0, gimbal.angle(), &mp, dt, 0.0);
             return self.contact(0.0, &st, &ctx, &fz, rows, first_abort_t);
@@ -898,9 +923,9 @@ impl Simulation {
                 next.prop_mass.max(0.0)
             };
 
-            // Contatto col suolo: quota da > 0 a <= 0 nel tick.
-            let a0 = st.pos_i.norm() - RE;
-            let a1 = next.pos_i.norm() - RE;
+            // Ground contact: base altitude from > 0 to <= 0 in the tick.
+            let a0 = self.base_altitude(&st);
+            let a1 = self.base_altitude(&next);
             if a0 > 0.0 && a1 <= 0.0 {
                 let f = a0 / (a0 - a1);
                 let td_state = lerp_state(&st, &next, f);
@@ -922,7 +947,7 @@ impl Simulation {
         }
     }
 
-    /// Chiude la corsa al contatto col suolo nello stato `td` all'istante `t`.
+    /// Ends the run at ground contact in state `td` at time `t`.
     fn contact(
         &self,
         t: f64,
@@ -933,17 +958,20 @@ impl Simulation {
         first_abort_t: Option<f64>,
     ) -> RunResult {
         let row = self.row(t, td, ctx, fz);
-        let (p, v) = self.enu(t, td);
+        let (_, v) = self.enu(t, td);
         let up = td.pos_i.normalize();
         let nose = td.att_ib.transform_vector(&Vector3::x());
         let tilt = nose.dot(&up).clamp(-1.0, 1.0).acos().to_degrees();
+        let base =
+            self.pad_enu.transpose() * (eci_to_ecef(&self.base_point_i(td), t) - self.pad_origin);
         let touchdown = TouchdownState {
             t,
             vel_enu: v,
             tilt_deg: tilt,
-            horiz_offset_m: p.x.hypot(p.y),
+            horiz_offset_m: base.x.hypot(base.y),
             prop_mass: td.prop_mass,
-            alt: row.altitude,
+            alt: row.base_altitude,
+            cg_alt: row.altitude,
             omega_b: td.omega_b,
         };
         rows.push(row);

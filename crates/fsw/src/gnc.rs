@@ -20,6 +20,13 @@
 //!
 //! Navigation and fault monitors keep running in every mode, Abort included.
 //! No allocation.
+//!
+//! Height reference: the vehicle lands on its base point (nozzle exit plane,
+//! body x = 0, where the landing gear touches the pad), `cg_x` behind the CG.
+//! Guidance, the ignition predictor, the mode transitions and the fault
+//! monitors use the base height `h = h_cg − cg_x(prop_est)·(x_b · up)`
+//! (`NavState::base_altitude`), so the landing target `h = 0` stops the CG
+//! at `cg_x·cos(tilt)` above the pad. The atmosphere is sampled at the CG.
 
 use crate::config::{FswConfig, LateralLaw, VehicleParams};
 use crate::control::AttitudeController;
@@ -110,7 +117,8 @@ impl GncFsw {
     fn burn_command(&mut self, s: &NavState, mass: f64, drag: f64, p_a: f64) -> CommandFrame {
         let p = &self.params;
         let up = Vec3::new(0.0, 0.0, 1.0);
-        let (h, v_d) = (s.altitude, -s.vel.z);
+        // Base height: guidance brings the base point to the pad.
+        let (h, v_d) = (s.base_altitude, -s.vel.z);
         let g_up = libm::fabs(self.nav.pad().gravity_enu(s.pos).dot(up));
         let f_up = vertical_accel(h, v_d) + g_up - drag;
         let (r_h, v_h) = ([s.pos.x, s.pos.y], [s.vel.x, s.vel.y]);
@@ -120,7 +128,7 @@ impl GncFsw {
         };
         let t_max = p.thrust(p.max_throttle, p_a);
         let speed = s.vel.norm();
-        let q_dyn = 0.5 * atmosphere(h).density * speed * speed;
+        let q_dyn = 0.5 * atmosphere(s.altitude).density * speed * speed;
         let d = thrust_direction(a_h, f_up, q_dyn, p.ref_area, t_max, mass, h);
         let cos_tilt = s.q_nb.rotate(Vec3::new(1.0, 0.0, 0.0)).dot(up);
         let throttle = throttle_for(p, mass, f_up, cos_tilt, p_a);
@@ -166,6 +174,9 @@ impl FlightComputer for GncFsw {
             .burn_change_t
             .is_some_and(|tc| t.secs_since(tc) < THRUST_TRANSITION_BLANK_S);
         self.nav.set_burning(burning);
+        // Base point offset for the radar model and the base height, from
+        // the propellant estimate of the previous step.
+        self.nav.set_cg_x(p.mass_props(self.prop_est.max(0.0)).cg_x);
 
         // 2. Navigation (every sample also goes to the monitors), then the
         //    state at the step instant.
@@ -184,8 +195,9 @@ impl FlightComputer for GncFsw {
             self.monitor.on_radar(r, &rep);
         }
         let s = self.nav.state_at(t);
-        let (h, v_d) = (s.altitude, -s.vel.z);
-        let atmo = atmosphere(h);
+        // Base height above the pad: the landing target is h = 0.
+        let (h, v_d) = (s.base_altitude, -s.vel.z);
+        let atmo = atmosphere(s.altitude);
         let p_a = atmo.pressure;
 
         // 3. Propellant and mass.

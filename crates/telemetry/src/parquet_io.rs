@@ -289,7 +289,7 @@ mod tests {
     fn wrong_column_type_is_schema_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wrong.parquet");
-        all_f64(&path, Some("3"));
+        all_f64(&path, Some(&SCHEMA_VERSION.to_string()));
         let e = read_parquet(&path).unwrap_err();
         assert!(
             matches!(&e, TelemetryError::Schema(s) if s.contains("engine_on")),
