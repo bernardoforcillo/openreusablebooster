@@ -3,10 +3,13 @@
 //! ```text
 //! Coast ──(h_stop_design <= H_IGN, v_d > 20 m/s, nav healthy, no fault)──> Ignition
 //! Ignition ──(thrust detected)──> LandingBurn
-//! LandingBurn ──(stopped near the ground, or rising below 5 m)──> Touchdown
+//! LandingBurn ──(contact, stopped near the ground, or rising below 5 m)──> Touchdown
 //! any mode except Touchdown ──(fault_code != 0)──> Abort
 //! ```
 //!
+//! In `LandingBurn` the transition to `Touchdown` is evaluated before the
+//! fault rule: both cut the engine, and the contact transient (accelerometer
+//! spike, radar below its minimum range) must not become an abort.
 //! Touchdown and Abort are terminal (latched). There is no transition on the
 //! estimated altitude alone (Decision 13): shutting down at a fixed estimated
 //! height drops the vehicle by that height plus the navigation error.
@@ -28,8 +31,8 @@ pub const RISING_MAX_H: f64 = 5.0;
 pub struct ModeInputs {
     pub nav_healthy: bool,
     pub fault_code: u16,
-    /// Estimated height of the base point (nozzle exit plane, landing-gear
-    /// contact point) above the pad, m.
+    /// Estimated height of the base point (foot plane of the deployed
+    /// landing gear) above the pad, m.
     pub h: f64,
     /// Estimated descent speed (positive downwards), m/s.
     pub v_d: f64,
@@ -37,6 +40,8 @@ pub struct ModeInputs {
     pub h_stop_design: f64,
     /// Measured specific force shows the engine is lit.
     pub thrust_detected: bool,
+    /// Ground contact detected from the IMU (touchdown detector).
+    pub contact: bool,
 }
 
 /// Mode state machine.
@@ -61,6 +66,13 @@ impl ModeManager {
     /// are written so that NaN inputs never trigger a transition.
     pub fn update(&mut self, i: &ModeInputs) -> FswMode {
         use FswMode::{Abort, Coast, Ignition, LandingBurn, Touchdown};
+        let landed = i.contact
+            || (i.v_d < STOP_MAX_V_D && i.h < STOP_MAX_H)
+            || (i.v_d < 0.0 && i.h < RISING_MAX_H);
+        if self.mode == LandingBurn && landed {
+            self.mode = Touchdown;
+            return self.mode;
+        }
         if i.fault_code != 0 && self.mode != Touchdown {
             self.mode = Abort;
             return self.mode;
@@ -75,12 +87,6 @@ impl ModeManager {
                 Ignition
             }
             Ignition if i.thrust_detected => LandingBurn,
-            LandingBurn
-                if (i.v_d < STOP_MAX_V_D && i.h < STOP_MAX_H)
-                    || (i.v_d < 0.0 && i.h < RISING_MAX_H) =>
-            {
-                Touchdown
-            }
             m => m,
         };
         self.mode
@@ -99,6 +105,7 @@ mod tests {
             v_d: 250.0,
             h_stop_design: 500.0,
             thrust_detected: false,
+            contact: false,
         }
     }
 
@@ -233,5 +240,50 @@ mod tests {
         };
         assert_eq!(m.update(&i), FswMode::Touchdown);
         assert_eq!(m.update(&inputs()), FswMode::Touchdown);
+    }
+
+    #[test]
+    fn burn_to_touchdown_on_contact() {
+        let mut m = in_mode(FswMode::LandingBurn);
+        let i = ModeInputs {
+            h: 1.8,
+            v_d: 1.0,
+            contact: true,
+            ..inputs()
+        };
+        assert_eq!(m.update(&i), FswMode::Touchdown);
+    }
+
+    #[test]
+    fn touchdown_beats_a_fault_in_the_same_step() {
+        let mut m = in_mode(FswMode::LandingBurn);
+        let i = ModeInputs {
+            h: 1.8,
+            v_d: 1.0,
+            contact: true,
+            fault_code: 0x0010,
+            ..inputs()
+        };
+        assert_eq!(m.update(&i), FswMode::Touchdown);
+        assert_eq!(m.update(&i), FswMode::Touchdown);
+        let f = ModeInputs {
+            fault_code: 0x0010,
+            ..inputs()
+        };
+        assert_eq!(m.update(&f), FswMode::Touchdown);
+    }
+
+    #[test]
+    fn contact_outside_the_burn_is_ignored() {
+        for start in [FswMode::Ignition, FswMode::Coast] {
+            let mut m = in_mode(start);
+            let i = ModeInputs {
+                h: 1.8,
+                v_d: 1.0,
+                contact: true,
+                ..inputs()
+            };
+            assert_eq!(m.update(&i), start, "from {start:?}");
+        }
     }
 }

@@ -10,10 +10,12 @@ pub mod control;
 pub mod engine;
 pub mod env;
 pub mod fdir;
+pub mod gear;
 pub mod gnc;
 pub mod guidance;
 pub mod math;
 pub mod modes;
 pub mod nav;
+pub mod touchdown;
 
 pub use gnc::GncFsw;
