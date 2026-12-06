@@ -8,4 +8,5 @@
 pub mod config;
 pub mod engine;
 pub mod env;
+pub mod guidance;
 pub mod math;
