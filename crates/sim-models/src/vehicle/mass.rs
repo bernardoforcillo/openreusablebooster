@@ -1,7 +1,7 @@
-//! Massa e inerzia variabili con il propellente.
+//! Mass and inertia varying with the propellant.
 //!
-//! Asse corpo +x verso la punta, x = 0 all'ugello. Il propellente e un cilindro
-//! pieno appoggiato sul fondo del serbatoio.
+//! Body +x axis toward the nose, x = 0 at the nozzle. The propellant is a full
+//! cylinder resting on the bottom of the tank.
 
 use nalgebra::Matrix3;
 use std::f64::consts::PI;
@@ -9,7 +9,7 @@ use std::f64::consts::PI;
 #[derive(Debug, Clone, PartialEq)]
 pub struct MassModel {
     pub dry_mass: f64,
-    /// Inerzia a secco nel corpo, attorno al cg a secco, kg m^2.
+    /// Dry inertia in the body frame, about the dry CG, kg m^2.
     pub dry_inertia_b: Matrix3<f64>,
     pub dry_cg_x: f64,
     pub tank_radius: f64,
@@ -21,11 +21,11 @@ pub struct MassModel {
 pub struct MassProps {
     pub mass: f64,
     pub cg_x: f64,
-    /// Inerzia totale nel corpo attorno al cg combinato.
+    /// Total inertia in the body frame about the combined CG.
     pub inertia_b: Matrix3<f64>,
 }
 
-/// Massa, baricentro e inerzia in funzione del propellente residuo.
+/// Mass, centre of gravity and inertia as a function of the remaining propellant.
 pub trait MassProperties {
     fn properties(&self, prop_mass: f64) -> MassProps;
 }
@@ -51,11 +51,11 @@ impl MassModel {
         let xp = self.tank_bottom_x + 0.5 * h;
         let mass = self.dry_mass + mp;
         let cg_x = (self.dry_mass * self.dry_cg_x + mp * xp) / mass;
-        // Cilindro pieno attorno al proprio cg.
+        // Full cylinder about its own CG.
         let ip_roll = 0.5 * mp * r2;
         let ip_t = mp * (3.0 * r2 + h * h) / 12.0;
         let inertia_p = Matrix3::from_diagonal(&nalgebra::Vector3::new(ip_roll, ip_t, ip_t));
-        // Teorema degli assi paralleli: spostamento lungo x, quindi solo yy e zz.
+        // Parallel axis theorem: shift along x, so only yy and zz.
         let dd = self.dry_cg_x - cg_x;
         let dp = xp - cg_x;
         let shift = self.dry_mass * dd * dd + mp * dp * dp;

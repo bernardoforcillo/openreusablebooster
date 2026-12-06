@@ -1,13 +1,13 @@
-//! Modelli di vento.
+//! Wind models.
 
 use nalgebra::Vector3;
 
-/// Vento in frame ENU (est, nord, alto) locale.
+/// Wind in the local ENU frame (east, north, up).
 pub trait Wind {
     fn wind_enu(&self, alt_m: f64, t: f64) -> Vector3<f64>;
 }
 
-/// Vento costante.
+/// Constant wind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConstantWind(pub Vector3<f64>);
 

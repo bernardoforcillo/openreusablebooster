@@ -1,21 +1,21 @@
-//! GNSS: posizione e velocita' ECEF, 10 Hz.
+//! GNSS: ECEF position and velocity, 10 Hz.
 
 use super::{GNSS_SEED_ID, Sensor, SensorModel, Truth, check_nonneg, check_rate, gauss3};
 use msgs::{GnssFix, SensorFrame, TimeNs};
 use rand_chacha::ChaCha8Rng;
 use serde::Deserialize;
 
-/// Parametri del GNSS (sezione `[sensors.gnss]` del veicolo, tutti opzionali).
+/// GNSS parameters (`[sensors.gnss]` section of the vehicle, all optional).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GnssConfig {
-    /// Frequenza dei fix, Hz.
+    /// Fix rate, Hz.
     pub rate_hz: f64,
-    /// Latenza tra misura e consegna al FSW, s.
+    /// Latency between measurement and delivery to the FSW, s.
     pub latency_s: f64,
-    /// Rumore di posizione 1 sigma per asse, m.
+    /// Position noise 1 sigma per axis, m.
     pub pos_noise: f64,
-    /// Rumore di velocita' 1 sigma per asse, m/s.
+    /// Velocity noise 1 sigma per axis, m/s.
     pub vel_noise: f64,
 }
 
@@ -46,11 +46,11 @@ pub struct Gnss {
 
 impl Gnss {
     pub const RATE_HZ: f64 = 10.0;
-    /// Latenza di consegna, s.
+    /// Delivery latency, s.
     pub const LATENCY_S: f64 = 0.05;
-    /// Rumore di posizione 1 sigma per asse, m.
+    /// Position noise 1 sigma per axis, m.
     pub const POS_NOISE: f64 = 2.0;
-    /// Rumore di velocita' 1 sigma per asse, m/s.
+    /// Velocity noise 1 sigma per axis, m/s.
     pub const VEL_NOISE: f64 = 0.1;
 
     pub fn new() -> Self {

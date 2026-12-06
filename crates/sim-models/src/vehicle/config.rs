@@ -1,4 +1,4 @@
-//! Configurazione del veicolo letta da TOML. Gli angoli nel file sono in gradi.
+//! Vehicle configuration read from TOML. Angles in the file are in degrees.
 
 use super::aero::TableAero;
 use super::engine::LinearEngine;
@@ -21,9 +21,9 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "errore di lettura: {e}"),
-            Self::Parse(e) => write!(f, "errore TOML: {e}"),
-            Self::Invalid(s) => write!(f, "configurazione non valida: {s}"),
+            Self::Io(e) => write!(f, "read error: {e}"),
+            Self::Parse(e) => write!(f, "TOML error: {e}"),
+            Self::Invalid(s) => write!(f, "invalid configuration: {s}"),
         }
     }
 }
@@ -40,7 +40,7 @@ pub struct GeometryConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct MassConfig {
     pub dry_mass: f64,
-    /// Diagonale `[Ixx, Iyy, Izz]` attorno al cg a secco, kg m^2.
+    /// Diagonal `[Ixx, Iyy, Izz]` about the dry CG, kg m^2.
     pub dry_inertia: [f64; 3],
     pub dry_cg_x: f64,
     pub tank_radius: f64,
@@ -55,10 +55,10 @@ pub struct EngineConfig {
     pub exit_area: f64,
     pub min_throttle: f64,
     pub max_throttle: f64,
-    /// Costante di tempo del primo ordine della manetta, s (0 = istantanea).
+    /// First-order throttle time constant, s (0 = instantaneous).
     #[serde(default)]
     pub throttle_tau: f64,
-    /// Ritardo tra comando di accensione e spinta, s.
+    /// Delay between the ignition command and thrust, s.
     #[serde(default)]
     pub ignition_delay: f64,
 }
@@ -79,8 +79,8 @@ pub struct AeroConfig {
     pub xcp: Vec<Vec<f64>>,
 }
 
-/// Sensori di bordo (sezione `[sensors]`, opzionale: i campi mancanti
-/// prendono i valori di default dei modelli).
+/// Onboard sensors (`[sensors]` section, optional: missing fields
+/// take the models' default values).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SensorsConfig {
@@ -138,14 +138,14 @@ impl VehicleConfig {
         )
     }
 
-    /// Dinamica di risposta del motore; parte dalla manetta minima.
+    /// Engine response dynamics; starts from the minimum throttle.
     pub fn throttle(&self) -> ThrottleActuator {
         let e = &self.engine;
         ThrottleActuator::new(e.throttle_tau, e.ignition_delay, e.min_throttle)
     }
 
-    /// Sensori di bordo di default (IMU, GNSS, radar) dalla sezione
-    /// `[sensors]`. Il bias dell'IMU viene estratto a ogni `reset`.
+    /// Default onboard sensors (IMU, GNSS, radar) from the
+    /// `[sensors]` section. The IMU bias is drawn at every `reset`.
     pub fn sensor_models(&self) -> Vec<Box<dyn SensorModel>> {
         let s = &self.sensors;
         vec![
@@ -174,14 +174,14 @@ impl std::str::FromStr for VehicleConfig {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let c: VehicleConfig = toml::from_str(s).map_err(ConfigError::Parse)?;
         c.validate()?;
-        c.aero()?; // valida le tabelle subito
+        c.aero()?; // validate the tables right away
         Ok(c)
     }
 }
 
 impl VehicleConfig {
-    /// Controlla che gli scalari siano finiti e nei range ammessi, cosi'
-    /// i modelli runtime non possono andare in panico ne' produrre NaN.
+    /// Checks that the scalars are finite and within the allowed ranges, so
+    /// the runtime models cannot panic or produce NaN.
     pub fn validate(&self) -> Result<(), ConfigError> {
         fn bad(name: &str, why: &str) -> Result<(), ConfigError> {
             Err(ConfigError::Invalid(format!("{name}: {why}")))
@@ -190,21 +190,21 @@ impl VehicleConfig {
             if v.is_finite() && v > 0.0 {
                 Ok(())
             } else {
-                bad(name, "deve essere finito e > 0")
+                bad(name, "must be finite and > 0")
             }
         }
         fn nonneg(name: &str, v: f64) -> Result<(), ConfigError> {
             if v.is_finite() && v >= 0.0 {
                 Ok(())
             } else {
-                bad(name, "deve essere finito e >= 0")
+                bad(name, "must be finite and >= 0")
             }
         }
         fn finite(name: &str, v: f64) -> Result<(), ConfigError> {
             if v.is_finite() {
                 Ok(())
             } else {
-                bad(name, "deve essere finito")
+                bad(name, "must be finite")
             }
         }
         let (g, m, e, gi) = (&self.geometry, &self.mass, &self.engine, &self.gimbal);
@@ -225,7 +225,7 @@ impl VehicleConfig {
         nonneg("engine.min_throttle", e.min_throttle)?;
         nonneg("engine.max_throttle", e.max_throttle)?;
         if e.min_throttle > e.max_throttle {
-            return bad("engine.min_throttle", "deve essere <= max_throttle");
+            return bad("engine.min_throttle", "must be <= max_throttle");
         }
         nonneg("gimbal.max_angle_deg", gi.max_angle_deg)?;
         nonneg("gimbal.max_rate_deg_s", gi.max_rate_deg_s)?;
@@ -277,8 +277,8 @@ mod tests {
 
     #[test]
     fn sensors_and_engine_dynamics_are_optional() {
-        // Un veicolo senza [sensors] ne' dinamica del motore usa i default
-        // dei modelli e un motore a risposta istantanea.
+        // A vehicle without [sensors] or engine dynamics uses the models'
+        // defaults and an instantaneous-response engine.
         let mut t = booster_text();
         let (a, b) = (t.find("[sensors.imu]").unwrap(), t.find("[aero]").unwrap());
         t.replace_range(a..b, "");
@@ -306,7 +306,7 @@ mod tests {
             ("max_angle_deg = 5.0", "max_angle_deg = -5.0"),
             ("max_rate_deg_s = 20.0", "max_rate_deg_s = -1.0"),
             ("tank_radius = 1.83", "tank_radius = 0.0"),
-            // Convenzione aero: cn >= 0 e griglia aoa esattamente [0, 180].
+            // Aero convention: cn >= 0 and aoa grid exactly [0, 180].
             ("1.2410, 0.6005, 0.0000]", "1.2410, -0.6005, 0.0000]"),
             ("aoa_deg = [0, 15,", "aoa_deg = [5, 15,"),
             ("throttle_tau = 0.1", "throttle_tau = -0.1"),
@@ -316,7 +316,7 @@ mod tests {
             ("rate_hz = 20.0", "rate_hz = 0.0"),
         ];
         for (from, to) in cases {
-            assert!(t.contains(from), "manca {from}");
+            assert!(t.contains(from), "missing {from}");
             let r = t.replacen(from, to, 1).parse::<VehicleConfig>();
             assert!(matches!(r, Err(ConfigError::Invalid(_))), "{to}: {r:?}");
         }

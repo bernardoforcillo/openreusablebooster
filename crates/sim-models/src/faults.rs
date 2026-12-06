@@ -1,10 +1,10 @@
-//! Guasti iniettabili: decoratori dietro i trait `SensorModel` ed `Engine`,
-//! attivati dallo scenario.
+//! Injectable faults: decorators behind the `SensorModel` and `Engine` traits,
+//! activated by the scenario.
 //!
-//! Regola di fondo: il flusso nominale non cambia mai. Il sensore avvolto
-//! viene sempre campionato con il proprio generatore, anche dopo l'onset, e il
-//! rumore aggiuntivo viene da un generatore separato: due corse con lo stesso
-//! seme, con e senza guasto, sono identiche bit per bit fino all'onset.
+//! Basic rule: the nominal stream never changes. The wrapped sensor
+//! is always sampled with its own generator, even after the onset, and the
+//! extra noise comes from a separate generator: two runs with the same
+//! seed, with and without a fault, are bit-for-bit identical up to the onset.
 
 use crate::sensors::{SensorModel, Truth, gauss};
 use crate::vehicle::{Engine, EngineOutput, SensorsConfig};
@@ -13,10 +13,10 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-/// ID del seme del rumore aggiuntivo (`run_seed ^ ID ^ seed_id` del sensore).
+/// Seed ID of the extra noise (`run_seed ^ ID ^ seed_id` of the sensor).
 pub const FAULT_NOISE_SEED_ID: u64 = 0x4641_554C_0000_0004;
 
-/// Sensore bersaglio di un guasto.
+/// Target sensor of a fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SensorId {
@@ -26,7 +26,7 @@ pub enum SensorId {
 }
 
 impl SensorId {
-    /// Uguale a `SensorModel::name()` del sensore corrispondente.
+    /// Equal to `SensorModel::name()` of the corresponding sensor.
     pub fn name(self) -> &'static str {
         match self {
             Self::Imu => "imu",
@@ -36,19 +36,19 @@ impl SensorId {
     }
 }
 
-/// Guasto descritto nello scenario.
+/// Fault described in the scenario.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FaultSpec {
-    /// Il sensore ripete l'ultima misura pre-guasto (con timestamp nuovo).
+    /// The sensor repeats the last pre-fault measurement (with a fresh timestamp).
     SensorStuck { sensor: SensorId, onset_s: f64 },
-    /// Il rumore del sensore sale di `factor` volte (sigma totale).
+    /// The sensor noise grows by a factor of `factor` (total sigma).
     SensorNoise {
         sensor: SensorId,
         onset_s: f64,
         factor: f64,
     },
-    /// Spinta e portata del motore scalate di `factor` in (0, 1].
+    /// Engine thrust and mass flow scaled by `factor` in (0, 1].
     ThrustLoss { onset_s: f64, factor: f64 },
 }
 
@@ -61,7 +61,7 @@ impl FaultSpec {
         }
     }
 
-    /// Bit nella colonna `fault_active`: IMU 1, GNSS 2, radar 4, spinta 8.
+    /// Bit in the `fault_active` column: IMU 1, GNSS 2, radar 4, thrust 8.
     pub fn truth_bit(&self) -> u32 {
         match self {
             Self::SensorStuck { sensor, .. } | Self::SensorNoise { sensor, .. } => match sensor {
@@ -74,27 +74,27 @@ impl FaultSpec {
     }
 }
 
-/// Sigma aggiuntivi (1 sigma) che si compongono in quadratura con il rumore
-/// nominale. Quelli dei sensori non bersaglio valgono 0.
+/// Extra sigmas (1 sigma) that combine in quadrature with the nominal
+/// noise. Those of non-target sensors are 0.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct ExtraNoise {
-    /// IMU, m/s^2 per asse.
+    /// IMU, m/s^2 per axis.
     pub accel: f64,
-    /// IMU, rad/s per asse.
+    /// IMU, rad/s per axis.
     pub gyro: f64,
-    /// GNSS posizione, m per asse.
+    /// GNSS position, m per axis.
     pub pos: f64,
-    /// GNSS velocita', m/s per asse.
+    /// GNSS velocity, m/s per axis.
     pub vel: f64,
-    /// Radar, parte costante, m.
+    /// Radar, constant part, m.
     pub range_const: f64,
-    /// Radar, parte proporzionale alla distanza.
+    /// Radar, part proportional to range.
     pub range_frac: f64,
 }
 
 impl ExtraNoise {
-    /// Ogni sigma del sensore scelto vale `sqrt(factor^2 - 1) * sigma_nominale`,
-    /// cosi' il sigma totale e' `factor * sigma_nominale`.
+    /// Each sigma of the chosen sensor is `sqrt(factor^2 - 1) * nominal_sigma`,
+    /// so the total sigma is `factor * nominal_sigma`.
     pub fn for_sensor(cfg: &SensorsConfig, sensor: SensorId, factor: f64) -> ExtraNoise {
         let k = (factor * factor - 1.0).max(0.0).sqrt();
         let mut n = ExtraNoise::default();
@@ -122,14 +122,14 @@ pub enum SensorFaultMode {
     Noise(ExtraNoise),
 }
 
-/// Decoratore: avvolge un sensore e ne altera le misure dall'onset.
+/// Decorator: wraps a sensor and alters its measurements from the onset.
 pub struct FaultedSensor {
     inner: Box<dyn SensorModel>,
     mode: SensorFaultMode,
     onset_s: f64,
     seed: u64,
     rng: ChaCha8Rng,
-    /// Ultima misura pre-guasto di ogni campo.
+    /// Last pre-fault measurement of each field.
     last: SensorFrame,
 }
 
@@ -214,8 +214,8 @@ impl SensorModel for FaultedSensor {
         self.last = SensorFrame::default();
     }
     fn sample_into(&mut self, truth: &Truth, rng: &mut ChaCha8Rng, out: &mut SensorFrame) {
-        // Il sensore nominale viene sempre campionato: il suo flusso casuale
-        // non dipende dal guasto.
+        // The nominal sensor is always sampled: its random stream
+        // does not depend on the fault.
         let mut tmp = SensorFrame::default();
         self.inner.sample_into(truth, rng, &mut tmp);
         if truth.t < self.onset_s {
@@ -240,8 +240,8 @@ impl SensorModel for FaultedSensor {
     }
 }
 
-/// Decoratore del motore: da `onset_s` spinta e portata sono scalate di
-/// `factor` (perdita di portata).
+/// Engine decorator: from `onset_s` thrust and mass flow are scaled by
+/// `factor` (loss of flow).
 pub struct DegradedEngine {
     inner: Box<dyn Engine>,
     onset_s: f64,
@@ -259,7 +259,7 @@ impl DegradedEngine {
 }
 
 impl Engine for DegradedEngine {
-    /// Senza istante il motore e' quello nominale.
+    /// Without an onset time the engine is the nominal one.
     fn output(&self, throttle: f64, p_amb: f64, prop_mass: f64) -> EngineOutput {
         self.inner.output(throttle, p_amb, prop_mass)
     }
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn seed_ids_are_distinct() {
-        // Valori dei Global Constraints del piano, copiati come letterali.
+        // Values of the plan's Global Constraints, copied as literals.
         let handover: u64 = 0x4841_4E44_0000_0005;
         let dispersion: u64 = 0x4449_5350_0000_0006;
         let mut ids = vec![

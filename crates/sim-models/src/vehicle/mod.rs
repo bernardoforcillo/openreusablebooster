@@ -1,4 +1,4 @@
-//! Modelli del veicolo: massa, motore, gimbal, aerodinamica e configurazione.
+//! Vehicle models: mass, engine, gimbal, aerodynamics and configuration.
 
 pub mod aero;
 pub mod config;

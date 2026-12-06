@@ -1,23 +1,23 @@
-//! Sensori simulati: IMU, GNSS e radar altimetro.
+//! Simulated sensors: IMU, GNSS and radar altimeter.
 //!
-//! Ogni sensore legge la verita' (`Truth`) e aggiunge rumore estratto da un
-//! proprio `ChaCha8Rng`, seminato con `seed_from_u64(run_seed ^ ID)` dove `ID`
-//! e' una costante diversa per ogni sensore: aggiungere un sensore non altera
-//! le sequenze casuali degli altri.
+//! Each sensor reads the truth (`Truth`) and adds noise drawn from its own
+//! `ChaCha8Rng`, seeded with `seed_from_u64(run_seed ^ ID)` where `ID`
+//! is a different constant for each sensor: adding a sensor does not alter
+//! the random sequences of the others.
 //!
-//! Due interfacce:
-//! - [`Sensor`]: campionamento tipizzato (`Out` = il messaggio del sensore),
-//!   comodo nei test dei singoli modelli;
-//! - [`SensorModel`]: interfaccia object-safe usata dal loop di simulazione,
-//!   che tiene i sensori in un `Vec<Box<dyn SensorModel>>`. Il loop legge
-//!   frequenza (`rate_hz`), latenza (`latency_s`) e seme (`seed_id`) dal
-//!   modello, quindi un nuovo sensore, o un decoratore di guasto che ne
-//!   avvolge uno, non richiede modifiche al nucleo.
+//! Two interfaces:
+//! - [`Sensor`]: typed sampling (`Out` = the sensor's message),
+//!   handy in the tests of the individual models;
+//! - [`SensorModel`]: object-safe interface used by the simulation loop,
+//!   which keeps the sensors in a `Vec<Box<dyn SensorModel>>`. The loop reads
+//!   rate (`rate_hz`), latency (`latency_s`) and seed (`seed_id`) from the
+//!   model, so a new sensor, or a fault decorator wrapping one,
+//!   requires no changes to the core.
 //!
-//! La cadenza di campionamento e' decisa da chi chiama (il loop chiama il
-//! sensore ogni `physics_hz / rate_hz` tick e consegna la misura al FSW dopo
-//! `latency_s`, arrotondata al tick fisico). `sample` puo' restituire `None`
-//! quando il sensore non ha una misura valida (es. radar fuori portata).
+//! The sampling cadence is decided by the caller (the loop calls the
+//! sensor every `physics_hz / rate_hz` ticks and delivers the measurement to the FSW after
+//! `latency_s`, rounded to the physics tick). `sample` may return `None`
+//! when the sensor has no valid measurement (e.g. radar out of range).
 
 pub mod gnss;
 pub mod imu;
@@ -32,26 +32,26 @@ use nalgebra::{UnitQuaternion, Vector3};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 
-/// ID costanti per derivare i semi dei sensori (`run_seed ^ ID`).
+/// Constant IDs used to derive the sensor seeds (`run_seed ^ ID`).
 pub const IMU_SEED_ID: u64 = 0x494D_5500_0000_0001;
 pub const GNSS_SEED_ID: u64 = 0x474E_5353_0000_0002;
 pub const RADAR_SEED_ID: u64 = 0x5241_4441_0000_0003;
 
-/// Stato vero del veicolo a un istante, visto dai sensori.
+/// True vehicle state at an instant, as seen by the sensors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Truth {
-    /// Tempo di missione [s].
+    /// Mission time [s].
     pub t: f64,
     pub pos_ecef: Vector3<f64>,
-    /// Velocita' relativa alla Terra rotante, in assi ECEF.
+    /// Velocity relative to the rotating Earth, in ECEF axes.
     pub vel_ecef: Vector3<f64>,
-    /// Rotazione corpo -> inerziale (ECI).
+    /// Body -> inertial (ECI) rotation.
     pub att_ib: UnitQuaternion<f64>,
-    /// Velocita' angolare inerziale in assi corpo [rad/s].
+    /// Inertial angular rate in body axes [rad/s].
     pub omega_b: Vector3<f64>,
-    /// Forza specifica (forze non gravitazionali / massa) in assi corpo [m/s^2].
+    /// Specific force (non-gravitational forces / mass) in body axes [m/s^2].
     pub specific_force_b: Vector3<f64>,
-    /// Quota geometrica sopra la sfera di raggio RE [m].
+    /// Geometric altitude above the sphere of radius RE [m].
     pub altitude: f64,
     /// Geometric altitude of the base point (nozzle exit plane, body x = 0,
     /// where the landing gear touches the ground) above the sphere of radius
@@ -65,49 +65,49 @@ pub trait Sensor {
     fn sample(&mut self, truth: &Truth, rng: &mut ChaCha8Rng) -> Option<Self::Out>;
 }
 
-/// Sensore visto dal loop di simulazione (object-safe).
+/// Sensor as seen by the simulation loop (object-safe).
 pub trait SensorModel {
-    /// Nome per i messaggi d'errore.
+    /// Name used in error messages.
     fn name(&self) -> &str;
-    /// Frequenza di campionamento, Hz (deve dividere `physics_hz`).
+    /// Sampling rate, Hz (must divide `physics_hz`).
     fn rate_hz(&self) -> f64;
-    /// Ritardo tra l'istante di misura e la consegna al FSW, s.
+    /// Delay between the measurement instant and delivery to the FSW, s.
     fn latency_s(&self) -> f64;
-    /// ID del seme: il generatore del sensore e' `run_seed ^ seed_id`.
+    /// Seed ID: the sensor's generator is `run_seed ^ seed_id`.
     fn seed_id(&self) -> u64;
-    /// Riporta il sensore allo stato d'accensione (es. estrae il bias
-    /// iniziale) all'inizio di ogni corsa.
+    /// Returns the sensor to its power-on state (e.g. draws the initial
+    /// bias) at the start of every run.
     fn reset(&mut self, rng: &mut ChaCha8Rng);
-    /// Campiona la verita' e scrive la misura nel proprio campo di `out`;
-    /// lo lascia invariato se non c'e' misura.
+    /// Samples the truth and writes the measurement into its own field of `out`;
+    /// leaves it unchanged if there is no measurement.
     fn sample_into(&mut self, truth: &Truth, rng: &mut ChaCha8Rng, out: &mut SensorFrame);
 }
 
-/// Controlla che un parametro di configurazione sia finito e `>= 0`.
+/// Checks that a configuration parameter is finite and `>= 0`.
 pub(crate) fn check_nonneg(name: &str, v: f64) -> Result<(), String> {
     if v.is_finite() && v >= 0.0 {
         Ok(())
     } else {
-        Err(format!("{name}: deve essere finito e >= 0"))
+        Err(format!("{name}: must be finite and >= 0"))
     }
 }
 
-/// Controlla che una frequenza sia finita e `> 0`.
+/// Checks that a rate is finite and `> 0`.
 pub(crate) fn check_rate(name: &str, v: f64) -> Result<(), String> {
     if v.is_finite() && v > 0.0 {
         Ok(())
     } else {
-        Err(format!("{name}: deve essere finito e > 0"))
+        Err(format!("{name}: must be finite and > 0"))
     }
 }
 
-/// Campione gaussiano N(0, sigma^2).
+/// Gaussian sample N(0, sigma^2).
 pub(crate) fn gauss(rng: &mut ChaCha8Rng, sigma: f64) -> f64 {
     let z: f64 = StandardNormal.sample(rng);
     sigma * z
 }
 
-/// Vettore con componenti indipendenti N(0, sigma^2).
+/// Vector with independent N(0, sigma^2) components.
 pub(crate) fn gauss3(rng: &mut ChaCha8Rng, sigma: f64) -> Vector3<f64> {
     let x = gauss(rng, sigma);
     let y = gauss(rng, sigma);
@@ -139,7 +139,7 @@ pub(crate) mod test_util {
         }
     }
 
-    /// Media e deviazione standard campionaria.
+    /// Sample mean and standard deviation.
     pub fn stats(v: &[f64]) -> (f64, f64) {
         let n = v.len() as f64;
         let m = v.iter().sum::<f64>() / n;

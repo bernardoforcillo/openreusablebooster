@@ -1,11 +1,11 @@
-//! Atmosfera US Standard 1976.
+//! US Standard Atmosphere 1976.
 //!
-//! L'ingresso di `Atmosphere::sample` e' la quota GEOPOTENZIALE in metri, non
-//! quella geometrica: i valori tabulati US76 (es. 11000 m -> 216.65 K) sono
-//! geopotenziali. Chi parte da una quota geometrica deve convertirla con
-//! `earth::geometric_to_geopotential`. Valida da 0 a 84852 m geopotenziali
-//! (= 86 km geometrici); fuori range la quota e' saturata ai bordi, quindi i
-//! valori restano finiti anche a quota negativa o sopra 86 km.
+//! The input of `Atmosphere::sample` is the GEOPOTENTIAL altitude in metres, not
+//! the geometric one: the tabulated US76 values (e.g. 11000 m -> 216.65 K) are
+//! geopotential. Anyone starting from a geometric altitude must convert it with
+//! `earth::geometric_to_geopotential`. Valid from 0 to 84852 m geopotential
+//! (= 86 km geometric); outside the range the altitude is clamped to the edges, so
+//! values stay finite even at negative altitude or above 86 km.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtmoSample {
@@ -16,15 +16,15 @@ pub struct AtmoSample {
 }
 
 pub trait Atmosphere {
-    /// `geopotential_alt_m`: quota geopotenziale [m] (vedi doc del modulo).
+    /// `geopotential_alt_m`: geopotential altitude [m] (see the module docs).
     fn sample(&self, geopotential_alt_m: f64) -> AtmoSample;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UsStd1976;
 
-/// Vuoto: densita', pressione e velocita' del suono nulle (nessuna forza
-/// aerodinamica, motore senza contropressione).
+/// Vacuum: zero density, pressure and speed of sound (no aerodynamic force,
+/// engine without back pressure).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Vacuum;
 
@@ -46,7 +46,7 @@ const P0: f64 = 101_325.0;
 const T0: f64 = 288.15;
 const H_MAX: f64 = 84_852.0;
 
-/// (quota geopotenziale base [m], gradiente [K/m]).
+/// (base geopotential altitude [m], gradient [K/m]).
 const LAYERS: [(f64, f64); 7] = [
     (0.0, -0.0065),
     (11_000.0, 0.0),
@@ -154,7 +154,7 @@ mod tests {
             assert!(p < prev);
             prev = p;
         }
-        // US76 a 20 km geopotenziale ~ 5474.9 Pa
+        // US76 at 20 km geopotential ~ 5474.9 Pa
         let a = UsStd1976.sample(20_000.0);
         assert_relative_eq!(a.pressure, 5474.9, max_relative = 5e-3);
         // 86 km: T = 186.87 K

@@ -1,12 +1,12 @@
-//! Attuatore gimbal a due assi: primo ordine, limite di velocita, limite d'angolo.
+//! Two-axis gimbal actuator: first order, rate limit, angle limit.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GimbalActuator {
-    /// Escursione massima per asse, rad.
+    /// Maximum deflection per axis, rad.
     pub max_angle: f64,
-    /// Velocita massima, rad/s.
+    /// Maximum rate, rad/s.
     pub max_rate: f64,
-    /// Costante di tempo del primo ordine, s.
+    /// First-order time constant, s.
     pub tau: f64,
     angle: [f64; 2],
 }
@@ -21,14 +21,14 @@ impl GimbalActuator {
         }
     }
 
-    /// Angoli correnti `[asse y, asse z]`, rad.
+    /// Current angles `[y axis, z axis]`, rad.
     pub fn angle(&self) -> [f64; 2] {
         self.angle
     }
 
-    /// Avanza di `dt` verso il comando `cmd` (rad) e restituisce gli angoli.
+    /// Advances by `dt` toward the command `cmd` (rad) and returns the angles.
     pub fn update(&mut self, cmd: [f64; 2], dt: f64) -> [f64; 2] {
-        // Passo esatto del primo ordine; tau <= 0 significa risposta istantanea.
+        // Exact first-order step; tau <= 0 means instantaneous response.
         let dt = dt.max(0.0);
         let k = if self.tau > 0.0 {
             1.0 - (-dt / self.tau).exp()

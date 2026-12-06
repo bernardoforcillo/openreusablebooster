@@ -1,31 +1,31 @@
-//! Motore a razzo: spinta e portata di massa in funzione di manetta e pressione ambiente.
+//! Rocket engine: thrust and mass flow as a function of throttle and ambient pressure.
 
-/// Accelerazione di gravita standard usata per l'Isp, m/s^2.
+/// Standard gravity used for the Isp, m/s^2.
 pub const G0: f64 = 9.80665;
 
-/// Spinta e portata di massa prodotte dal motore.
+/// Thrust and mass flow produced by the engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineOutput {
-    /// Spinta lungo l'asse del motore, N.
+    /// Thrust along the engine axis, N.
     pub thrust: f64,
-    /// Portata di massa di propellente (positiva), kg/s.
+    /// Propellant mass flow (positive), kg/s.
     pub mdot: f64,
 }
 
 pub trait Engine {
-    /// `throttle` frazione richiesta, `p_amb` pressione ambiente in Pa,
-    /// `prop_mass` propellente residuo in kg.
+    /// `throttle` requested fraction, `p_amb` ambient pressure in Pa,
+    /// `prop_mass` remaining propellant in kg.
     fn output(&self, throttle: f64, p_amb: f64, prop_mass: f64) -> EngineOutput;
 
-    /// Come [`Engine::output`] all'istante di missione `t` (s): permette ai
-    /// decoratori di guasto di cambiare comportamento nel tempo. Il
-    /// simulatore chiama solo questo metodo.
+    /// Like [`Engine::output`] at mission time `t` (s): lets the
+    /// fault decorators change behaviour over time. The
+    /// simulator only calls this method.
     fn output_at(&self, _t: f64, throttle: f64, p_amb: f64, prop_mass: f64) -> EngineOutput {
         self.output(throttle, p_amb, prop_mass)
     }
 }
 
-/// Motore con spinta lineare nella manetta e correzione di contropressione.
+/// Engine with thrust linear in throttle and a back-pressure correction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinearEngine {
     pub thrust_vac: f64,
