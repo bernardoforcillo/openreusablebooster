@@ -9,6 +9,7 @@ pub mod config;
 pub mod control;
 pub mod engine;
 pub mod env;
+pub mod fdir;
 pub mod gnc;
 pub mod guidance;
 pub mod math;
