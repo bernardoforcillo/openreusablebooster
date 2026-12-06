@@ -52,8 +52,14 @@ use sim_models::env::earth::{
     OMEGA_EARTH, RE, eci_to_ecef, enu_basis, geodetic_to_ecef, geometric_to_geopotential,
 };
 use sim_models::env::{Atmosphere, ConstantWind, Gravity, PointMassJ2, UsStd1976, Vacuum, Wind};
+use sim_models::faults::{
+    DegradedEngine, ExtraNoise, FAULT_NOISE_SEED_ID, FaultSpec, FaultedSensor, SensorFaultMode,
+};
 use sim_models::sensors::{SensorModel, Truth};
-use sim_models::vehicle::{Aero, ConfigError, Engine, MassProperties, MassProps, VehicleConfig};
+use sim_models::vehicle::{
+    Aero, ConfigError, Engine, EngineOutput, MassProperties, MassProps, SensorsConfig,
+    VehicleConfig,
+};
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -116,6 +122,8 @@ pub struct RunResult {
     pub final_status: FswStatus,
     /// Tempo `t` del primo passo FSW dopo il quale `status.mode == Abort`.
     pub first_abort_t: Option<f64>,
+    /// Minimo `onset_s` tra i guasti con `onset_s` <= tempo finale della corsa.
+    pub fault_onset_t: Option<f64>,
 }
 
 /// Carichi aerodinamici in assi corpo.
@@ -289,7 +297,7 @@ impl SimModels {
         } else {
             Box::new(Vacuum)
         };
-        Ok(Self {
+        let mut models = Self {
             mass: Box::new(vehicle.mass_model()),
             engine: Box::new(vehicle.engine()),
             aero: Box::new(aero),
@@ -297,7 +305,76 @@ impl SimModels {
             gravity: Box::new(PointMassJ2::EARTH),
             wind: Box::new(ConstantWind(Vector3::from(scenario.env.wind_enu_mps))),
             sensors: vehicle.sensor_models(),
-        })
+        };
+        models.apply_faults(scenario, &vehicle.sensors)?;
+        Ok(models)
+    }
+
+    /// Avvolge con i decoratori di guasto dello scenario il sensore con lo
+    /// stesso nome e il motore. Un guasto su un sensore assente da
+    /// `SimModels::sensors` da' `InvalidModel` (e non modifica nulla).
+    pub fn apply_faults(
+        &mut self,
+        scenario: &Scenario,
+        sensors: &SensorsConfig,
+    ) -> Result<(), SimError> {
+        for f in &scenario.faults {
+            if let FaultSpec::SensorStuck { sensor, .. } | FaultSpec::SensorNoise { sensor, .. } = f
+                && !self.sensors.iter().any(|m| m.name() == sensor.name())
+            {
+                return Err(SimError::InvalidModel(format!(
+                    "guasto su un sensore assente: {}",
+                    sensor.name()
+                )));
+            }
+        }
+        for f in &scenario.faults {
+            match *f {
+                FaultSpec::SensorStuck { sensor, onset_s } => {
+                    self.wrap_sensor(scenario, sensor.name(), SensorFaultMode::Stuck, onset_s);
+                }
+                FaultSpec::SensorNoise {
+                    sensor,
+                    onset_s,
+                    factor,
+                } => {
+                    let n = ExtraNoise::for_sensor(sensors, sensor, factor);
+                    self.wrap_sensor(scenario, sensor.name(), SensorFaultMode::Noise(n), onset_s);
+                }
+                FaultSpec::ThrustLoss { onset_s, factor } => {
+                    let inner = std::mem::replace(&mut self.engine, Box::new(NoEngine));
+                    self.engine = Box::new(DegradedEngine::new(inner, onset_s, factor));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn wrap_sensor(&mut self, scenario: &Scenario, name: &str, mode: SensorFaultMode, onset: f64) {
+        let old = std::mem::take(&mut self.sensors);
+        self.sensors = old
+            .into_iter()
+            .map(|m| {
+                if m.name() == name {
+                    let seed = scenario.seed ^ FAULT_NOISE_SEED_ID ^ m.seed_id();
+                    Box::new(FaultedSensor::new(m, mode, onset, seed)) as Box<dyn SensorModel>
+                } else {
+                    m
+                }
+            })
+            .collect();
+    }
+}
+
+/// Segnaposto temporaneo mentre il motore reale viene avvolto.
+struct NoEngine;
+
+impl Engine for NoEngine {
+    fn output(&self, _: f64, _: f64, _: f64) -> EngineOutput {
+        EngineOutput {
+            thrust: 0.0,
+            mdot: 0.0,
+        }
     }
 }
 
@@ -465,7 +542,7 @@ impl Simulation {
     /// poi inclinato di `tilt_deg` verso l'azimut `tilt_azimuth_deg` (da nord
     /// verso est). `omega_b` e' preso cosi' com'e' come velocita' angolare
     /// inerziale.
-    fn initial_state(&self) -> RigidBodyState {
+    pub fn initial_state(&self) -> RigidBodyState {
         let i = &self.scenario.initial;
         let b = enu_basis(self.pad_lat, self.pad_lon);
         let (e, n, u) = (
@@ -473,7 +550,12 @@ impl Simulation {
             b.column(1).into_owned(),
             b.column(2).into_owned(),
         );
-        let pos = geodetic_to_ecef(self.pad_lat, self.pad_lon, i.alt_m);
+        let pos = if i.offset_en_m == [0.0, 0.0] {
+            geodetic_to_ecef(self.pad_lat, self.pad_lon, i.alt_m)
+        } else {
+            let [de, dn] = i.offset_en_m;
+            (self.pad_origin + e * de + n * dn).normalize() * (RE + i.alt_m)
+        };
         let vel = b * Vector3::from(i.vel_enu_mps) + earth_rate().cross(&pos);
         let q0 = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(
             Matrix3::from_columns(&[u, e, n]),
@@ -546,7 +628,7 @@ impl Simulation {
         let out = self
             .models
             .engine
-            .output(throttle, air.pressure, s.prop_mass);
+            .output_at(t, throttle, air.pressure, s.prop_mass);
         let (mut thrust, mut mdot) = (out.thrust.max(0.0), out.mdot.max(0.0));
         let prop = s.prop_mass.max(0.0);
         let exhausts = mdot > 0.0 && mdot * dt >= prop;
@@ -627,6 +709,12 @@ impl Simulation {
             engine_on: ctx.cmd.engine_on,
             mode: ctx.status.mode.code(),
             fault_code: u32::from(ctx.status.fault_code),
+            fault_active: self
+                .scenario
+                .faults
+                .iter()
+                .filter(|f| t >= f.onset_s())
+                .fold(0, |m, f| m | f.truth_bit()),
             invalid_cmd_count: ctx.invalid,
             altitude: s.pos_i.norm() - RE,
             mach: fz.mach,
@@ -740,6 +828,7 @@ impl Simulation {
                     touchdown: None,
                     final_status: ctx.status,
                     first_abort_t,
+                    fault_onset_t: self.fault_onset(t),
                 };
             }
 
@@ -864,7 +953,18 @@ impl Simulation {
             touchdown: Some(touchdown),
             final_status: ctx.status,
             first_abort_t,
+            fault_onset_t: self.fault_onset(t),
         }
+    }
+
+    /// Minimo `onset_s` tra i guasti che iniziano entro `t_end`.
+    fn fault_onset(&self, t_end: f64) -> Option<f64> {
+        self.scenario
+            .faults
+            .iter()
+            .map(FaultSpec::onset_s)
+            .filter(|&o| o <= t_end)
+            .min_by(f64::total_cmp)
     }
 }
 

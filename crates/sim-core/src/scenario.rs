@@ -1,6 +1,7 @@
 //! Scenario di simulazione letto da TOML. Angoli nel file in gradi.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sim_models::faults::FaultSpec;
 use std::fmt;
 use std::path::Path;
 
@@ -24,7 +25,7 @@ impl fmt::Display for ScenarioError {
 impl std::error::Error for ScenarioError {}
 
 /// Condizioni iniziali.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitialConfig {
     /// Quota geometrica sopra la sfera di raggio RE, m. Deve essere > 0.
@@ -38,9 +39,13 @@ pub struct InitialConfig {
     pub prop_mass_kg: f64,
     /// Velocita' angolare inerziale in assi corpo, rad/s.
     pub omega_b: [f64; 3],
+    /// Posizione iniziale spostata di (E, N) metri dal pad, sulla sfera alla
+    /// stessa quota.
+    #[serde(default)]
+    pub offset_en_m: [f64; 2],
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvConfig {
     /// `false` = vuoto: nessuna forza aerodinamica, pressione ambiente 0.
@@ -51,7 +56,7 @@ pub struct EnvConfig {
 
 /// Frequenze del loop, Hz interi. `fsw_hz`, `telemetry_hz` e le frequenze dei
 /// sensori devono dividere `physics_hz`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RatesConfig {
     pub physics_hz: u32,
@@ -69,7 +74,7 @@ impl Default for RatesConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub name: String,
@@ -81,6 +86,9 @@ pub struct Scenario {
     pub env: EnvConfig,
     #[serde(default)]
     pub rates: RatesConfig,
+    /// Guasti iniettati (al massimo uno per bersaglio).
+    #[serde(default)]
+    pub faults: Vec<FaultSpec>,
 }
 
 impl Scenario {
@@ -128,6 +136,10 @@ impl Scenario {
         if !(i.prop_mass_kg.is_finite() && i.prop_mass_kg >= 0.0) {
             return bad("initial.prop_mass_kg", "deve essere finito e >= 0");
         }
+        for v in i.offset_en_m {
+            finite("initial.offset_en_m", v)?;
+        }
+        self.validate_faults()?;
         for v in self.env.wind_enu_mps {
             finite("env.wind_enu_mps", v)?;
         }
@@ -150,6 +162,45 @@ impl Scenario {
     }
 }
 
+impl Scenario {
+    fn validate_faults(&self) -> Result<(), ScenarioError> {
+        let bad = |what: String| Err(ScenarioError::Invalid(what));
+        let mut targets: Vec<&'static str> = Vec::new();
+        for f in &self.faults {
+            let onset = f.onset_s();
+            if !(onset.is_finite() && (0.0..=self.duration_s).contains(&onset)) {
+                return bad(format!(
+                    "faults.onset_s: deve essere finito e in [0, duration_s], trovato {onset}"
+                ));
+            }
+            let target = match f {
+                FaultSpec::SensorStuck { sensor, .. } => sensor.name(),
+                FaultSpec::SensorNoise { sensor, factor, .. } => {
+                    if !(factor.is_finite() && *factor >= 1.0) {
+                        return bad(format!(
+                            "faults.factor (sensor_noise): deve essere finito e >= 1, trovato {factor}"
+                        ));
+                    }
+                    sensor.name()
+                }
+                FaultSpec::ThrustLoss { factor, .. } => {
+                    if !(factor.is_finite() && *factor > 0.0 && *factor <= 1.0) {
+                        return bad(format!(
+                            "faults.factor (thrust_loss): deve essere in (0, 1], trovato {factor}"
+                        ));
+                    }
+                    "thrust"
+                }
+            };
+            if targets.contains(&target) {
+                return bad(format!("faults: piu' di un guasto sul bersaglio {target}"));
+            }
+            targets.push(target);
+        }
+        Ok(())
+    }
+}
+
 impl std::str::FromStr for Scenario {
     type Err = ScenarioError;
 
@@ -157,5 +208,92 @@ impl std::str::FromStr for Scenario {
         let sc: Scenario = toml::from_str(s).map_err(ScenarioError::Parse)?;
         sc.validate()?;
         Ok(sc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sim_models::faults::SensorId;
+
+    const DROP: &str = include_str!("../../../scenarios/drop_5km.toml");
+
+    #[test]
+    fn scenario_toml_roundtrip() {
+        let mut s: Scenario = DROP.parse().unwrap();
+        s.initial.offset_en_m = [12.5, -300.0];
+        s.faults = vec![
+            FaultSpec::SensorStuck {
+                sensor: SensorId::Gnss,
+                onset_s: 2.0,
+            },
+            FaultSpec::SensorNoise {
+                sensor: SensorId::Imu,
+                onset_s: 3.5,
+                factor: 12.0,
+            },
+            FaultSpec::ThrustLoss {
+                onset_s: 4.0,
+                factor: 0.6,
+            },
+        ];
+        let text = toml::to_string(&s).unwrap();
+        let back: Scenario = text.parse().unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn fault_validation_rejects_bad_values() {
+        let cases: [(&str, &str); 6] = [
+            (
+                "kind = \"sensor_stuck\"\nsensor = \"imu\"\nonset_s = -1.0",
+                "onset_s",
+            ),
+            (
+                "kind = \"thrust_loss\"\nonset_s = 1.0\nfactor = 1.5",
+                "factor",
+            ),
+            (
+                "kind = \"sensor_noise\"\nsensor = \"imu\"\nonset_s = 1.0\nfactor = 0.5",
+                "factor",
+            ),
+            (
+                "kind = \"sensor_stuck\"\nsensor = \"imu\"\nonset_s = 1.0\n\n[[faults]]\nkind = \"sensor_noise\"\nsensor = \"imu\"\nonset_s = 2.0\nfactor = 3.0",
+                "imu",
+            ),
+            ("kind = \"melt\"\nonset_s = 1.0", "unknown variant"),
+            (
+                "kind = \"thrust_loss\"\nonset_s = 1.0\nfactr = 0.5",
+                "unknown field",
+            ),
+        ];
+        for (frag, expect) in cases {
+            let text = format!("{DROP}\n[[faults]]\n{frag}\n");
+            let err = text.parse::<Scenario>().expect_err(frag).to_string();
+            assert!(err.contains(expect), "{expect:?} non in {err:?}");
+        }
+        // onset oltre la durata e offset non finito.
+        let late =
+            format!("{DROP}\n[[faults]]\nkind = \"thrust_loss\"\nonset_s = 500.0\nfactor = 0.5\n");
+        assert!(late.parse::<Scenario>().is_err());
+        let mut s: Scenario = DROP.parse().unwrap();
+        s.initial.offset_en_m = [f64::NAN, 0.0];
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn old_scenarios_still_parse() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scenarios");
+        let mut n = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "toml") {
+                let s = Scenario::load(&p).unwrap();
+                assert_eq!(s.initial.offset_en_m, [0.0, 0.0]);
+                assert!(s.faults.is_empty());
+                n += 1;
+            }
+        }
+        assert!(n >= 2);
     }
 }

@@ -30,7 +30,8 @@ pub use parquet_io::{
 ///
 /// - 1: solo stato vero e comandi (Piano 1, file senza chiave di versione).
 /// - 2: aggiunte risposta degli attuatori, letture dei sensori e stima del FSW.
-/// - 3: aggiunto il canale di debug del FSW (`dbg_*`).
+/// - 3: aggiunti il canale di debug del FSW (`dbg_*`) e la maschera dei guasti
+///   iniettati (`fault_active`).
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// Tipo di una colonna nel file.
@@ -214,6 +215,9 @@ telemetry_row! {
     dbg_thrust_ratio: f64,
     /// Misure di navigazione rifiutate (cumulativo).
     dbg_nav_rejects: u32,
+    /// Bitmask dei guasti iniettati attivi (verita' di scenario, non vista dal
+    /// FSW): IMU 1, GNSS 2, radar 4, spinta 8.
+    fault_active: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -238,7 +242,7 @@ mod tests {
         assert_eq!(r.values(), v);
         assert_eq!(r.t, 1.0);
         assert!(r.engine_on && r.imu_valid && r.est_valid);
-        assert_eq!(r.dbg_nav_rejects, TelemetryRow::N_COLUMNS as u32);
+        assert_eq!(r.fault_active, TelemetryRow::N_COLUMNS as u32);
         let idx = |n| TelemetryRow::COLUMNS.iter().position(|c| *c == n).unwrap();
         assert_eq!(r.mode, (idx("mode") + 1) as u32);
         assert_eq!(r.thrust, (idx("thrust") + 1) as f64);
@@ -261,7 +265,13 @@ mod tests {
         ] {
             assert_eq!(kind(b), ColumnKind::Boolean, "{b}");
         }
-        for u in ["mode", "fault_code", "invalid_cmd_count", "dbg_nav_rejects"] {
+        for u in [
+            "mode",
+            "fault_code",
+            "invalid_cmd_count",
+            "dbg_nav_rejects",
+            "fault_active",
+        ] {
             assert_eq!(kind(u), ColumnKind::UInt32, "{u}");
         }
         assert_eq!(kind("thrust"), ColumnKind::Float64);

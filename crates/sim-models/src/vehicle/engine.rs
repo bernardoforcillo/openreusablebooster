@@ -16,6 +16,13 @@ pub trait Engine {
     /// `throttle` frazione richiesta, `p_amb` pressione ambiente in Pa,
     /// `prop_mass` propellente residuo in kg.
     fn output(&self, throttle: f64, p_amb: f64, prop_mass: f64) -> EngineOutput;
+
+    /// Come [`Engine::output`] all'istante di missione `t` (s): permette ai
+    /// decoratori di guasto di cambiare comportamento nel tempo. Il
+    /// simulatore chiama solo questo metodo.
+    fn output_at(&self, _t: f64, throttle: f64, p_amb: f64, prop_mass: f64) -> EngineOutput {
+        self.output(throttle, p_amb, prop_mass)
+    }
 }
 
 /// Motore con spinta lineare nella manetta e correzione di contropressione.
