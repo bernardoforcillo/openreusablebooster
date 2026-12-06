@@ -1098,14 +1098,31 @@ fn tilted_vehicle_touches_down_on_nozzle_exit() {
     assert!(td.alt.abs() < 1e-6, "{}", td.alt);
     let want = cg_x * td.tilt_deg.to_radians().cos();
     assert!((td.cg_alt - want).abs() < 1e-3, "{} vs {want}", td.cg_alt);
-    // The nose leans towards the azimuth and the base the other way, so the
-    // base point is cg_x·sin(tilt) from the CG horizontally (vertical drop
-    // from the pad: the CG stays within about a metre of it).
+    // The nose leans towards the azimuth (east) and the base the other way:
+    // along the azimuth the base point is cg_x·sin(tilt) behind the CG.
+    // The CG offset comes from the touchdown telemetry row; the base offset
+    // `horiz_offset_m` is a distance, so its along-azimuth component is
+    // recovered from the cross-azimuth one, shared with the CG (the base is
+    // displaced along the azimuth only).
     let base_shift = cg_x * td.tilt_deg.to_radians().sin();
+    let last = r.telemetry.rows.last().unwrap();
+    assert_eq!(last.t, td.t);
+    // Unit vectors (E, N) along the azimuth and across it.
+    let (s, c) = 90f64.to_radians().sin_cos();
+    let cg_along = last.pos_e * s + last.pos_n * c;
+    let cg_across = last.pos_e * c - last.pos_n * s;
     assert!(
-        (td.horiz_offset_m - base_shift).abs() < 3.0,
-        "{} vs {base_shift}",
-        td.horiz_offset_m
+        last.pos_e.hypot(last.pos_n) < 5.0,
+        "CG offset ({}, {})",
+        last.pos_e,
+        last.pos_n
+    );
+    let base_across = cg_across;
+    let base_along = -(td.horiz_offset_m.powi(2) - base_across.powi(2)).sqrt();
+    let shift = cg_along - base_along;
+    assert!(
+        (shift - base_shift).abs() < 0.2,
+        "base {shift} m behind the CG along the azimuth, want {base_shift} m"
     );
 }
 
