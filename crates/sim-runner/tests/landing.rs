@@ -7,7 +7,7 @@ use msgs::{CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, NavEstima
 use sim_core::scenario::Scenario;
 use sim_core::sim::{EndReason, RunResult, Simulation};
 use sim_models::vehicle::VehicleConfig;
-use sim_runner::outcome::{Tolerances, landed_within};
+use sim_runner::outcome::{Tolerances, first_contact_within};
 use sim_runner::wiring::fsw_config;
 use std::path::{Path, PathBuf};
 use telemetry::{Telemetry, TelemetryRow};
@@ -68,7 +68,7 @@ fn assert_landed(name: &str, r: &RunResult) {
     );
     // First-contact metrics.
     assert!(
-        landed_within(r.touchdown.as_ref().expect("touchdown"), &Tolerances::M1),
+        first_contact_within(r.touchdown.as_ref().expect("touchdown"), &Tolerances::M1),
         "{why}"
     );
     assert_eq!(r.final_status.mode, FswMode::Touchdown, "{why}");

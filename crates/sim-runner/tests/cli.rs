@@ -380,6 +380,8 @@ fn cli_summary_reports_mode_and_fault() {
     assert!(stdout.contains("final mode: Coast"), "{stdout}");
     assert!(stdout.contains("fault code: 0x0000"), "{stdout}");
     assert!(stdout.contains("first abort: -"), "{stdout}");
+    assert!(stdout.contains("end reason: "), "{stdout}");
+    assert!(stdout.contains("end state: tilt "), "{stdout}");
 }
 
 #[test]

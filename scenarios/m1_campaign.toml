@@ -33,6 +33,8 @@ max_horizontal_speed_mps = 1.5
 max_tilt_deg = 5.0
 max_rate_deg_s = 5.0
 max_offset_m = 10.0
+# M1 verdict (Piano 4): settled on intact legs, tilt < 10 deg, foot-plane centre within max_offset_m; the first five values are reported at first contact only.
+max_settled_tilt_deg = 10.0
 
 [targets]
 min_landing_pct = 95.0

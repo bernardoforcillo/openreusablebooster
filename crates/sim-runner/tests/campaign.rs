@@ -92,7 +92,13 @@ fn replay_matches_campaign_record() {
     assert_eq!(got, want);
 
     let dir = tempfile::tempdir().unwrap();
-    write_outputs(dir.path(), &records, &metrics(&records, &cfg.targets)).unwrap();
+    write_outputs(
+        dir.path(),
+        &records,
+        &metrics(&records, &cfg.targets, &cfg.success),
+        &cfg.success,
+    )
+    .unwrap();
     let csv = std::fs::read_to_string(dir.path().join("summary.csv")).unwrap();
     let row: Vec<&str> = csv.lines().nth(2).unwrap().split(',').collect();
     let td_vz: f64 = row[7].parse().unwrap();
@@ -120,6 +126,6 @@ fn smoke_campaign_runs() {
     let csv = std::fs::read_to_string(dir.path().join("summary.csv")).unwrap();
     assert_eq!(
         csv.lines().next().unwrap(),
-        "index,seed,fault_kind,onset,outcome,end,td_t,td_vz,td_vh,td_tilt_deg,td_rate_deg_s,td_offset_m,td_prop_kg,final_mode,fault_code,first_abort_t,rejected_draws,error"
+        "index,seed,fault_kind,onset,outcome,end,td_t,td_vz,td_vh,td_tilt_deg,td_rate_deg_s,td_offset_m,td_prop_kg,final_mode,fault_code,first_abort_t,rejected_draws,error,end_t,end_tilt_deg,end_offset_m,failed_legs,peak_leg_load_n,first_contact_within"
     );
 }

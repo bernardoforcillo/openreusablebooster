@@ -7,7 +7,7 @@ use sim_core::scenario::Scenario;
 use sim_core::sim::{EndReason, RunResult, Simulation};
 use sim_models::faults::{FaultSpec, SensorId};
 use sim_models::vehicle::VehicleConfig;
-use sim_runner::outcome::{Tolerances, landed_within};
+use sim_runner::outcome::{Tolerances, first_contact_within};
 use sim_runner::wiring::fsw_config;
 use std::path::{Path, PathBuf};
 
@@ -250,7 +250,7 @@ fn nominal_seeds_never_abort() {
             "{why}"
         );
         let td = r.touchdown.as_ref().expect("touchdown");
-        assert!(landed_within(td, &Tolerances::M1), "{why}");
+        assert!(first_contact_within(td, &Tolerances::M1), "{why}");
     }
 }
 
@@ -295,7 +295,7 @@ fn nominal_false_alarm_budget() {
         let landed = r.end == EndReason::Settled
             && r.touchdown
                 .as_ref()
-                .is_some_and(|td| landed_within(td, &Tolerances::M1));
+                .is_some_and(|td| first_contact_within(td, &Tolerances::M1));
         (r.final_status.fault_code, r.first_abort_t, landed)
     });
     let landed = results.iter().filter(|r| r.2).count();

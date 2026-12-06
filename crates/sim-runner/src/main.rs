@@ -177,6 +177,14 @@ first abort: {}
         }
         (None, None) => s += "empty telemetry\n",
     }
+    if r.touchdown.is_some() {
+        let e = &r.end_state;
+        s += &format!(
+            "end state: tilt {:.2} deg, foot offset {:.2} m, failed legs {:#06b}, peak leg load {:.0} N
+",
+            e.tilt_deg, e.foot_offset_m, e.failed_legs, e.peak_leg_load_n
+        );
+    }
     s += &format!(
         "telemetry rows: {}\nfile: {}\n",
         r.telemetry.rows.len(),
@@ -221,8 +229,8 @@ fn run_campaign_cli(args: &CampaignArgs) -> Result<(String, bool), String> {
         .unwrap_or(1)
         .max(1);
     let records = run_campaign(&cfg, &vehicle, &base, threads)?;
-    let m = metrics(&records, &cfg.targets);
-    write_outputs(&args.out, &records, &m).map_err(|e| with_path(&args.out, e))?;
+    let m = metrics(&records, &cfg.targets, &cfg.success);
+    write_outputs(&args.out, &records, &m, &cfg.success).map_err(|e| with_path(&args.out, e))?;
     let mut text = format!(
         "campaign: {}\nruns: {}\nseed: {}\nthreads: {threads}\nlateral law: {:?}\n",
         cfg.name, cfg.runs, cfg.seed, cfg.lateral
@@ -236,7 +244,8 @@ fn metrics_report(m: &M1Metrics) -> String {
     format!(
         "nominal runs: {}\n  landed: {} ({:.2} %)\n  false aborts: {} ({:.2} %)\n\
          runs with a fault: {}\n  detected: {} ({:.2} %)\n  false aborts before the fault: {}\n  \
-         missed but landed: {}\n  aborts blaming another target: {}\nrejected draws: {}\nM1: {}\n",
+         missed but landed: {}\n  aborts blaming another target: {}\nrejected draws: {}\n\
+           first contact within old thresholds: {} ({:.2} %)\n{}M1: {}\n",
         m.nominal_runs,
         m.landed,
         m.landing_pct,
@@ -249,6 +258,16 @@ fn metrics_report(m: &M1Metrics) -> String {
         m.missed_landed,
         m.wrong_target_aborts,
         m.rejected_draws,
+        m.first_contact_within,
+        m.first_contact_within_pct,
+        telemetry::END_REASONS
+            .iter()
+            .map(|(code, name)| format!(
+                "  end reason {name}: {}
+",
+                m.nominal_end_reasons[*code as usize - 1]
+            ))
+            .collect::<String>(),
         if m.passed { "PASSED" } else { "NOT PASSED" }
     )
 }
