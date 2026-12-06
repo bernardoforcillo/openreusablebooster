@@ -1,12 +1,15 @@
-//! Minimal wgpu scene renderer: one pipeline for lit meshes.
+//! Minimal wgpu scene renderer (Decision 7): one pipeline for meshes (lit
+//! or unlit) and two for 1-pixel lines, one depth-tested and one drawn last
+//! over everything.
 //!
-//! Per-frame uniform in group 0; per-draw uniforms in group 1, in a single
-//! buffer addressed with a dynamic offset (stride `DRAW_STRIDE`).
+//! Per-frame uniform in group 0 (shared by both shaders); per-draw uniforms
+//! in group 1, in a single buffer addressed with a dynamic offset (stride
+//! `DRAW_STRIDE`).
 
 use crate::gpu::{DEPTH_FORMAT, Gpu};
-use crate::mesh::{Mesh, Vertex, booster_mesh, ground_mesh, pad_mesh};
+use crate::mesh::{Mesh, Vertex, booster_mesh, ground_mesh, pad_mesh, plume_mesh};
 use crate::palette::{AMBIENT, LIGHT_DIR, SKY};
-use crate::scene::{MeshKind, SceneFrame};
+use crate::scene::{LineVertex, MeshKind, SceneFrame};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::mem::size_of;
@@ -83,9 +86,65 @@ impl GpuMesh {
     }
 }
 
+/// Smallest line vertex buffer allocated.
+const MIN_LINE_BUFFER_BYTES: u64 = 4096;
+
+/// Vertex buffer for a line list, grown (to a power of two) when a frame
+/// needs more room than it has.
+struct LineBuffer {
+    label: &'static str,
+    buffer: Option<wgpu::Buffer>,
+    count: u32,
+}
+
+impl LineBuffer {
+    fn new(label: &'static str) -> LineBuffer {
+        LineBuffer {
+            label,
+            buffer: None,
+            count: 0,
+        }
+    }
+
+    /// Copies `vertices` to the GPU (effective at the next submit).
+    fn upload(&mut self, gpu: &Gpu, vertices: &[LineVertex]) {
+        // A line list needs an even count; `u32` bounds the draw range.
+        let n = vertices.len().min(u32::MAX as usize) & !1;
+        self.count = n as u32;
+        if n == 0 {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&vertices[..n]);
+        let needed = bytes.len() as u64;
+        if self.buffer.as_ref().is_none_or(|b| b.size() < needed) {
+            self.buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: needed.next_power_of_two().max(MIN_LINE_BUFFER_BYTES),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(buffer) = &self.buffer {
+            gpu.queue.write_buffer(buffer, 0, bytes);
+        }
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let (Some(buffer), true) = (&self.buffer, self.count > 0) {
+            let bytes = u64::from(self.count) * size_of::<LineVertex>() as u64;
+            pass.set_vertex_buffer(0, buffer.slice(..bytes));
+            pass.draw(0..self.count, 0..1);
+        }
+    }
+}
+
 /// Draws a `SceneFrame` into a colour target.
 pub struct SceneRenderer {
     pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
+    lines: LineBuffer,
+    overlay: LineBuffer,
     frame_buf: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
     draw_buf: wgpu::Buffer,
@@ -93,7 +152,69 @@ pub struct SceneRenderer {
     booster: GpuMesh,
     ground: GpuMesh,
     pad: GpuMesh,
+    plume: GpuMesh,
     depth: Option<(wgpu::TextureView, [u32; 2])>,
+}
+
+/// Pipeline for `line.wgsl` (`LineList`) with the given depth state. Both
+/// line pipelines declare the depth format: they draw in the same pass as
+/// the meshes, with the depth attachment bound, and a pipeline without one
+/// would be rejected as incompatible.
+fn line_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    color_format: wgpu::TextureFormat,
+    label: &str,
+    depth_test: bool,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("line.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/line.wgsl").into()),
+    });
+    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+    let (write, compare) = if depth_test {
+        (true, wgpu::CompareFunction::Greater)
+    } else {
+        (false, wgpu::CompareFunction::Always)
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<LineVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attributes,
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn uniform_layout(device: &wgpu::Device, label: &str, dynamic: bool) -> wgpu::BindGroupLayout {
@@ -167,6 +288,13 @@ impl SceneRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("line"),
+            bind_group_layouts: &[Some(&frame_layout)],
+            immediate_size: 0,
+        });
+        let line_pipeline_depth = line_pipeline(device, &line_layout, color_format, "line", true);
+        let overlay_pipeline = line_pipeline(device, &line_layout, color_format, "overlay", false);
 
         let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
@@ -205,6 +333,10 @@ impl SceneRenderer {
 
         SceneRenderer {
             pipeline,
+            line_pipeline: line_pipeline_depth,
+            overlay_pipeline,
+            lines: LineBuffer::new("lines"),
+            overlay: LineBuffer::new("overlay"),
             frame_buf,
             frame_bind,
             draw_buf,
@@ -212,6 +344,7 @@ impl SceneRenderer {
             booster: GpuMesh::new(device, &booster_mesh(), "booster"),
             ground: GpuMesh::new(device, &ground_mesh(), "ground"),
             pad: GpuMesh::new(device, &pad_mesh(), "pad"),
+            plume: GpuMesh::new(device, &plume_mesh(), "plume"),
             depth: None,
         }
     }
@@ -221,6 +354,7 @@ impl SceneRenderer {
             MeshKind::Booster => &self.booster,
             MeshKind::Ground => &self.ground,
             MeshKind::Pad => &self.pad,
+            MeshKind::Plume => &self.plume,
         }
     }
 
@@ -252,7 +386,8 @@ impl SceneRenderer {
 
     /// Records the scene pass into `encoder`: clears the whole target to
     /// `SKY` (depth to 0) and, if the viewport is at least 1 pixel wide and
-    /// tall, draws the meshes (Decision 13).
+    /// tall, draws the meshes, the depth-tested lines and finally the
+    /// overlay lines (Decision 13).
     ///
     /// Uniforms are written with `queue.write_buffer`, which takes effect at
     /// the next `submit`, so call this at most once per submit.
@@ -289,6 +424,8 @@ impl SceneRenderer {
             if !bytes.is_empty() {
                 gpu.queue.write_buffer(&self.draw_buf, 0, &bytes);
             }
+            self.lines.upload(gpu, &frame.lines);
+            self.overlay.upload(gpu, &frame.overlay);
         }
 
         let [r, g, b, a] = SKY.map(f64::from);
@@ -326,6 +463,10 @@ impl SceneRenderer {
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
         }
+        pass.set_pipeline(&self.line_pipeline);
+        self.lines.draw(&mut pass);
+        pass.set_pipeline(&self.overlay_pipeline);
+        self.overlay.draw(&mut pass);
     }
 }
 

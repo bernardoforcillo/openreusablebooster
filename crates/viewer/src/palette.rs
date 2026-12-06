@@ -24,3 +24,21 @@ pub const LIGHT_DIR: [f32; 3] = [0.4, -0.6, 0.7];
 /// Quota di luce ambiente: lo shader calcola
 /// `colore · (AMBIENT + (1 − AMBIENT)·max(n·l, 0))`.
 pub const AMBIENT: f32 = 0.35;
+
+/// Engine plume (unlit). sRGB ≈ (255, 179, 63).
+pub const PLUME: [f32; 4] = [1.0, 0.45, 0.05, 1.0];
+
+/// True trajectory. sRGB ≈ (255, 239, 89).
+pub const TRUE_TRAJ: [f32; 4] = [1.0, 0.85, 0.10, 1.0];
+
+/// Estimated trajectory and estimate marker. sRGB ≈ (243, 89, 243).
+pub const EST_TRAJ: [f32; 4] = [0.90, 0.10, 0.90, 1.0];
+
+/// Velocity arrow. sRGB ≈ (89, 243, 255).
+pub const VELOCITY: [f32; 4] = [0.10, 0.90, 1.0, 1.0];
+
+/// Thrust arrow. sRGB ≈ (255, 108, 89).
+pub const THRUST: [f32; 4] = [1.0, 0.15, 0.10, 1.0];
+
+/// Ground grid around the pad. sRGB ≈ (124, 135, 124).
+pub const GRID: [f32; 4] = [0.20, 0.24, 0.20, 1.0];

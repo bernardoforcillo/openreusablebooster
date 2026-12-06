@@ -4,7 +4,7 @@
 //! la telemetria da' la posizione del baricentro); terreno e piattaforma
 //! sono forme unitarie che la scena scala.
 
-use crate::palette::{BOOSTER_BODY, BOOSTER_DARK, GROUND, PAD};
+use crate::palette::{BOOSTER_BODY, BOOSTER_DARK, GROUND, PAD, PLUME};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::f32::consts::TAU;
@@ -25,6 +25,9 @@ const PAD_SEGMENTS: u32 = 48;
 const NOSE_LENGTH_M: f32 = 2.0;
 /// Raggio della punta dell'ogiva.
 const NOSE_TIP_RADIUS_M: f32 = 1.0;
+
+/// Radius of the plume tip, relative to its base radius.
+const PLUME_TIP_RADIUS: f32 = 0.15;
 
 /// Gambe: attacco e piede (piani x e raggi), lato della sezione quadrata.
 const LEG_ATTACH_X_M: f32 = -7.0;
@@ -187,6 +190,15 @@ pub fn pad_mesh() -> Mesh {
     m
 }
 
+/// Unit plume cone along -x: from x = 0 (radius 1) to x = -1 (radius
+/// `PLUME_TIP_RADIUS`), closed at the tip. Drawn unlit, scaled by the scene.
+pub fn plume_mesh() -> Mesh {
+    let mut m = Mesh::default();
+    m.frustum(-1.0, PLUME_TIP_RADIUS, 0.0, 1.0, PLUME);
+    m.cap_x(-1.0, PLUME_TIP_RADIUS, -1.0, PLUME);
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +237,29 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert!(max_r <= 5.3, "raggio massimo {max_r}");
         assert!((max_r - 5.204).abs() < 1e-3, "raggio massimo {max_r}");
+    }
+
+    #[test]
+    fn plume_mesh_is_unit_cone_along_minus_x() {
+        let m = plume_mesh();
+        check_well_formed(&m);
+        assert!(m.vertices.iter().all(|v| v.color == PLUME));
+        for v in &m.vertices {
+            let [x, y, z] = v.pos;
+            assert!((-1.0 - 1e-6..=1e-6).contains(&x), "x = {x}");
+            // Radius shrinks linearly from 1 at x = 0 to 0.15 at x = -1.
+            let r_max = 1.0 + 0.85 * x;
+            assert!(y.hypot(z) <= r_max + 1e-5, "{:?}", v.pos);
+        }
+        let r_at = |x0: f32| {
+            m.vertices
+                .iter()
+                .filter(|v| v.pos[0] == x0)
+                .map(|v| v.pos[1].hypot(v.pos[2]))
+                .fold(0.0_f32, f32::max)
+        };
+        assert!((r_at(0.0) - 1.0).abs() < 1e-5);
+        assert!((r_at(-1.0) - 0.15).abs() < 1e-5);
     }
 
     #[test]

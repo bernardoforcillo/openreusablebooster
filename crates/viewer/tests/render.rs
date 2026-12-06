@@ -3,14 +3,17 @@
 
 mod common;
 
-use common::{UP, count, gpu, is_booster, is_ground, is_pad, is_sky, still};
+use common::{
+    UP, count, gpu, is_booster, is_est_traj, is_ground, is_pad, is_plume, is_sky, is_thrust,
+    is_true_traj, is_velocity, still,
+};
 use glam::{DVec3, Mat4, Vec3};
 use viewer::camera::{Camera, CameraMode, Orbit, booster_focus, camera_view};
 use viewer::gpu::{COLOR_FORMAT, Gpu};
 use viewer::offscreen::{Image, render_scene_image};
 use viewer::render::{MAX_DRAWS, SceneRenderer};
-use viewer::scene::{MeshKind, SceneFrame, SceneOptions, build_scene};
-use viewer::synth::SynthFlight;
+use viewer::scene::{MeshKind, SceneFrame, SceneOptions, build_scene, nozzle_world};
+use viewer::synth::{Col, SynthFlight};
 
 const W: u32 = 320;
 const H: u32 = 240;
@@ -170,4 +173,85 @@ fn orbit_view_shows_whole_descent() {
     assert!(booster >= 3, "booster pixels in the 5x5 window: {booster}");
     let pad = around(DVec3::new(0.0, 0.0, 0.05), 3, is_pad);
     assert!(pad >= 1, "pad pixels in the 7x7 window: {pad}");
+}
+
+/// Descent at t = 5 s seen by the default follow camera (320x240).
+fn descent_shot(gpu: &Gpu, synth: &SynthFlight, opts: &SceneOptions) -> (Image, SceneFrame) {
+    let flight = synth.flight();
+    let s = flight.sample(5.0);
+    let cam = Camera::for_flight(&flight);
+    assert_eq!(cam.mode, CameraMode::Follow);
+    let view = cam.view(&s, W as f32 / H as f32);
+    let frame = build_scene(&flight, &s, view, opts);
+    (draw(gpu, &frame), frame)
+}
+
+fn whole(img: &Image, pred: fn([u8; 4]) -> bool) -> usize {
+    count(img, 0, 0, img.width, img.height, pred)
+}
+
+#[test]
+fn plume_visible_when_engine_on() {
+    let Some(gpu) = gpu() else { return };
+    let mut synth = SynthFlight::descent(101);
+    synth.engine(true, 1.0, 6e5);
+    let (img, frame) = descent_shot(gpu, &synth, &SceneOptions::default());
+    let s = synth.flight().sample(5.0);
+    let below = nozzle_world(&s) - DVec3::new(0.0, 0.0, 12.0);
+    let (x, y) = frame.view.to_pixel(below, W, H).expect("visible point");
+    let (x, y) = (x as u32, y as u32);
+    let n = count(&img, x - 10, y - 10, x + 11, y + 11, is_plume);
+    println!("plume pixels in the 21x21 window: {n}");
+    assert!(n >= 20, "plume pixels in the 21x21 window: {n}");
+
+    synth.engine(false, 0.0, 0.0);
+    let (img, _) = descent_shot(gpu, &synth, &SceneOptions::default());
+    assert_eq!(whole(&img, is_plume), 0);
+}
+
+#[test]
+fn no_plume_when_thrust_zero() {
+    let Some(gpu) = gpu() else { return };
+    // Engine on with propellant exhausted (Review Focus 5).
+    let mut synth = SynthFlight::descent(101);
+    synth.engine(true, 1.0, 0.0);
+    let (img, _) = descent_shot(gpu, &synth, &SceneOptions::default());
+    assert_eq!(whole(&img, is_plume), 0);
+    assert_eq!(whole(&img, is_thrust), 0);
+}
+
+#[test]
+fn trajectories_drawn() {
+    let Some(gpu) = gpu() else { return };
+    let mut synth = SynthFlight::descent(101);
+    let (img, _) = descent_shot(gpu, &synth, &SceneOptions::default());
+    let est = whole(&img, is_est_traj);
+    let truth = whole(&img, is_true_traj);
+    println!("estimated trajectory pixels: {est}, true trajectory pixels: {truth}");
+    assert!(est >= 100, "estimated trajectory pixels: {est}");
+    assert!(truth >= 40, "true trajectory pixels: {truth}");
+
+    synth.set("est_valid", Col::Bool(vec![false; 101]));
+    let (img, _) = descent_shot(gpu, &synth, &SceneOptions::default());
+    assert_eq!(whole(&img, is_est_traj), 0);
+}
+
+#[test]
+fn vectors_drawn_over_booster() {
+    let Some(gpu) = gpu() else { return };
+    let synth = SynthFlight::descent(101);
+    let (img, _) = descent_shot(gpu, &synth, &SceneOptions::default());
+    let vel = whole(&img, is_velocity);
+    let thrust = whole(&img, is_thrust);
+    println!("velocity arrow pixels: {vel}, thrust arrow pixels: {thrust}");
+    assert!(vel >= 10, "velocity arrow pixels: {vel}");
+    assert!(thrust >= 20, "thrust arrow pixels: {thrust}");
+
+    let opts = SceneOptions {
+        vectors: false,
+        ..SceneOptions::default()
+    };
+    let (img, _) = descent_shot(gpu, &synth, &opts);
+    assert_eq!(whole(&img, is_velocity), 0);
+    assert_eq!(whole(&img, is_thrust), 0);
 }

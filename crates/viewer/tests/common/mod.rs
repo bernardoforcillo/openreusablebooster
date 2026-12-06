@@ -89,3 +89,28 @@ pub fn is_pad(p: [u8; 4]) -> bool {
     let (lo, hi) = min_max(p);
     (0..3).all(|i| (105..=145).contains(&p[i])) && hi - lo <= 12
 }
+
+/// Engine plume: orange, sRGB ≈ (255, 179, 63).
+pub fn is_plume(p: [u8; 4]) -> bool {
+    p[0] >= 200 && (150..=210).contains(&p[1]) && p[2] <= 110
+}
+
+/// True trajectory: yellow, sRGB ≈ (255, 239, 89).
+pub fn is_true_traj(p: [u8; 4]) -> bool {
+    p[0] >= 220 && p[1] >= 220 && p[2] <= 130
+}
+
+/// Estimated trajectory and estimate marker: magenta, sRGB ≈ (243, 89, 243).
+pub fn is_est_traj(p: [u8; 4]) -> bool {
+    p[0] >= 200 && p[1] <= 130 && p[2] >= 200
+}
+
+/// Velocity arrow: cyan, sRGB ≈ (89, 243, 255).
+pub fn is_velocity(p: [u8; 4]) -> bool {
+    p[0] <= 130 && p[1] >= 200 && p[2] >= 220
+}
+
+/// Thrust arrow: red, sRGB ≈ (255, 108, 89).
+pub fn is_thrust(p: [u8; 4]) -> bool {
+    p[0] >= 220 && p[1] <= 140 && p[2] <= 120
+}
