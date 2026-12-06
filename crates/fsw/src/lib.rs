@@ -1,7 +1,7 @@
-//! Software di volo del booster (FSW).
+//! Booster flight software (FSW).
 //!
-//! `no_std` e senza `alloc`: dipende solo da `msgs` (il contratto con il
-//! simulatore) e da `libm` (funzioni matematiche che `core` non offre).
+//! `no_std` and without `alloc`: it depends only on `msgs` (the contract with the
+//! simulator) and on `libm` (math functions that `core` does not offer).
 
 #![no_std]
 

@@ -1,21 +1,21 @@
-//! Resistenza aerodinamica e sua calibrazione in volo.
+//! Aerodynamic drag and its in-flight calibration.
 //!
-//! Il veicolo scende motore avanti a incidenza circa nulla: la resistenza e'
-//! `k_cal·ca0(M)·½ρv²·S`, con `k_cal` stimato in volo confrontando la forza
-//! specifica assiale misurata (motore spento) con quella del modello.
+//! The vehicle descends engine-first at roughly zero incidence: the drag is
+//! `k_cal·ca0(M)·½ρv²·S`, with `k_cal` estimated in flight by comparing the
+//! measured axial specific force (engine off) with the model one.
 
 use crate::config::VehicleParams;
 use crate::env::Atmo;
 
-/// Guadagno del filtro di calibrazione per aggiornamento.
+/// Gain of the calibration filter per update.
 const CAL_GAIN: f64 = 0.05;
-/// Sotto questa decelerazione di modello (m/s^2) la misura non informa.
+/// Below this model deceleration (m/s^2) the measurement is not informative.
 const CAL_MIN_ACCEL: f64 = 0.5;
-/// Limiti del rapporto misura/modello accettato.
+/// Limits of the accepted measurement/model ratio.
 const CAL_RATIO_MIN: f64 = 0.7;
 const CAL_RATIO_MAX: f64 = 1.3;
 
-/// Stima in volo del fattore di correzione della resistenza.
+/// In-flight estimate of the drag correction factor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DragCalibrator {
     pub k_cal: f64,
@@ -28,16 +28,16 @@ impl Default for DragCalibrator {
 }
 
 impl DragCalibrator {
-    /// Calibratore neutro (`k_cal = 1`).
+    /// Neutral calibrator (`k_cal = 1`).
     pub fn new() -> Self {
         DragCalibrator { k_cal: 1.0 }
     }
 
-    /// Aggiorna con la forza specifica assiale misurata `f_meas_axial` (m/s^2,
-    /// conta il modulo) e la decelerazione di resistenza del modello con
-    /// `k_cal = 1`. Se il modello supera 0.5 m/s^2:
+    /// Updates with the measured axial specific force `f_meas_axial` (m/s^2,
+    /// the magnitude counts) and the model drag deceleration with
+    /// `k_cal = 1`. If the model exceeds 0.5 m/s^2:
     /// `k_cal += 0.05·(clamp(|f_meas|/drag_model, 0.7, 1.3) − k_cal)`.
-    /// Valori non finiti vengono ignorati.
+    /// Non-finite values are ignored.
     pub fn update(&mut self, f_meas_axial: f64, drag_model_accel: f64) {
         if !drag_model_accel.is_finite() || drag_model_accel <= CAL_MIN_ACCEL {
             return;
@@ -51,8 +51,8 @@ impl DragCalibrator {
     }
 }
 
-/// Decelerazione di resistenza (modulo, m/s^2) alla velocita' aria `speed`
-/// (conta il modulo) con massa `mass`: `k_cal·ca0(M)·½ρv²·S/m`.
+/// Drag deceleration (magnitude, m/s^2) at air speed `speed`
+/// (the magnitude counts) with mass `mass`: `k_cal·ca0(M)·½ρv²·S/m`.
 pub fn drag_accel(p: &VehicleParams, atmo: &Atmo, speed: f64, mass: f64, k_cal: f64) -> f64 {
     let v = libm::fabs(speed);
     let mach = v / atmo.speed_of_sound;

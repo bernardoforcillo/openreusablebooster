@@ -1,37 +1,37 @@
-//! Canale verticale.
+//! Vertical channel.
 //!
-//! Guida polinomiale: un profilo a decelerazione costante (fase A) porta il
-//! veicolo da quota `h` e velocita' di discesa `v_d` al cancello `H_T2` con
-//! velocita' `v_gate()`; sotto il cancello (fase B) si insegue il riferimento
-//! `v_ref(h) = sqrt(V_TD² + 2·A_TERM·h)`, che arriva al suolo a `V_TD`.
+//! Polynomial guidance: a constant-deceleration profile (phase A) brings the
+//! vehicle from altitude `h` and descent speed `v_d` to the gate `H_T2` with
+//! speed `v_gate()`; below the gate (phase B) the reference is tracked
+//! `v_ref(h) = sqrt(V_TD² + 2·A_TERM·h)`, which reaches the ground at `V_TD`.
 //!
-//! Convenzioni: `h` quota sopra il pad, `v_d` velocita' di discesa (positiva
-//! verso il basso), accelerazioni verticali positive verso l'alto.
+//! Conventions: `h` altitude above the pad, `v_d` descent speed (positive
+//! downwards), vertical accelerations positive upwards.
 
 use crate::config::VehicleParams;
 
-/// Velocita' di discesa al contatto, m/s.
+/// Descent speed at touchdown, m/s.
 pub const V_TD: f64 = 1.0;
-/// Decelerazione nominale della fase terminale, m/s^2.
+/// Nominal deceleration of the terminal phase, m/s^2.
 pub const A_TERM: f64 = 6.0;
-/// Quota del cancello tra fase A e fase B, m.
+/// Altitude of the gate between phase A and phase B, m.
 pub const H_T2: f64 = 60.0;
-/// Guadagno dell'inseguimento della velocita' in fase B, 1/s.
+/// Gain of the speed tracking in phase B, 1/s.
 pub const K_TERM: f64 = 1.5;
 
-/// Quadrato della velocita' al cancello, calcolato esatto.
+/// Square of the speed at the gate, computed exactly.
 const V_GATE_SQ: f64 = V_TD * V_TD + 2.0 * A_TERM * H_T2;
 
-/// Velocita' di discesa al cancello `H_T2`: `sqrt(V_TD² + 2·A_TERM·H_T2)`.
+/// Descent speed at the gate `H_T2`: `sqrt(V_TD² + 2·A_TERM·H_T2)`.
 pub fn v_gate() -> f64 {
     libm::sqrt(V_GATE_SQ)
 }
 
-/// Decelerazione verticale richiesta (verso l'alto, gravita' esclusa), m/s^2.
+/// Required vertical deceleration (upwards, gravity excluded), m/s^2.
 ///
-/// - Fase A (`h > H_T2`): decelerazione costante che porta `v_d` a
-///   `v_gate()` al cancello, `(v_d² − v_gate²)/(2·max(h − H_T2, 0.5))`.
-/// - Fase B: `A_TERM + K_TERM·(v_d − sqrt(V_TD² + 2·A_TERM·max(h, 0)))`.
+/// - Phase A (`h > H_T2`): constant deceleration that brings `v_d` to
+///   `v_gate()` at the gate, `(v_d² − v_gate²)/(2·max(h − H_T2, 0.5))`.
+/// - Phase B: `A_TERM + K_TERM·(v_d − sqrt(V_TD² + 2·A_TERM·max(h, 0)))`.
 pub fn vertical_accel(h: f64, v_d: f64) -> f64 {
     if h > H_T2 {
         (v_d * v_d - V_GATE_SQ) / (2.0 * (h - H_T2).max(0.5))
@@ -41,11 +41,11 @@ pub fn vertical_accel(h: f64, v_d: f64) -> f64 {
     }
 }
 
-/// Manetta che produce la forza specifica verticale `f_up` (m/s^2, gravita'
-/// compresa) con la spinta inclinata di `acos(cos_tilt)`:
+/// Throttle that produces the vertical specific force `f_up` (m/s^2, gravity
+/// included) with the thrust tilted by `acos(cos_tilt)`:
 /// `clamp((mass·f_up/max(cos_tilt, 0.7) + p_amb·A_e)/T_vac, min, max)`.
-/// Il pavimento 0.7 su `cos_tilt` evita di inseguire la componente verticale
-/// con inclinazioni grandi.
+/// The 0.7 floor on `cos_tilt` avoids chasing the vertical component
+/// with large tilts.
 pub fn throttle_for(p: &VehicleParams, mass: f64, f_up: f64, cos_tilt: f64, p_amb: f64) -> f64 {
     let thrust = mass * f_up / cos_tilt.max(0.7) + p_amb * p.exit_area;
     p.limit_throttle(thrust / p.thrust_vac)

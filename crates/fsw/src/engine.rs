@@ -1,24 +1,24 @@
-//! Modello a bordo della risposta del motore al comando.
+//! On-board model of the engine response to the command.
 
 use crate::config::VehicleParams;
 
-/// Stima della manetta reale dal comando, con la stessa semantica del
-/// `ThrottleActuator` del simulatore:
+/// Estimate of the actual throttle from the command, with the same semantics as
+/// the simulator's `ThrottleActuator`:
 ///
-/// - accensione: con `engine_on` e manetta > 0 il motore resta spento per
-///   `ignition_delay_s`, poi si accende alla manetta minima;
-/// - acceso: primo ordine verso il comando, passo esatto `1 − exp(−dt/τ)`
-///   (`τ <= 0` = istantaneo);
-/// - spegnimento (`engine_on = false`, manetta <= 0 o NaN): immediato; una
-///   nuova accensione ripaga il ritardo.
+/// - ignition: with `engine_on` and throttle > 0 the engine stays off for
+///   `ignition_delay_s`, then ignites at the minimum throttle;
+/// - on: first order towards the command, exact step `1 − exp(−dt/τ)`
+///   (`τ <= 0` = instantaneous);
+/// - shutdown (`engine_on = false`, throttle <= 0 or NaN): immediate; a new
+///   ignition pays the delay again.
 ///
-/// Serve al FSW per stimare la manetta reale, quindi massa e spinta attesa.
+/// Lets the FSW estimate the actual throttle, hence the expected mass and thrust.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThrottleModel {
     tau: f64,
     ignition_delay: f64,
     start_level: f64,
-    /// Tempo trascorso dal comando d'accensione, s.
+    /// Time elapsed since the ignition command, s.
     on_time: f64,
     lit: bool,
     level: f64,
@@ -36,12 +36,12 @@ impl ThrottleModel {
         }
     }
 
-    /// Manetta reale stimata (0 = spento).
+    /// Estimated actual throttle (0 = off).
     pub fn level(&self) -> f64 {
         self.level
     }
 
-    /// Avanza di `dt` secondi con il comando e restituisce la manetta reale.
+    /// Advances by `dt` seconds with the command and returns the actual throttle.
     pub fn update(&mut self, engine_on: bool, throttle: f64, dt: f64) -> f64 {
         let dt = dt.max(0.0);
         if !engine_on || throttle.is_nan() || throttle <= 0.0 {
@@ -53,7 +53,7 @@ impl ThrottleModel {
         let cmd = throttle.min(1.0);
         self.on_time += dt;
         if !self.lit {
-            // Tolleranza contro gli arrotondamenti della somma di dt.
+            // Tolerance against the rounding of the sum of dt.
             if self.on_time + 1e-9 < self.ignition_delay {
                 return 0.0;
             }
@@ -85,7 +85,7 @@ mod tests {
         let dt = 0.01;
         let mut t = ThrottleModel::new(&v);
         for i in 1..=19 {
-            assert_eq!(t.update(true, 0.8, dt), 0.0, "passo {i}");
+            assert_eq!(t.update(true, 0.8, dt), 0.0, "step {i}");
         }
         assert!(t.update(true, 0.8, dt) >= 0.4);
         for _ in 0..100 {

@@ -1,73 +1,73 @@
-//! Parametri d'avvio del FSW: il veicolo che conosce, il pad e lo stato di
-//! consegna della navigazione.
+//! FSW boot parameters: the vehicle it knows about, the pad and the navigation
+//! handover state.
 //!
-//! Le formule di massa e motore ripetono `MassModel::properties` e
-//! `LinearEngine` del simulatore: il FSW non puo' dipendere da `sim-models`, e
-//! il Task 5 confronta i due lati numericamente.
+//! The mass and engine formulas repeat `MassModel::properties` and
+//! `LinearEngine` of the simulator: the FSW cannot depend on `sim-models`, and
+//! Task 5 compares the two sides numerically.
 
 use crate::env::G0;
 use core::f64::consts::{FRAC_PI_2, PI};
 use core::fmt;
 
-/// Punti massimi della tabella `ca0(Mach)`.
+/// Maximum number of points of the `ca0(Mach)` table.
 pub const MAX_AERO_POINTS: usize = 16;
 
-/// Dati del veicolo noti a bordo. Unita' SI, angoli in radianti; asse corpo +x
-/// verso la punta, x = 0 all'ugello.
+/// Vehicle data known on board. SI units, angles in radians; body axis +x
+/// towards the nose, x = 0 at the nozzle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VehicleParams {
-    /// Massa a secco, kg.
+    /// Dry mass, kg.
     pub dry_mass: f64,
-    /// Baricentro a secco dall'ugello, m.
+    /// Dry center of gravity from the nozzle, m.
     pub dry_cg_x: f64,
-    /// Momento d'inerzia trasversale (yy) a secco attorno al cg a secco, kg m^2.
+    /// Dry transverse (yy) moment of inertia about the dry CG, kg m^2.
     pub dry_inertia_t: f64,
-    /// Raggio interno del serbatoio, m.
+    /// Inner radius of the tank, m.
     pub tank_radius: f64,
-    /// Fondo del serbatoio dall'ugello, m.
+    /// Tank bottom from the nozzle, m.
     pub tank_bottom_x: f64,
-    /// Densita' media del propellente, kg/m^3.
+    /// Mean propellant density, kg/m^3.
     pub prop_density: f64,
-    /// Spinta nel vuoto alla manetta 1, N.
+    /// Vacuum thrust at throttle 1, N.
     pub thrust_vac: f64,
-    /// Impulso specifico nel vuoto, s.
+    /// Vacuum specific impulse, s.
     pub isp_vac: f64,
-    /// Area di uscita dell'ugello, m^2.
+    /// Nozzle exit area, m^2.
     pub exit_area: f64,
     pub min_throttle: f64,
     pub max_throttle: f64,
-    /// Ritardo tra il comando d'accensione e la spinta, s.
+    /// Delay between the ignition command and the thrust, s.
     pub ignition_delay_s: f64,
-    /// Costante di tempo del primo ordine della manetta, s.
+    /// First-order time constant of the throttle, s.
     pub throttle_tau_s: f64,
-    /// Escursione massima del gimbal per asse, rad.
+    /// Maximum gimbal deflection per axis, rad.
     pub gimbal_max_rad: f64,
-    /// Velocita' massima del gimbal, rad/s.
+    /// Maximum gimbal rate, rad/s.
     pub gimbal_rate_rad_s: f64,
-    /// Area di riferimento aerodinamica, m^2.
+    /// Aerodynamic reference area, m^2.
     pub ref_area: f64,
-    /// Nodi Mach della tabella `ca0` (crescenti); validi i primi `ca0_len`.
+    /// Mach nodes of the `ca0` table (increasing); the first `ca0_len` are valid.
     pub ca0_mach: [f64; MAX_AERO_POINTS],
-    /// Coefficiente assiale a incidenza nulla (modulo) ai nodi `ca0_mach`.
+    /// Axial coefficient at zero incidence (magnitude) at the `ca0_mach` nodes.
     pub ca0: [f64; MAX_AERO_POINTS],
     pub ca0_len: usize,
 }
 
-/// Massa, baricentro e inerzia trasversale con un dato propellente.
+/// Mass, center of gravity and transverse inertia with a given propellant load.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MassProps {
     /// kg.
     pub mass: f64,
-    /// Baricentro combinato dall'ugello, m.
+    /// Combined center of gravity from the nozzle, m.
     pub cg_x: f64,
-    /// Inerzia trasversale (yy) attorno al cg combinato, kg m^2.
+    /// Transverse (yy) inertia about the combined CG, kg m^2.
     pub inertia_t: f64,
 }
 
 impl VehicleParams {
-    /// Massa, baricentro e inerzia trasversale con `prop_mass` kg di
-    /// propellente: cilindro pieno sul fondo del serbatoio, piu' il teorema
-    /// degli assi paralleli (come `MassModel::properties`).
+    /// Mass, center of gravity and transverse inertia with `prop_mass` kg of
+    /// propellant: solid cylinder on the tank bottom, plus the parallel-axis
+    /// theorem (as in `MassModel::properties`).
     pub fn mass_props(&self, prop_mass: f64) -> MassProps {
         let mp = prop_mass.max(0.0);
         if mp == 0.0 {
@@ -93,8 +93,8 @@ impl VehicleParams {
         }
     }
 
-    /// `ca0(Mach)` per interpolazione lineare, saturata ai nodi estremi (NaN
-    /// vale il primo nodo; tabella vuota vale 0).
+    /// `ca0(Mach)` by linear interpolation, saturated at the end nodes (NaN
+    /// gives the first node; an empty table gives 0).
     pub fn ca0_at(&self, mach: f64) -> f64 {
         let n = self.ca0_len.min(MAX_AERO_POINTS);
         if n == 0 {
@@ -117,10 +117,10 @@ impl VehicleParams {
         ys[n - 1]
     }
 
-    /// Spinta con la manetta reale `throttle` e la pressione ambiente `p_amb`
-    /// (Pa), come `LinearEngine`: manetta <= 0 (o NaN) vale motore spento,
-    /// altrimenti la manetta e' limitata a `[min, max]` e la spinta non e' mai
-    /// negativa.
+    /// Thrust with the actual throttle `throttle` and the ambient pressure `p_amb`
+    /// (Pa), as in `LinearEngine`: throttle <= 0 (or NaN) means engine off,
+    /// otherwise the throttle is limited to `[min, max]` and the thrust is never
+    /// negative.
     pub fn thrust(&self, throttle: f64, p_amb: f64) -> f64 {
         if throttle.is_nan() || throttle <= 0.0 {
             return 0.0;
@@ -129,7 +129,7 @@ impl VehicleParams {
         (thr * self.thrust_vac - p_amb * self.exit_area).max(0.0)
     }
 
-    /// Portata di propellente (positiva) con la manetta reale `throttle`, kg/s.
+    /// Propellant flow rate (positive) with the actual throttle `throttle`, kg/s.
     pub fn mdot(&self, throttle: f64) -> f64 {
         if throttle.is_nan() || throttle <= 0.0 {
             return 0.0;
@@ -239,9 +239,9 @@ fn non_negative(field: &'static str, v: f64) -> Result<(), ConfigError> {
     }
 }
 
-/// Veicolo di `vehicles/booster.toml`, copiato come letterali per i test
-/// in-file del crate. `ca0` e' il modulo della colonna aoa = 180° della
-/// tabella `ca`.
+/// Vehicle of `vehicles/booster.toml`, copied as literals for the in-file
+/// tests of the crate. `ca0` is the magnitude of the aoa = 180° column of the
+/// `ca` table.
 #[cfg(test)]
 pub(crate) fn booster() -> VehicleParams {
     let mut ca0_mach = [0.0; MAX_AERO_POINTS];
@@ -275,24 +275,24 @@ pub(crate) fn booster() -> VehicleParams {
     }
 }
 
-/// Legge di guida laterale.
+/// Lateral guidance law.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LateralLaw {
-    /// Cascata posizione -> velocita' (legge del verdetto M1).
+    /// Position -> velocity cascade (the M1 verdict law).
     Cascade,
-    /// ZEM/ZEV, per confronto.
+    /// ZEM/ZEV, for comparison.
     ZemZev,
 }
 
-/// Configurazione d'avvio del FSW, caricata prima del volo.
+/// FSW boot configuration, loaded before flight.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FswConfig {
     pub vehicle: VehicleParams,
-    /// Latitudine (sferica) del pad, rad.
+    /// Latitude (spherical) of the pad, rad.
     pub pad_lat_rad: f64,
-    /// Longitudine del pad, rad.
+    /// Longitude of the pad, rad.
     pub pad_lon_rad: f64,
-    /// Stato di consegna della navigazione.
+    /// Navigation handover state.
     pub init: msgs::NavInit,
     pub lateral: LateralLaw,
 }
@@ -498,11 +498,11 @@ mod tests {
         assert_eq!(v.thrust(0.0, 0.0), 0.0);
         assert_eq!(v.thrust(f64::NAN, 0.0), 0.0);
         assert_eq!(v.mdot(-1.0), 0.0);
-        // Manetta limitata al minimo e contropressione al livello del mare.
+        // Throttle limited to the minimum and back-pressure at sea level.
         assert_eq!(v.thrust(0.1, 101325.0), v.thrust(0.4, 101325.0));
         assert!((v.thrust(1.0, 101325.0) - (914e3 - 101325.0 * 0.68)).abs() < 1e-6);
         assert!((v.mdot(1.0) - 914e3 / (311.0 * G0)).abs() < 1e-9);
-        // Mai negativa.
+        // Never negative.
         assert_eq!(v.thrust(0.4, 1e7), 0.0);
     }
 }

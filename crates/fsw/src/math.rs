@@ -1,12 +1,12 @@
-//! Algebra lineare minima in `f64`: vettori, matrici 3×3 e quaternioni.
+//! Minimal linear algebra in `f64`: vectors, 3×3 matrices and quaternions.
 //!
-//! Convenzioni: `Mat3` e' memorizzata per righe (`m[riga][colonna]`); i
-//! quaternioni sono di Hamilton, `[w, x, y, z]`, e `q.rotate(v) = q ⊗ v ⊗ q*`.
-//! Un quaternione `q_ab` porta un vettore dal frame `b` al frame `a`.
+//! Conventions: `Mat3` is stored by rows (`m[row][column]`);
+//! quaternions are Hamilton, `[w, x, y, z]`, and `q.rotate(v) = q ⊗ v ⊗ q*`.
+//! A quaternion `q_ab` takes a vector from frame `b` to frame `a`.
 
 use core::ops::{Add, Mul, Neg, Sub};
 
-/// Vettore a tre componenti.
+/// Three-component vector.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Vec3 {
     pub x: f64,
@@ -53,7 +53,7 @@ impl Vec3 {
         Vec3::new(self.x * k, self.y * k, self.z * k)
     }
 
-    /// Versore; il vettore nullo resta nullo.
+    /// Unit vector; the null vector stays null.
     pub fn normalized(self) -> Vec3 {
         let n = self.norm();
         if n > 0.0 {
@@ -92,7 +92,7 @@ impl Mul<f64> for Vec3 {
     }
 }
 
-/// Matrice 3×3 per righe.
+/// 3×3 matrix, row-major.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mat3 {
     pub m: [[f64; 3]; 3],
@@ -103,7 +103,7 @@ impl Mat3 {
         m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
     };
 
-    /// Matrice con le colonne date.
+    /// Matrix with the given columns.
     pub const fn from_cols(a: Vec3, b: Vec3, c: Vec3) -> Mat3 {
         Mat3 {
             m: [[a.x, b.x, c.x], [a.y, b.y, c.y], [a.z, b.z, c.z]],
@@ -130,7 +130,7 @@ impl Mat3 {
         )
     }
 
-    /// Prodotto `self · o`.
+    /// Product `self · o`.
     pub fn mul(&self, o: &Mat3) -> Mat3 {
         let mut r = [[0.0; 3]; 3];
         for (i, row) in r.iter_mut().enumerate() {
@@ -141,7 +141,7 @@ impl Mat3 {
         Mat3 { m: r }
     }
 
-    /// Matrice antisimmetrica: `skew(a).mul_vec(b) == a.cross(b)`.
+    /// Skew-symmetric matrix: `skew(a).mul_vec(b) == a.cross(b)`.
     pub const fn skew(a: Vec3) -> Mat3 {
         Mat3 {
             m: [[0.0, -a.z, a.y], [a.z, 0.0, -a.x], [-a.y, a.x, 0.0]],
@@ -149,7 +149,7 @@ impl Mat3 {
     }
 }
 
-/// Quaternione di Hamilton `w + xi + yj + zk`.
+/// Hamilton quaternion `w + xi + yj + zk`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quat {
     pub w: f64,
@@ -166,7 +166,7 @@ impl Quat {
         z: 0.0,
     };
 
-    /// Da `[w, x, y, z]`.
+    /// From `[w, x, y, z]`.
     pub const fn from_array(a: [f64; 4]) -> Quat {
         Quat {
             w: a[0],
@@ -176,12 +176,12 @@ impl Quat {
         }
     }
 
-    /// In `[w, x, y, z]`.
+    /// To `[w, x, y, z]`.
     pub const fn to_array(self) -> [f64; 4] {
         [self.w, self.x, self.y, self.z]
     }
 
-    /// Prodotto di Hamilton `self ⊗ o`.
+    /// Hamilton product `self ⊗ o`.
     pub fn mul(&self, o: &Quat) -> Quat {
         let (a, b) = (self, o);
         Quat {
@@ -192,7 +192,7 @@ impl Quat {
         }
     }
 
-    /// Coniugato (l'inverso per un quaternione unitario).
+    /// Conjugate (the inverse for a unit quaternion).
     pub fn conj(&self) -> Quat {
         Quat {
             w: self.w,
@@ -202,15 +202,15 @@ impl Quat {
         }
     }
 
-    /// Ruota `v`: `q ⊗ v ⊗ q*` (q unitario).
+    /// Rotates `v`: `q ⊗ v ⊗ q*` (q unit).
     pub fn rotate(&self, v: Vec3) -> Vec3 {
-        // v' = v + 2w (u × v) + 2 u × (u × v), con u = (x, y, z).
+        // v' = v + 2w (u × v) + 2 u × (u × v), with u = (x, y, z).
         let u = Vec3::new(self.x, self.y, self.z);
         let t = u.cross(v).scale(2.0);
         v + t.scale(self.w) + u.cross(t)
     }
 
-    /// Matrice di rotazione equivalente: `to_mat().mul_vec(v) == rotate(v)`.
+    /// Equivalent rotation matrix: `to_mat().mul_vec(v) == rotate(v)`.
     pub fn to_mat(&self) -> Mat3 {
         let (w, x, y, z) = (self.w, self.x, self.y, self.z);
         Mat3 {
@@ -234,8 +234,8 @@ impl Quat {
         }
     }
 
-    /// Da una matrice di rotazione, con il metodo di Shepperd: si parte dalla
-    /// componente piu' grande per evitare la divisione per un numero piccolo.
+    /// From a rotation matrix, with Shepperd's method: start from the
+    /// largest component to avoid dividing by a small number.
     pub fn from_mat(r: &Mat3) -> Quat {
         let m = &r.m;
         let tr = m[0][0] + m[1][1] + m[2][2];
@@ -275,8 +275,8 @@ impl Quat {
         q.normalized()
     }
 
-    /// Mappa esponenziale: rotazione di `|v|` radianti attorno a `v`. Il
-    /// vettore nullo da' esattamente `IDENTITY`.
+    /// Exponential map: rotation of `|v|` radians about `v`. The
+    /// null vector gives exactly `IDENTITY`.
     pub fn from_rotvec(v: Vec3) -> Quat {
         let a = v.norm();
         if a == 0.0 {
@@ -291,7 +291,7 @@ impl Quat {
         }
     }
 
-    /// Quaternione unitario; il quaternione nullo (o non finito) diventa
+    /// Unit quaternion; the null quaternion (or non-finite) becomes
     /// `IDENTITY`.
     pub fn normalized(&self) -> Quat {
         let n = libm::sqrt(self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z);

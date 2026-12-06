@@ -1,43 +1,43 @@
-//! Canale laterale e direzione della spinta.
+//! Lateral channel and thrust direction.
 //!
-//! Le leggi danno un'accelerazione orizzontale (E, N) richiesta dalla
-//! posizione `r_h` e dalla velocita' `v_h` orizzontali rispetto al pad;
-//! `thrust_direction` la converte nel versore della spinta, limitando
-//! l'inclinazione con la pressione dinamica, la spinta disponibile e la
-//! quota.
+//! The laws give a required horizontal acceleration (E, N) from the
+//! horizontal position `r_h` and velocity `v_h` relative to the pad;
+//! `thrust_direction` converts it into the thrust unit vector, limiting
+//! the tilt with the dynamic pressure, the available thrust and the
+//! altitude.
 
 use crate::guidance::vertical::{H_T2, V_TD, v_gate};
 use crate::math::Vec3;
 
-/// Inclinazione massima della spinta sopra `H_TERM_LAT`, gradi.
+/// Maximum thrust tilt above `H_TERM_LAT`, degrees.
 pub const THETA_MAX_DEG: f64 = 20.0;
-/// Inclinazione massima della spinta nella fase terminale, gradi.
+/// Maximum thrust tilt in the terminal phase, degrees.
 pub const THETA_TERM_DEG: f64 = 5.0;
-/// Quota sotto cui il canale laterale e' in fase terminale, m.
+/// Altitude below which the lateral channel is in the terminal phase, m.
 pub const H_TERM_LAT: f64 = 40.0;
 
-/// Velocita' orizzontale massima comandata dalla cascata, m/s.
+/// Maximum horizontal velocity commanded by the cascade, m/s.
 const CASCADE_V_MAX: f64 = 25.0;
-/// Decelerazione orizzontale di progetto per l'avvicinamento, m/s^2.
+/// Design horizontal deceleration for the approach, m/s^2.
 const CASCADE_A_APPROACH: f64 = 3.0;
 const CASCADE_K_POS: f64 = 0.3;
 const CASCADE_K_VEL: f64 = 0.8;
 const CASCADE_TERM_K_POS: f64 = 0.1;
-/// Denominatore minimo di `t_go` (m/s): tiene finito il tempo residuo
-/// quando il veicolo risale.
+/// Minimum denominator of `t_go` (m/s): keeps the time to go finite
+/// when the vehicle climbs.
 const T_GO_MIN_SPEED: f64 = 0.1;
 
-/// Legge di guida laterale.
+/// Lateral guidance law.
 pub trait LateralGuidance {
-    /// Accelerazione orizzontale richiesta (E, N), m/s^2.
+    /// Required horizontal acceleration (E, N), m/s^2.
     fn accel(&self, r_h: [f64; 2], v_h: [f64; 2], h: f64, v_d: f64) -> [f64; 2];
 }
 
-/// Cascata posizione -> velocita' (legge del verdetto M1).
+/// Position -> velocity cascade (the M1 verdict law).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CascadeLateral;
 
-/// ZEM/ZEV con bersaglio a velocita' nulla, per confronto.
+/// ZEM/ZEV with a zero-velocity target, for comparison.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ZemZevLateral;
 
@@ -48,7 +48,7 @@ fn norm2(a: [f64; 2]) -> f64 {
 impl LateralGuidance for CascadeLateral {
     /// - `h > H_TERM_LAT`: `v_max = min(25, sqrt(2·3·|r_h|), 0.1·(h−40) + 1)`,
     ///   `v_cmd = sat(−0.3·r_h, v_max)`, `a_h = 0.8·(v_cmd − v_h)`;
-    /// - altrimenti `a_h = −0.8·v_h − 0.1·r_h`.
+    /// - otherwise `a_h = −0.8·v_h − 0.1·r_h`.
     fn accel(&self, r_h: [f64; 2], v_h: [f64; 2], h: f64, _v_d: f64) -> [f64; 2] {
         if h > H_TERM_LAT {
             let v_max = CASCADE_V_MAX
@@ -82,13 +82,13 @@ impl LateralGuidance for ZemZevLateral {
     }
 }
 
-/// Tempo residuo al contatto secondo il profilo verticale, s (minimo 1 s).
+/// Time to touchdown according to the vertical profile, s (minimum 1 s).
 ///
-/// - Fase A (`h > H_T2`): `2(h−H_T2)/(v_d+v_gate) + 2·H_T2/(v_gate+V_TD)`;
-/// - fase B: `2h/(v_d+V_TD)`.
+/// - Phase A (`h > H_T2`): `2(h−H_T2)/(v_d+v_gate) + 2·H_T2/(v_gate+V_TD)`;
+/// - phase B: `2h/(v_d+V_TD)`.
 ///
-/// I denominatori non scendono sotto 0.1 m/s, cosi' il valore resta finito
-/// anche se il veicolo risale.
+/// The denominators do not drop below 0.1 m/s, so the value stays finite
+/// even if the vehicle climbs.
 pub fn t_go(h: f64, v_d: f64) -> f64 {
     let vg = v_gate();
     let t = if h > H_T2 {
@@ -99,19 +99,19 @@ pub fn t_go(h: f64, v_d: f64) -> f64 {
     if t.is_nan() { 1.0 } else { t.max(1.0) }
 }
 
-/// Versore desiderato della spinta in ENU (componenti E, N, U) per
-/// l'accelerazione orizzontale `a_h` e la forza specifica verticale `f_up`.
+/// Desired thrust unit vector in ENU (components E, N, U) for
+/// the horizontal acceleration `a_h` and the vertical specific force `f_up`.
 ///
 /// ```text
 /// eff = max(0, 1 − 2·q·S/T_max);  ramp = clamp((eff − 0.2)/0.4, 0, 1)
-/// θ_vert = acos(min(f_up/(0.95·T_max/m), 1));  θ_max = 20° (h > 40) o 5°
+/// θ_vert = acos(min(f_up/(0.95·T_max/m), 1));  θ_max = 20° (h > 40) or 5°
 /// θ_lim = min(θ_max·ramp, θ_vert);  tan θ = min(|a_h|/(f_up·max(eff, 0.2)), tan θ_lim)
 /// d = normalize(â_h·tan θ, 1)
 /// ```
 ///
-/// `eff` stima quanta parte della forza laterale resta alla spinta contro la
-/// forza normale aerodinamica; `θ_vert` lascia alla componente verticale la
-/// spinta che le serve.
+/// `eff` estimates how much of the lateral force remains to the thrust against the
+/// aerodynamic normal force; `θ_vert` leaves to the vertical component the
+/// thrust it needs.
 pub fn thrust_direction(
     a_h: [f64; 2],
     f_up: f64,
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn direction_small_request_is_proportional() {
-        // Richiesta piccola: tan θ = |a_h|/(f_up·eff), sotto i limiti.
+        // Small request: tan θ = |a_h|/(f_up·eff), below the limits.
         let d = thrust_direction([0.0, 0.3], 15.0, 0.0, 10.52, 873200.0, 27000.0, 500.0);
         assert!((libm::tan(tilt(d)) - 0.3 / 15.0).abs() < 1e-12);
         assert!(d.x == 0.0 && d.y > 0.0);

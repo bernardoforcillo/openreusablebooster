@@ -1,9 +1,9 @@
-//! Previsione 1-D della quota di stop.
+//! 1-D prediction of the stop altitude.
 //!
-//! Integra la discesa verticale a passi `DT_PRED` con spinta, resistenza,
-//! gravita' e consumo, finche' la velocita' di discesa scende a `V_TD`. La
-//! quota a cui succede (`h_stop`) decide l'accensione: si accende quando
-//! `h_stop` della previsione di progetto scende al margine voluto.
+//! Integrates the vertical descent in `DT_PRED` steps with thrust, drag,
+//! gravity and consumption, until the descent speed drops to `V_TD`. The
+//! altitude at which this happens (`h_stop`) decides the ignition: ignition occurs when
+//! `h_stop` of the design prediction drops to the desired margin.
 
 use crate::config::VehicleParams;
 use crate::engine::ThrottleModel;
@@ -12,58 +12,58 @@ use crate::guidance::drag::drag_accel;
 use crate::guidance::vertical::V_TD;
 use crate::math::Vec3;
 
-/// Manetta di progetto della previsione d'accensione.
+/// Design throttle of the ignition prediction.
 pub const THROTTLE_DESIGN: f64 = 0.8;
-/// Margine di quota della previsione d'accensione, m.
+/// Altitude margin of the ignition prediction, m.
 pub const H_IGN: f64 = 10.0;
-/// Passo d'integrazione del predittore, s.
+/// Integration step of the predictor, s.
 pub const DT_PRED: f64 = 0.05;
 
-/// Quota sotto cui la previsione si ferma (schianto certo), m.
+/// Altitude below which the prediction stops (certain crash), m.
 const H_FLOOR: f64 = -200.0;
-/// Orizzonte massimo della previsione, s.
+/// Maximum horizon of the prediction, s.
 const T_MAX: f64 = 60.0;
 
-/// Esito della previsione.
+/// Outcome of the prediction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StopPrediction {
-    /// Quota a cui la velocita' di discesa arriva a `V_TD` (oppure quota
-    /// finale se la previsione si ferma prima: sotto -200 m o a 60 s), m.
+    /// Altitude at which the descent speed reaches `V_TD` (or the final
+    /// altitude if the prediction stops earlier: below -200 m or at 60 s), m.
     pub h_stop: f64,
-    /// Propellente consumato, kg.
+    /// Propellant consumed, kg.
     pub prop_used: f64,
-    /// `false` se il propellente si esaurisce prima dello stop.
+    /// `false` if the propellant runs out before the stop.
     pub prop_ok: bool,
-    /// Durata prevista dall'inizio della previsione allo stop, s.
+    /// Predicted duration from the start of the prediction to the stop, s.
     pub t_burn: f64,
 }
 
-/// Gravita' radiale (modulo) alla quota `h`, da `gravity_ecef` su un punto
-/// equatoriale: il predittore 1-D non conosce la latitudine.
+/// Radial gravity (magnitude) at altitude `h`, from `gravity_ecef` at an
+/// equatorial point: the 1-D predictor does not know the latitude.
 fn radial_gravity(h: f64) -> f64 {
     -gravity_ecef(Vec3::new(RE + h, 0.0, 0.0)).x
 }
 
-/// Accelerazione verso il basso (m/s^2) con quota `h`, velocita' di discesa
-/// `v_d`, massa `m` e spinta `thrust` (N).
+/// Downward acceleration (m/s^2) with altitude `h`, descent speed
+/// `v_d`, mass `m` and thrust `thrust` (N).
 fn down_accel(p: &VehicleParams, h: f64, v_d: f64, m: f64, thrust: f64, k_cal: f64) -> f64 {
     let atmo = atmosphere(h);
-    // La resistenza si oppone al moto: verso l'alto quando si scende.
+    // Drag opposes the motion: upwards when descending.
     let drag = drag_accel(p, &atmo, v_d, m, k_cal) * v_d.signum();
     radial_gravity(h) - thrust / m - drag
 }
 
-/// Prevede la quota di stop partendo da quota `h`, velocita' di discesa
-/// `v_d`, massa `mass` e propellente `prop`, con la manetta comandata
-/// `throttle` e il fattore di resistenza `k_cal`.
+/// Predicts the stop altitude starting from altitude `h`, descent speed
+/// `v_d`, mass `mass` and propellant `prop`, with the commanded throttle
+/// `throttle` and the drag factor `k_cal`.
 ///
-/// Con `from_ignition` la manetta reale segue `ThrottleModel` (ritardo
-/// d'accensione, poi primo ordine da `min_throttle` verso `throttle`);
-/// altrimenti e' costante. A propellente esaurito `prop_ok = false` e la
-/// spinta vale 0 da li' in poi. Integrazione a punto medio, manetta
-/// costante nel passo; l'ultimo passo e' interpolato sull'istante in cui
-/// `v_d` raggiunge `V_TD`.
-#[allow(clippy::too_many_arguments)] // Firma fissata dal piano (Task 7).
+/// With `from_ignition` the actual throttle follows `ThrottleModel` (ignition
+/// delay, then first order from `min_throttle` towards `throttle`);
+/// otherwise it is constant. With the propellant exhausted `prop_ok = false` and the
+/// thrust is 0 from then on. Midpoint integration, throttle
+/// constant within the step; the last step is interpolated to the instant at which
+/// `v_d` reaches `V_TD`.
+#[allow(clippy::too_many_arguments)] // Signature fixed by the plan (Task 7).
 pub fn predict_stop(
     p: &VehicleParams,
     h: f64,
@@ -80,7 +80,7 @@ pub fn predict_stop(
     let mut prop_ok = true;
     let dt = DT_PRED;
     while v > V_TD && h >= H_FLOOR && t < T_MAX {
-        // Manetta reale nel passo: quella raggiunta all'inizio del passo.
+        // Actual throttle in the step: the one reached at the start of the step.
         let tau = if from_ignition {
             model.level()
         } else {
@@ -89,8 +89,8 @@ pub fn predict_stop(
         if from_ignition {
             model.update(true, throttle, dt);
         }
-        // Frazione del passo con spinta: 0 a serbatoio vuoto, parziale se
-        // il propellente finisce durante il passo.
+        // Fraction of the step with thrust: 0 with an empty tank, partial if
+        // the propellant runs out during the step.
         let full = p.mdot(tau) * dt;
         let frac = if full <= 0.0 {
             1.0
@@ -113,7 +113,7 @@ pub fn predict_stop(
         let h_new = h - dt * v_mid;
         let v_new = v + dt * a2;
         if v_new <= V_TD {
-            // Frazione del passo in cui v_d raggiunge V_TD.
+            // Fraction of the step in which v_d reaches V_TD.
             let s = ((v - V_TD) / (v - v_new)).clamp(0.0, 1.0);
             h += s * (h_new - h);
             t += s * dt;
@@ -134,9 +134,9 @@ pub fn predict_stop(
     }
 }
 
-/// Previsione su cui decide l'accensione (`h_stop_design`): manetta di
-/// progetto `THROTTLE_DESIGN` dall'accensione; se il propellente non basta,
-/// la stessa previsione a `max_throttle`.
+/// Prediction on which the ignition decides (`h_stop_design`): design throttle
+/// `THROTTLE_DESIGN` from ignition; if the propellant is not enough,
+/// the same prediction at `max_throttle`.
 pub fn ignition_prediction(
     p: &VehicleParams,
     h: f64,
@@ -160,8 +160,8 @@ mod tests {
     use crate::env::{RE, atmosphere, gravity_ecef};
     use crate::math::Vec3;
 
-    /// Integrazione di riferimento (Eulero semi-implicito, dt 1e-4) con le
-    /// stesse equazioni del predittore, manetta costante 1, k_cal 1.
+    /// Reference integration (semi-implicit Euler, dt 1e-4) with the
+    /// same equations as the predictor, constant throttle 1, k_cal 1.
     fn reference_h_stop(h0: f64, v0: f64, mass0: f64) -> f64 {
         let p = booster();
         let dt = 1e-4;
@@ -213,9 +213,9 @@ mod tests {
     #[test]
     fn ignition_prediction_falls_back_to_full_throttle() {
         let p = booster();
-        // Quota 2500 m invece dei 1500 m del brief: da 1500 m la previsione a
-        // manetta 0.8 non si ferma prima del pavimento di -200 m, quindi il
-        // suo `prop_used` e' troncato e non confrontabile.
+        // Altitude 2500 m instead of the 1500 m of the brief: from 1500 m the prediction at
+        // throttle 0.8 does not stop before the floor of -200 m, so
+        // its `prop_used` is truncated and not comparable.
         let (h, v, m) = (2500.0, 280.0, 27000.0);
         let s08 = predict_stop(&p, h, v, m, 10000.0, 0.8, 1.0, true);
         let s10 = predict_stop(&p, h, v, m, 10000.0, 1.0, 1.0, true);
