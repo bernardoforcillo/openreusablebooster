@@ -132,10 +132,17 @@ pub fn thrust_dir_body(gimbal: [f64; 2]) -> DVec3 {
     DVec3::new(cy * cp, sy * cp, -sp)
 }
 
-/// Nozzle position in the world: `BOOSTER_CG_X_M` behind the centre of
+/// Nozzle position in the world: `sample.cg_to_base` behind the centre of
 /// gravity along the body axis.
 pub fn nozzle_world(sample: &Sample) -> DVec3 {
-    sample.pos + sample.att * DVec3::new(-BOOSTER_CG_X_M, 0.0, 0.0)
+    sample.pos + sample.att * DVec3::new(-sample.cg_to_base, 0.0, 0.0)
+}
+
+/// World position of the booster mesh origin (`mesh::booster_mesh` is built
+/// with its base `BOOSTER_CG_X_M` behind the origin): shifted along the body
+/// axis so that the mesh base sits on the nozzle of `sample`.
+pub fn booster_origin_world(sample: &Sample) -> DVec3 {
+    sample.pos + sample.att * DVec3::new(BOOSTER_CG_X_M - sample.cg_to_base, 0.0, 0.0)
 }
 
 /// Model matrix of the plume cone (`mesh::plume_mesh`), relative to the
@@ -268,11 +275,11 @@ pub fn build_scene(
             unlit: false,
         },
     ];
-    if sample.pos.is_finite() && sample.att.is_finite() {
+    let origin = booster_origin_world(sample);
+    if origin.is_finite() && sample.att.is_finite() {
         draws.push(MeshDraw {
             mesh: MeshKind::Booster,
-            model: Mat4::from_translation(view.rel(sample.pos))
-                * Mat4::from_quat(sample.att.as_quat()),
+            model: Mat4::from_translation(view.rel(origin)) * Mat4::from_quat(sample.att.as_quat()),
             unlit: false,
         });
     }
@@ -461,6 +468,56 @@ mod tests {
             (down - Vec3::new(0.0, 0.0, -25.0)).length() < 1e-3,
             "{down}"
         );
+    }
+
+    /// Booster at ground contact: CG `cg_x` from the nozzle, tilted `tilt`
+    /// about the east axis, the base exactly at ground (v4 telemetry with
+    /// `altitude` the CG altitude and `base_altitude` 0).
+    fn at_contact(cg_x: f64, tilt: f64) -> Flight {
+        let q = DQuat::from_rotation_x(tilt) * DQuat::from_xyzw(-0.5, -0.5, -0.5, 0.5);
+        let cg_alt = cg_x * tilt.cos();
+        let mut synth = SynthFlight::descent(3);
+        synth
+            .version(Some("4"))
+            .place([2.0, -1.0, cg_alt])
+            .attitude([q.w, q.x, q.y, q.z])
+            .engine(true, 0.5, 4e5)
+            .set("base_altitude", Col::F64(vec![0.0; 3]));
+        synth.flight()
+    }
+
+    #[test]
+    fn nozzle_and_mesh_base_sit_on_ground_at_contact() {
+        for (cg_x, tilt_deg) in [(14.2, 0.0), (14.0, 4.0), (14.4, 20.0)] {
+            let f = at_contact(cg_x, f64::to_radians(tilt_deg));
+            let s = f.sample(0.1);
+            assert!((s.cg_to_base - cg_x).abs() < 1e-9, "{}", s.cg_to_base);
+            let nozzle = nozzle_world(&s);
+            assert!(nozzle.z.abs() < 0.01, "{tilt_deg} deg: nozzle at {nozzle}");
+
+            let view = camera_view(DVec3::new(0.0, -200.0, 50.0), s.pos, 1.5);
+            let frame = build_scene(&f, &s, view, &SceneOptions::default());
+            // The mesh base is `BOOSTER_CG_X_M` behind the mesh origin.
+            let booster = find(&frame, MeshKind::Booster).expect("booster");
+            let base = booster
+                .model
+                .transform_point3(Vec3::new(-BOOSTER_CG_X_M as f32, 0.0, 0.0));
+            let base_world = view.eye + base.as_dvec3();
+            assert!((base_world - nozzle).length() < 0.01, "{base_world}");
+            // The plume starts at the nozzle.
+            let plume = find(&frame, MeshKind::Plume).expect("plume");
+            let origin = view.eye + plume.model.transform_point3(Vec3::ZERO).as_dvec3();
+            assert!((origin - nozzle).length() < 0.01, "{origin}");
+        }
+    }
+
+    #[test]
+    fn nozzle_falls_back_to_reference_distance_without_base_altitude() {
+        let f = SynthFlight::descent(2).flight();
+        let s = f.sample(0.0);
+        assert_eq!(s.cg_to_base, BOOSTER_CG_X_M);
+        assert!((nozzle_world(&s) - (s.pos - DVec3::new(0.0, 0.0, 15.0))).length() < 1e-9);
+        assert_eq!(booster_origin_world(&s), s.pos);
     }
 
     #[test]

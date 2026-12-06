@@ -9,7 +9,7 @@
 //! l'infinito a 0 (`Depth32Float`, clear a 0, confronto `Greater`).
 
 use crate::flight::Flight;
-use crate::mesh::{BOOSTER_CG_X_M, BOOSTER_LENGTH_M};
+use crate::mesh::BOOSTER_LENGTH_M;
 use crate::sample::Sample;
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::f64::consts::PI;
@@ -116,10 +116,10 @@ impl Orbit {
     }
 }
 
-/// Centro geometrico del booster: la telemetria da' il baricentro, che sta
-/// a `BOOSTER_CG_X_M` dall'ugello lungo l'asse corpo +x.
+/// Geometric centre of the booster: the telemetry gives the CG, which is
+/// `sample.cg_to_base` from the nozzle along the body +x axis.
 pub fn booster_focus(sample: &Sample) -> DVec3 {
-    sample.pos + sample.att * DVec3::new(BOOSTER_LENGTH_M / 2.0 - BOOSTER_CG_X_M, 0.0, 0.0)
+    sample.pos + sample.att * DVec3::new(BOOSTER_LENGTH_M / 2.0 - sample.cg_to_base, 0.0, 0.0)
 }
 
 /// Closest the camera may get to its focus.
