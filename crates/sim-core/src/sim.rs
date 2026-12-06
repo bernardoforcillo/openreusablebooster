@@ -42,7 +42,7 @@ use crate::integrator::rk4_step;
 use crate::scenario::{Scenario, ScenarioError};
 use crate::state::RigidBodyState;
 use crate::telemetry::{Telemetry, TelemetryRow};
-use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs};
+use msgs::{CommandFrame, FlightComputer, FswStatus, NavEstimate, SensorFrame, TimeNs};
 use nalgebra::{Matrix3, Quaternion, Rotation3, Unit, UnitQuaternion, Vector3};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -212,16 +212,6 @@ pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u
         },
         invalid,
     )
-}
-
-fn mode_index(m: FswMode) -> u32 {
-    match m {
-        FswMode::Coast => 0,
-        FswMode::Ignition => 1,
-        FswMode::LandingBurn => 2,
-        FswMode::Touchdown => 3,
-        FswMode::Abort => 4,
-    }
 }
 
 /// Ogni quanti tick fisici scatta un evento a `rate` Hz.
@@ -626,7 +616,7 @@ impl Simulation {
             gimbal_pitch: ctx.cmd.gimbal_pitch_rad,
             gimbal_yaw: ctx.cmd.gimbal_yaw_rad,
             engine_on: ctx.cmd.engine_on,
-            mode: mode_index(ctx.status.mode),
+            mode: ctx.status.mode.code(),
             fault_code: u32::from(ctx.status.fault_code),
             invalid_cmd_count: ctx.invalid,
             altitude: s.pos_i.norm() - RE,

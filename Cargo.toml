@@ -32,12 +32,10 @@ parquet = { version = "60", default-features = false, features = ["arrow", "snap
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 
-# I test integrano corse da decine di secondi simulati a 1 kHz: con opt-level 0
-# una caduta da 5 km richiede ~1 minuto. opt-level 1 sui crate della fisica
-# non cambia i risultati (Rust non riordina le operazioni in virgola mobile) e
-# li porta a pochi secondi; le dipendenze restano a opt-level 0 (build rapida).
-[profile.dev.package.sim-core]
-opt-level = 1
-
-[profile.dev.package.sim-models]
-opt-level = 1
+# I test integrano corse da decine di secondi simulati a 1 kHz e i test a ciclo
+# chiuso del FSW: con opt-level 0 una caduta da 5 km richiede ~1 minuto.
+# opt-level 2 su tutto il workspace, dipendenze comprese, li porta a pochi
+# secondi; i risultati non cambiano perché Rust non riordina le operazioni in
+# virgola mobile.
+[profile.dev]
+opt-level = 2
