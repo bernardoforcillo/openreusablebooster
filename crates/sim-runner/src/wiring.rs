@@ -66,6 +66,10 @@ pub fn vehicle_params(v: &VehicleConfig) -> Result<VehicleParams, String> {
         ca0_mach,
         ca0,
         ca0_len: mach.len(),
+        // The simulator still ends the run at the nozzle exit plane; Task 6
+        // sets the [landing_gear] foot offset together with the contact
+        // physics.
+        foot_offset_m: 0.0,
     })
 }
 

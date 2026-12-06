@@ -12,27 +12,36 @@
 //! 4. drag every cycle, calibrated in flight only while coasting;
 //! 5. the design stop prediction that decides the ignition;
 //! 6. thrust detection from the measured axial specific force minus drag,
-//!    and the filtered measured / expected thrust ratio;
+//!    the filtered measured / expected thrust ratio and, in `LandingBurn`
+//!    only, the touchdown detector on the excess of the measured axial
+//!    specific force over drag plus expected thrust (`touchdown`);
 //! 7. the fault monitors (`fdir`), with the mode in force during the step;
-//! 8. the mode update with the latched fault code;
+//! 8. the mode update with the latched fault code and the contact flag; on
+//!    entering `Touchdown` the fault monitor is frozen (no new bit);
 //! 9. the command of the new mode (a mode change acts in the same cycle, so
-//!    a fault detected in a step already gets the safe command).
+//!    a fault detected in a step already gets the safe command), with the
+//!    landing gear command of the latched deploy logic (`gear`) in every
+//!    mode.
 //!
 //! Navigation and fault monitors keep running in every mode, Abort included.
 //! No allocation.
 //!
-//! Height reference: the vehicle lands on its base point (nozzle exit plane,
-//! body x = 0, where the landing gear touches the pad), `cg_x` behind the CG.
-//! Guidance, the ignition predictor, the mode transitions and the fault
-//! monitors use the base height `h = h_cg − cg_x(prop_est)·(x_b · up)`
+//! Height reference: the vehicle lands on its base point, the foot plane,
+//! `foot_offset_m` below the nozzle exit; the radar stays at the nozzle.
+//! The foot plane is `cg_x + foot_offset_m` behind the CG. Guidance, the
+//! ignition predictor, the gear deploy logic, the touchdown detector, the
+//! mode transitions and the fault monitors use the base height
+//! `h = h_cg − (cg_x(prop_est) + foot_offset_m)·(x_b · up)`
 //! (`NavState::base_altitude`), so the landing target `h = 0` stops the CG
-//! at `cg_x·cos(tilt)` above the pad. The atmosphere is sampled at the CG.
+//! at `(cg_x + foot_offset_m)·cos(tilt)` above the pad. The atmosphere is
+//! sampled at the CG.
 
 use crate::config::{FswConfig, LateralLaw, VehicleParams};
 use crate::control::AttitudeController;
 use crate::engine::ThrottleModel;
 use crate::env::atmosphere;
 use crate::fdir::{CycleCheck, FaultMonitor, THRUST_TRANSITION_BLANK_S, ThrustRatioFilter};
+use crate::gear::GearLogic;
 use crate::guidance::drag::{DragCalibrator, drag_accel};
 use crate::guidance::lateral::{CascadeLateral, LateralGuidance, ZemZevLateral, thrust_direction};
 use crate::guidance::predictor::{THROTTLE_DESIGN, ignition_prediction, predict_stop};
@@ -40,9 +49,10 @@ use crate::guidance::vertical::{throttle_for, vertical_accel};
 use crate::math::Vec3;
 use crate::modes::{ModeInputs, ModeManager};
 use crate::nav::{NavState, Navigator};
+use crate::touchdown::TouchdownDetector;
 use msgs::{
-    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, GearCommand, NavEstimate,
-    SensorFrame, TimeNs,
+    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, GearCommand, GearReport,
+    NavEstimate, SensorFrame, TimeNs,
 };
 
 /// Thrust is detected when the measured axial specific force, minus drag,
@@ -75,6 +85,12 @@ pub struct GncFsw {
     burn_change_t: Option<TimeNs>,
     /// Step of the ignition command (first step in Ignition).
     ignition_t: Option<TimeNs>,
+    /// Landing gear deploy decision (latched).
+    gear_logic: GearLogic,
+    /// Last gear report received (`SensorFrame::gear`).
+    gear_report: Option<GearReport>,
+    /// Touchdown detector, run only in `LandingBurn`.
+    touchdown: TouchdownDetector,
     /// Command of the previous step.
     cmd_prev: CommandFrame,
     /// Expected throttle at the last step instant.
@@ -101,6 +117,9 @@ impl GncFsw {
             burning_prev: false,
             burn_change_t: None,
             ignition_t: None,
+            gear_logic: GearLogic::new(),
+            gear_report: None,
+            touchdown: TouchdownDetector::new(),
             cmd_prev: CommandFrame::SAFE,
             level: 0.0,
             last_t: None,
@@ -148,6 +167,7 @@ impl GncFsw {
             throttle,
             gimbal_pitch_rad: gimbal[0],
             gimbal_yaw_rad: gimbal[1],
+            // Set by `step` from the gear logic.
             gear: GearCommand::Stow,
         }
     }
@@ -176,8 +196,8 @@ impl FlightComputer for GncFsw {
             .burn_change_t
             .is_some_and(|tc| t.secs_since(tc) < THRUST_TRANSITION_BLANK_S);
         self.nav.set_burning(burning);
-        // Base point offset for the radar model and the base height, from
-        // the propellant estimate of the previous step.
+        // CG offset for the radar model and the base height, from the
+        // propellant estimate of the previous step.
         self.nav.set_cg_x(p.mass_props(self.prop_est.max(0.0)).cg_x);
 
         // 2. Navigation (every sample also goes to the monitors), then the
@@ -195,6 +215,9 @@ impl FlightComputer for GncFsw {
         if let Some(r) = &sensors.radar {
             let rep = self.nav.on_radar(r);
             self.monitor.on_radar(r, &rep);
+        }
+        if let Some(g) = sensors.gear {
+            self.gear_report = Some(g);
         }
         let s = self.nav.state_at(t);
         // Base height above the pad: the landing target is h = 0.
@@ -226,9 +249,17 @@ impl FlightComputer for GncFsw {
         let thrust_detected = thrust_acc > THRUST_DETECT_FRACTION * min_thrust / mass;
         let expected = p.thrust(level_prev, p_a);
         let thrust_ratio = self.thrust_ratio.update(thrust_acc * mass, expected, dt);
+        // Touchdown: the legs push on top of drag and the expected thrust.
+        let mode_now = self.modes.mode();
+        let excess = thrust_acc - expected / mass;
+        let contact = if mode_now == FswMode::LandingBurn {
+            self.touchdown.update(h, excess, imu_used)
+        } else {
+            self.touchdown = TouchdownDetector::new();
+            false
+        };
 
         // 7. Fault monitors, with the mode in force during this step.
-        let mode_now = self.modes.mode();
         let burn_mode = matches!(mode_now, FswMode::Ignition | FswMode::LandingBurn);
         // Full-throttle stop prediction, only where it is checked. The
         // propellant is the estimate plus its 3σ uncertainty: an estimate at
@@ -270,23 +301,34 @@ impl FlightComputer for GncFsw {
             v_d,
             h_stop_design: h_stop,
             thrust_detected,
+            contact,
         });
 
         if mode == FswMode::Ignition && self.ignition_t.is_none() {
             self.ignition_t = Some(t);
         }
+        if mode == FswMode::Touchdown {
+            self.monitor.freeze();
+        }
 
         // 9. Command.
+        let gear = self.gear_logic.update(mode, h, v_d, self.gear_report);
         let cmd = match mode {
-            FswMode::Coast | FswMode::Touchdown | FswMode::Abort => CommandFrame::SAFE,
+            FswMode::Coast | FswMode::Touchdown | FswMode::Abort => CommandFrame {
+                gear,
+                ..CommandFrame::SAFE
+            },
             FswMode::Ignition => CommandFrame {
                 engine_on: true,
                 throttle: THROTTLE_DESIGN,
                 gimbal_pitch_rad: 0.0,
                 gimbal_yaw_rad: 0.0,
-                gear: GearCommand::Stow,
+                gear,
             },
-            FswMode::LandingBurn => self.burn_command(&s, mass, drag, p_a),
+            FswMode::LandingBurn => CommandFrame {
+                gear,
+                ..self.burn_command(&s, mass, drag, p_a)
+            },
         };
         self.cmd_prev = cmd;
 

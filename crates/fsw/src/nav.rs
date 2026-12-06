@@ -12,11 +12,13 @@
 //! innovation squared (NIS). Measurements are compared with the state brought
 //! back to the measurement instant (latency compensation).
 //!
-//! The position is the CG's. The radar altimeter is mounted at the base point
-//! (nozzle exit plane, body x = 0, the landing-gear contact point), `cg_x`
-//! behind the CG along body +x: it measures
-//! `h_radar = alt(p − cg_x · C_nb·x_b)`. `cg_x` follows the propellant
-//! estimate of the caller (`set_cg_x`).
+//! The position is the CG's. The radar altimeter is mounted at the nozzle
+//! exit plane (body x = 0), `cg_x` behind the CG along body +x: it measures
+//! `h_radar = alt(p − cg_x · C_nb·x_b)`. The ground reference of the FSW
+//! (`NavState::base_altitude`) is the foot plane of the deployed landing
+//! gear, `foot_offset_m` further back: `alt(p − (cg_x + foot_offset_m) ·
+//! C_nb·x_b)`. `cg_x` follows the propellant estimate of the caller
+//! (`set_cg_x`).
 
 use crate::config::FswConfig;
 use crate::env::PadFrame;
@@ -98,9 +100,9 @@ pub struct NavState {
     pub omega_body: Vec3,
     /// Altitude of the CG above the reference sphere, m.
     pub altitude: f64,
-    /// Altitude above the reference sphere of the base point (nozzle exit
-    /// plane, body x = 0: landing-gear contact point and radar mount),
-    /// `cg_x` behind the CG along the body x axis, m.
+    /// Altitude above the reference sphere of the base point (foot plane of
+    /// the deployed landing gear, `foot_offset_m` below the nozzle exit
+    /// plane), `cg_x + foot_offset_m` behind the CG along the body x axis, m.
     pub base_altitude: f64,
     /// Square root of the trace of the 3×3 position covariance, m.
     pub pos_sigma: f64,
@@ -161,8 +163,11 @@ pub struct Navigator {
     /// The next propagation follows a change of `burning`.
     burn_step: bool,
     rejects: u32,
-    /// Distance of the CG from the base point along body +x, m.
+    /// Distance of the CG from the nozzle exit plane (radar mount) along
+    /// body +x, m.
     cg_x: f64,
+    /// Foot plane behind the nozzle exit plane along body x, m.
+    foot_offset: f64,
 }
 
 impl Navigator {
@@ -207,6 +212,7 @@ impl Navigator {
             burn_step: false,
             rejects: 0,
             cg_x: cfg.vehicle.mass_props(init.prop_mass_kg).cg_x,
+            foot_offset: cfg.vehicle.foot_offset_m,
         }
     }
 
@@ -329,9 +335,10 @@ impl Navigator {
         rep
     }
 
-    /// Radar model at `lag` seconds before the state: predicted range (base
-    /// point altitude) and measurement row. With `n = C_nb·x_b` and `u` the
-    /// local vertical at the base point, `∂h/∂δp = u`, `∂h/∂δv = −lag·u` and,
+    /// Radar model at `lag` seconds before the state: predicted range
+    /// (altitude of the nozzle exit plane, where the radar is mounted) and
+    /// measurement row. With `n = C_nb·x_b` and `u` the local vertical at
+    /// the nozzle, `∂h/∂δp = u`, `∂h/∂δv = −lag·u` and,
     /// with the left attitude error (`δn = δθ × n`),
     /// `∂h/∂δθ = −cg_x · (n × u)`. The attitude change over the latency is
     /// neglected.
@@ -351,7 +358,7 @@ impl Navigator {
         (pred, h)
     }
 
-    /// Radar altimeter: one scalar update on the base point altitude above
+    /// Radar altimeter: one scalar update on the nozzle exit altitude above
     /// the sphere.
     pub fn on_radar(&mut self, r: &RadarAltSample) -> UpdateReport {
         let z = r.range_m;
@@ -417,9 +424,9 @@ impl Navigator {
         self.gyro_bias = self.gyro_bias + block(IBG);
     }
 
-    /// Distance of the CG from the base point along body +x (`cg_x` of the
-    /// mass model at the estimated propellant), m. Used by the base altitude
-    /// and the radar model.
+    /// Distance of the CG from the nozzle exit plane along body +x (`cg_x`
+    /// of the mass model at the estimated propellant), m. Used by the base
+    /// altitude and the radar model.
     pub fn set_cg_x(&mut self, cg_x: f64) {
         self.cg_x = cg_x;
     }
@@ -474,10 +481,11 @@ impl Navigator {
         s
     }
 
-    /// Altitude of the base point of a CG at `pos` with attitude `q_nb`, m.
+    /// Altitude of the foot plane of a CG at `pos` with attitude `q_nb`, m.
     fn base_altitude(&self, pos: Vec3, q_nb: Quat) -> f64 {
         let nose = q_nb.rotate(Vec3::new(1.0, 0.0, 0.0));
-        self.pad.altitude(pos - nose.scale(self.cg_x))
+        self.pad
+            .altitude(pos - nose.scale(self.cg_x + self.foot_offset))
     }
 
     /// `state_at(t)` in ECEF.
@@ -738,13 +746,14 @@ mod tests {
     fn radar_update_reduces_vertical_sigma() {
         let p = Vec3::new(0.0, 0.0, 50.0);
         let mut nav = nav_at(p, Vec3::ZERO, up_q());
-        // The radar measures the base (nozzle exit) altitude.
-        let base = nav.state().base_altitude;
+        // The radar measures the nozzle exit altitude, `foot_offset_m`
+        // above the foot plane.
+        let nozzle = nav.state().base_altitude + booster().foot_offset_m;
         // No IMU: the state stays at t = 1 s, measurements are older.
         for i in 0..20u64 {
             let r = nav.on_radar(&RadarAltSample {
                 t: TimeNs(T0_NS - (20 - i) * 5_000_000),
-                range_m: base,
+                range_m: nozzle,
             });
             assert_eq!((r.used, r.rejected, r.implausible), (1, 0, false));
         }
@@ -1041,40 +1050,57 @@ mod tests {
 
     #[test]
     fn state_reports_base_altitude() {
-        // Nose up: the base (nozzle exit) is cg_x below the CG.
+        // Nose up: the base (foot plane) is cg_x + foot_offset_m below the
+        // CG.
         let p = Vec3::new(0.0, 0.0, 100.0);
         let mut nav = nav_at(p, Vec3::ZERO, up_q());
         let s = nav.state();
         assert!((s.altitude - 100.0).abs() < 1e-6, "{}", s.altitude);
         assert!(
-            (s.base_altitude - (100.0 - cg_x0())).abs() < 1e-6,
+            (s.base_altitude - (100.0 - (cg_x0() + 0.5))).abs() < 1e-6,
             "{}",
             s.base_altitude
         );
         // The offset follows the cg_x set by the caller.
         nav.set_cg_x(14.0);
-        assert!((nav.state().base_altitude - 86.0).abs() < 1e-6);
-        assert!((nav.state_at(t_s(1.0)).base_altitude - 86.0).abs() < 1e-6);
-        // Tilted by 30 degrees: the base is cg_x·cos(30°) below the CG.
+        assert!((nav.state().base_altitude - (86.0 - 0.5)).abs() < 1e-6);
+        assert!((nav.state_at(t_s(1.0)).base_altitude - (86.0 - 0.5)).abs() < 1e-6);
+        // Tilted by 30 degrees: the base is (cg_x + foot_offset_m)·cos(30°)
+        // below the CG.
         let tilt = Quat::from_rotvec(Vec3::new(30.0 * DEG, 0.0, 0.0)).mul(&up_q());
         let nav = nav_at(p, Vec3::ZERO, tilt);
-        let want = 100.0 - cg_x0() * libm::cos(30.0 * DEG);
+        let want = 100.0 - (cg_x0() + 0.5) * libm::cos(30.0 * DEG);
         assert!((nav.state().base_altitude - want).abs() < 1e-3);
     }
 
     #[test]
-    fn radar_measures_base_altitude() {
+    fn radar_measures_nozzle_altitude() {
         let (p, v) = (Vec3::new(0.0, 0.0, 300.0), Vec3::new(0.0, 0.0, -50.0));
-        // A range equal to the base altitude agrees with the state.
+        // A range equal to the nozzle exit altitude agrees with the state:
+        // the radar stays at the nozzle, the foot plane is 0.5 m lower.
         let mut nav = nav_at(p, v, up_q());
-        let base = 300.0 - cg_x0();
+        let nozzle = 300.0 - cg_x0();
         let r = nav.on_radar(&RadarAltSample {
             t: TimeNs(T0_NS),
-            range_m: base,
+            range_m: nozzle,
         });
         assert_eq!((r.used, r.rejected), (1, 0));
         assert!(r.nis_sum < 1e-6, "{}", r.nis_sum);
         assert!((nav.state().pos - p).norm() < 1e-6);
+        let base = nav.state().base_altitude;
+        assert!((base - (nozzle - 0.5)).abs() < 0.05, "{base}");
+        // Repeated unbiased nozzle readings keep the foot-plane estimate
+        // unbiased.
+        let mut nav = nav_at(p, Vec3::ZERO, up_q());
+        for i in 0..20u64 {
+            let r = nav.on_radar(&RadarAltSample {
+                t: TimeNs(T0_NS - (20 - i) * 5_000_000),
+                range_m: nozzle,
+            });
+            assert_eq!((r.used, r.rejected), (1, 0));
+        }
+        let base = nav.state().base_altitude;
+        assert!((base - (nozzle - 0.5)).abs() < 0.05, "{base}");
         // The CG altitude read as a range is cg_x too high: the estimate
         // moves up.
         let mut nav = nav_at(p, v, up_q());

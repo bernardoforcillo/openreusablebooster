@@ -51,6 +51,10 @@ pub struct VehicleParams {
     /// Axial coefficient at zero incidence (magnitude) at the `ca0_mach` nodes.
     pub ca0: [f64; MAX_AERO_POINTS],
     pub ca0_len: usize,
+    /// Foot plane (lowest point of the deployed landing gear) below the
+    /// nozzle exit plane, m. The FSW ground reference (`base_altitude`) is
+    /// the foot plane, `cg_x + foot_offset_m` behind the CG.
+    pub foot_offset_m: f64,
 }
 
 /// Mass, center of gravity and transverse inertia with a given propellant load.
@@ -187,6 +191,7 @@ impl VehicleParams {
                 });
             }
         }
+        non_negative("vehicle.foot_offset_m", self.foot_offset_m)?;
         Ok(())
     }
 }
@@ -272,6 +277,7 @@ pub(crate) fn booster() -> VehicleParams {
         ca0_mach,
         ca0,
         ca0_len: 12,
+        foot_offset_m: 0.5,
     }
 }
 
@@ -422,13 +428,15 @@ mod tests {
         // Bounds may coincide, sigmas may be zero.
         c.vehicle.min_throttle = 1.0;
         c.init.sigma_prop_kg = 0.0;
+        // The foot plane may coincide with the nozzle exit plane.
+        c.vehicle.foot_offset_m = 0.0;
         assert_eq!(c.validate(), Ok(()));
     }
 
     #[test]
     fn invalid_configs_are_rejected_with_the_field() {
         type Breaker = fn(&mut FswConfig);
-        let cases: [(Breaker, &str); 18] = [
+        let cases: [(Breaker, &str); 20] = [
             (|c| c.vehicle.min_throttle = 1.1, "vehicle.min_throttle"),
             (|c| c.vehicle.max_throttle = 0.3, "vehicle.min_throttle"),
             (
@@ -461,6 +469,11 @@ mod tests {
             ),
             (|c| c.vehicle.ca0_mach[3] = 0.1, "vehicle.ca0_mach"),
             (|c| c.vehicle.ca0[2] = f64::NAN, "vehicle.ca0"),
+            (|c| c.vehicle.foot_offset_m = -0.1, "vehicle.foot_offset_m"),
+            (
+                |c| c.vehicle.foot_offset_m = f64::NAN,
+                "vehicle.foot_offset_m",
+            ),
             (|c| c.pad_lat_rad = 2.0, "pad_lat_rad"),
             (|c| c.init.q_ecef_b = [0.0; 4], "init.q_ecef_b"),
             (|c| c.init.pos_ecef[1] = f64::NAN, "init.pos_ecef"),

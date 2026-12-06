@@ -4,6 +4,8 @@
 //! the navigation filter, plus one [`CycleCheck`] per FSW step, in every mode
 //! (Abort included). Each monitor sets one bit of `msgs::fault`; the bits are
 //! latched and only accumulate, so a monitor may add bits after the Abort.
+//! After touchdown the FSW freezes the monitor ([`FaultMonitor::freeze`]):
+//! the code keeps its bits but no new bit is latched.
 //!
 //! Windows are fixed-size ring buffers (no allocation). The NIS windows are
 //! consecutive, non-overlapping blocks: the NIS is summed, compared when the
@@ -334,6 +336,8 @@ pub struct FaultMonitor {
     first_thrust: Option<TimeNs>,
     thrust_low_since: Option<TimeNs>,
     h_stop_low_since: Option<TimeNs>,
+    /// After touchdown: no new bit is latched.
+    frozen: bool,
 }
 
 impl FaultMonitor {
@@ -360,13 +364,22 @@ impl FaultMonitor {
             first_thrust: None,
             thrust_low_since: None,
             h_stop_low_since: None,
+            frozen: false,
         }
     }
 
     fn set(&mut self, bit: u16, cond: bool) {
-        if cond {
+        if cond && !self.frozen {
             self.code |= bit;
         }
+    }
+
+    /// After touchdown: no new bit is latched. The vehicle is on the pad
+    /// with the engine off; the monitors keep running, but the contact
+    /// transient (accelerometer spike, radar below its minimum range, thrust
+    /// gone) must not become a fault. Bits latched before stay.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
     }
 
     /// Delivered IMU sample with its report. `blank`: inside the blanking
@@ -1154,5 +1167,17 @@ mod tests {
             ..quiet(TimeNs(50 * IMU_DT_NS), FswMode::Abort)
         });
         assert_eq!(m.code(), two | NAV_DIVERGENCE);
+    }
+
+    #[test]
+    fn frozen_monitor_latches_no_new_bits() {
+        let mut m = monitor();
+        m.on_cycle(&quiet(secs(1.0), FswMode::Touchdown));
+        m.freeze();
+        m.on_cycle(&CycleCheck {
+            nav_healthy: false,
+            ..quiet(secs(1.01), FswMode::Touchdown)
+        });
+        assert_eq!(m.code(), 0);
     }
 }
