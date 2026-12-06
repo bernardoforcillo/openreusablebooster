@@ -11,6 +11,7 @@ description = "Visualizzatore 3D dei voli registrati: legge solo la telemetria"
 arrow = { workspace = true }
 parquet = { workspace = true }
 glam = { workspace = true }
+bytemuck = { workspace = true }
 clap = { workspace = true }
 
 [dev-dependencies]

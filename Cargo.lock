@@ -1284,6 +1284,7 @@ name = "viewer"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "bytemuck",
  "clap",
  "glam 0.34.3",
  "parquet",

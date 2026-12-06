@@ -1,0 +1,248 @@
+//! Geometria della scena, costruita una volta sulla CPU.
+//!
+//! Il booster e' in assi corpo relativi al baricentro (x = asse del muso,
+//! la telemetria da' la posizione del baricentro); terreno e piattaforma
+//! sono forme unitarie che la scena scala.
+
+use crate::palette::{BOOSTER_BODY, BOOSTER_DARK, GROUND, PAD};
+use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
+use std::f32::consts::TAU;
+
+/// Lunghezza totale del booster (`vehicles/booster.toml`, Decisione 3).
+pub const BOOSTER_LENGTH_M: f64 = 41.2;
+/// Diametro del booster.
+pub const BOOSTER_DIAMETER_M: f64 = 3.66;
+/// Distanza del baricentro dall'ugello (`dry_cg_x`).
+pub const BOOSTER_CG_X_M: f64 = 15.0;
+
+/// Segmenti attorno all'asse di cilindro e ogiva.
+const ROUND_SEGMENTS: u32 = 32;
+/// Segmenti del disco della piattaforma.
+const PAD_SEGMENTS: u32 = 48;
+
+/// Lunghezza dell'ogiva (tronco di cono).
+const NOSE_LENGTH_M: f32 = 2.0;
+/// Raggio della punta dell'ogiva.
+const NOSE_TIP_RADIUS_M: f32 = 1.0;
+
+/// Gambe: attacco e piede (piani x e raggi), lato della sezione quadrata.
+const LEG_ATTACH_X_M: f32 = -7.0;
+const LEG_ATTACH_R_M: f32 = 1.83;
+const LEG_FOOT_X_M: f32 = -16.0;
+const LEG_FOOT_R_M: f32 = 5.0;
+const LEG_HALF_SIDE_M: f32 = 0.2;
+
+/// Vertice per la pipeline delle mesh.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Mesh indicizzata a triangoli.
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+impl Mesh {
+    fn vertex(&mut self, pos: Vec3, normal: Vec3, color: [f32; 4]) -> u32 {
+        let i = self.vertices.len() as u32;
+        self.vertices.push(Vertex {
+            pos: pos.to_array(),
+            normal: normal.normalize().to_array(),
+            color,
+        });
+        i
+    }
+
+    /// Triangolo con avvolgimento antiorario visto dal lato delle normali.
+    fn tri(&mut self, a: u32, b: u32, c: u32) {
+        let v = |i: u32| self.vertices[i as usize];
+        let p = |i: u32| Vec3::from_array(v(i).pos);
+        let n = |i: u32| Vec3::from_array(v(i).normal);
+        let face = (p(b) - p(a)).cross(p(c) - p(a));
+        if face.dot(n(a) + n(b) + n(c)) >= 0.0 {
+            self.indices.extend([a, b, c]);
+        } else {
+            self.indices.extend([a, c, b]);
+        }
+    }
+
+    /// Quadrilatero piano `p0 p1 p2 p3` (in ordine lungo il bordo), normale
+    /// unica.
+    fn quad(&mut self, p: [Vec3; 4], normal: Vec3, color: [f32; 4]) {
+        let i = p.map(|q| self.vertex(q, normal, color));
+        self.tri(i[0], i[1], i[2]);
+        self.tri(i[0], i[2], i[3]);
+    }
+
+    /// Tronco di cono lungo x da `(x0, r0)` a `(x1, r1)`, normali lisce.
+    fn frustum(&mut self, x0: f32, r0: f32, x1: f32, r1: f32, color: [f32; 4]) {
+        let base = self.vertices.len() as u32;
+        let len = x1 - x0;
+        for k in 0..=ROUND_SEGMENTS {
+            let a = TAU * k as f32 / ROUND_SEGMENTS as f32;
+            let (s, c) = a.sin_cos();
+            let normal = Vec3::new(r0 - r1, len * c, len * s);
+            self.vertex(Vec3::new(x0, r0 * c, r0 * s), normal, color);
+            self.vertex(Vec3::new(x1, r1 * c, r1 * s), normal, color);
+        }
+        for k in 0..ROUND_SEGMENTS {
+            let a0 = base + 2 * k;
+            let (a1, b0, b1) = (a0 + 1, a0 + 2, a0 + 3);
+            self.tri(a0, b0, b1);
+            self.tri(a0, b1, a1);
+        }
+    }
+
+    /// Disco nel piano `x = x0` con normale `±x`.
+    fn cap_x(&mut self, x0: f32, r: f32, facing: f32, color: [f32; 4]) {
+        let normal = Vec3::new(facing, 0.0, 0.0);
+        let center = self.vertex(Vec3::new(x0, 0.0, 0.0), normal, color);
+        let rim: Vec<u32> = (0..ROUND_SEGMENTS)
+            .map(|k| {
+                let (s, c) = (TAU * k as f32 / ROUND_SEGMENTS as f32).sin_cos();
+                self.vertex(Vec3::new(x0, r * c, r * s), normal, color)
+            })
+            .collect();
+        for k in 0..rim.len() {
+            self.tri(center, rim[k], rim[(k + 1) % rim.len()]);
+        }
+    }
+
+    /// Gamba all'angolo `phi` (nel piano y-z, da +y verso +z): prisma con le
+    /// facce terminali nei piani `x = LEG_ATTACH_X_M` e `x = LEG_FOOT_X_M`.
+    fn leg(&mut self, phi: f32, color: [f32; 4]) {
+        let (s, c) = phi.sin_cos();
+        let radial = Vec3::new(0.0, c, s);
+        let tangent = Vec3::new(0.0, -s, c);
+        let h = LEG_HALF_SIDE_M;
+        // Angoli della sezione, in ordine attorno all'asse.
+        let offsets = [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(a, b)| a * radial + b * tangent);
+        let attach = Vec3::new(LEG_ATTACH_X_M, 0.0, 0.0) + LEG_ATTACH_R_M * radial;
+        let foot = Vec3::new(LEG_FOOT_X_M, 0.0, 0.0) + LEG_FOOT_R_M * radial;
+        let top = offsets.map(|o| attach + o);
+        let bottom = offsets.map(|o| foot + o);
+        let mid = (attach + foot) * 0.5;
+        for k in 0..4 {
+            let j = (k + 1) % 4;
+            let p = [top[k], top[j], bottom[j], bottom[k]];
+            let mut n = (p[1] - p[0]).cross(p[3] - p[0]).normalize();
+            // Normale uscente dall'asse della gamba.
+            let center = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+            if n.dot(center - mid) < 0.0 {
+                n = -n;
+            }
+            self.quad(p, n, color);
+        }
+        self.quad(top, Vec3::X, color);
+        self.quad(bottom, -Vec3::X, color);
+    }
+}
+
+/// Booster in assi corpo relativi al baricentro: corpo cilindrico, ogiva a
+/// tronco di cono, tappi e quattro gambe aperte.
+pub fn booster_mesh() -> Mesh {
+    let mut m = Mesh::default();
+    let r = (BOOSTER_DIAMETER_M / 2.0) as f32;
+    let x_bottom = -BOOSTER_CG_X_M as f32;
+    let x_top = (BOOSTER_LENGTH_M - BOOSTER_CG_X_M) as f32;
+    let x_shoulder = x_top - NOSE_LENGTH_M;
+    m.frustum(x_bottom, r, x_shoulder, r, BOOSTER_BODY);
+    m.frustum(x_shoulder, r, x_top, NOSE_TIP_RADIUS_M, BOOSTER_BODY);
+    m.cap_x(x_bottom, r, -1.0, BOOSTER_DARK);
+    m.cap_x(x_top, NOSE_TIP_RADIUS_M, 1.0, BOOSTER_BODY);
+    for deg in [45.0_f32, 135.0, 225.0, 315.0] {
+        m.leg(deg.to_radians(), BOOSTER_DARK);
+    }
+    m
+}
+
+/// Quadrato unitario nel piano z = 0 (±0.5), normale +z.
+pub fn ground_mesh() -> Mesh {
+    let mut m = Mesh::default();
+    let p = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.0));
+    m.quad(p, Vec3::Z, GROUND);
+    m
+}
+
+/// Disco di raggio 1 nel piano z = 0, normale +z.
+pub fn pad_mesh() -> Mesh {
+    let mut m = Mesh::default();
+    let center = m.vertex(Vec3::ZERO, Vec3::Z, PAD);
+    let rim: Vec<u32> = (0..PAD_SEGMENTS)
+        .map(|k| {
+            let (s, c) = (TAU * k as f32 / PAD_SEGMENTS as f32).sin_cos();
+            m.vertex(Vec3::new(c, s, 0.0), Vec3::Z, PAD)
+        })
+        .collect();
+    for k in 0..rim.len() {
+        m.tri(center, rim[k], rim[(k + 1) % rim.len()]);
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_well_formed(m: &Mesh) {
+        assert!(!m.vertices.is_empty());
+        assert_eq!(m.indices.len() % 3, 0);
+        assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+        for v in &m.vertices {
+            let n = Vec3::from_array(v.normal).length();
+            assert!((n - 1.0).abs() < 1e-5, "normale di norma {n}");
+            assert!(Vec3::from_array(v.pos).is_finite());
+        }
+        // Ogni triangolo e' antiorario visto dal lato delle normali.
+        for t in m.indices.as_chunks::<3>().0 {
+            let v = t.map(|i| m.vertices[i as usize]);
+            let p = v.map(|x| Vec3::from_array(x.pos));
+            let n: Vec3 = v.iter().map(|x| Vec3::from_array(x.normal)).sum();
+            assert!((p[1] - p[0]).cross(p[2] - p[0]).dot(n) >= 0.0);
+        }
+    }
+
+    #[test]
+    fn booster_mesh_extents() {
+        let m = booster_mesh();
+        check_well_formed(&m);
+        let xs = m.vertices.iter().map(|v| v.pos[0]);
+        let min_x = xs.clone().fold(f32::INFINITY, f32::min);
+        let max_x = xs.fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_x + 16.0).abs() < 1e-4, "min x = {min_x}");
+        assert!((max_x - 26.2).abs() < 1e-4, "max x = {max_x}");
+        let max_r = m
+            .vertices
+            .iter()
+            .map(|v| v.pos[1].hypot(v.pos[2]))
+            .fold(0.0_f32, f32::max);
+        assert!(max_r <= 5.3, "raggio massimo {max_r}");
+        assert!((max_r - 5.204).abs() < 1e-3, "raggio massimo {max_r}");
+    }
+
+    #[test]
+    fn ground_and_pad_meshes() {
+        let g = ground_mesh();
+        check_well_formed(&g);
+        assert!(g.vertices.iter().all(|v| v.pos[2] == 0.0
+            && v.pos[0].abs() == 0.5
+            && v.pos[1].abs() == 0.5
+            && v.normal == [0.0, 0.0, 1.0]));
+        let p = pad_mesh();
+        check_well_formed(&p);
+        assert_eq!(p.vertices.len(), 49);
+        assert_eq!(p.indices.len(), 48 * 3);
+        assert!(
+            p.vertices
+                .iter()
+                .all(|v| v.pos[2] == 0.0 && v.pos[0].hypot(v.pos[1]) <= 1.0 + 1e-6)
+        );
+    }
+}
