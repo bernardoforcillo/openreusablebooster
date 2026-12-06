@@ -4,6 +4,7 @@
 //! diverse dalla propria: servono solo le colonne core (presenti dalla v1);
 //! tutto il resto e' opzionale e le colonne sconosciute si ignorano.
 
+use crate::mesh::{BOOSTER_CG_X_M, BOOSTER_LENGTH_M};
 use arrow::array::{Array, Float64Array};
 use arrow::compute::cast;
 use arrow::datatypes::DataType;
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 /// Chiave dei metadati Parquet con la versione dello schema (come in `telemetry`).
 pub const SCHEMA_VERSION_KEY: &str = "orb.telemetry.schema_version";
 /// Versioni dello schema note (assente = v1).
-pub const KNOWN_VERSIONS: [u32; 2] = [2, 3];
+pub const KNOWN_VERSIONS: [u32; 3] = [2, 3, 4];
 
 /// Colonne obbligatorie, presenti dalla v1.
 pub const CORE_COLUMNS: [&str; 21] = [
@@ -45,7 +46,7 @@ pub const CORE_COLUMNS: [&str; 21] = [
     "thrust",
 ];
 /// Colonne che il viewer usa se ci sono.
-pub const OPTIONAL_COLUMNS: [&str; 10] = [
+pub const OPTIONAL_COLUMNS: [&str; 11] = [
     "throttle_act",
     "gimbal_pitch_act",
     "gimbal_yaw_act",
@@ -56,7 +57,13 @@ pub const OPTIONAL_COLUMNS: [&str; 10] = [
     "est_pos_u",
     "dbg_pos_sigma",
     "fault_active",
+    "base_altitude",
 ];
+
+/// Below this `cos(tilt)` the CG-to-base distance is not derived from the
+/// altitudes: `altitude − base_altitude` shrinks to zero with the tilt and
+/// the quotient amplifies its rounding.
+const MIN_COS_TILT_FOR_BASE: f64 = 0.2;
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -172,6 +179,34 @@ pub struct Flight {
     pub est_t: Option<Vec<f64>>,
     pub pos_sigma: Option<Vec<f64>>,
     pub fault_active: Option<Vec<u32>>,
+    /// Distance from the CG to the base (nozzle exit plane) along the body
+    /// axis, per row, m: see [`cg_to_base`].
+    pub cg_to_base: Vec<f64>,
+}
+
+/// CG-to-base distance per row from the v4 column `base_altitude`:
+/// `(altitude − base_altitude) / cos(tilt)`, the tilt being the angle of the
+/// body +x axis from the ENU up axis. A row without a usable value (column
+/// missing, non-finite values, tilt too large, result outside the booster)
+/// holds the previous usable one, or [`BOOSTER_CG_X_M`] before the first.
+pub fn cg_to_base(altitude: &[f64], base_altitude: Option<&[f64]>, att: &[DQuat]) -> Vec<f64> {
+    let Some(base) = base_altitude else {
+        return vec![BOOSTER_CG_X_M; att.len()];
+    };
+    let mut held = BOOSTER_CG_X_M;
+    att.iter()
+        .zip(altitude.iter().zip(base))
+        .map(|(q, (&alt, &base))| {
+            let cos_tilt = (*q * DVec3::X).z;
+            if cos_tilt.is_finite() && cos_tilt >= MIN_COS_TILT_FOR_BASE {
+                let d = (alt - base) / cos_tilt;
+                if d.is_finite() && d > 0.0 && d < BOOSTER_LENGTH_M {
+                    held = d;
+                }
+            }
+            held
+        })
+        .collect()
 }
 
 fn dvec3(a: &[f64], b: &[f64], c: &[f64]) -> Vec<DVec3> {
@@ -280,7 +315,6 @@ impl Flight {
             warnings,
             pos: dvec3(c("pos_e"), c("pos_n"), c("pos_u")),
             vel: dvec3(c("vel_e"), c("vel_n"), c("vel_u")),
-            att,
             prop_mass: c("prop_mass").to_vec(),
             throttle: c("throttle").to_vec(),
             altitude: c("altitude").to_vec(),
@@ -296,6 +330,8 @@ impl Flight {
             est_t,
             pos_sigma: opt("dbg_pos_sigma").map(<[f64]>::to_vec),
             fault_active: opt("fault_active").map(to_u32),
+            cg_to_base: cg_to_base(c("altitude"), opt("base_altitude"), &att),
+            att,
             t,
         })
     }
@@ -371,6 +407,50 @@ mod tests {
         assert_eq!(f.schema_version, Some(3));
         assert_eq!(f.fault_active.unwrap()[50], 8);
         assert_eq!(f.pos_sigma.unwrap()[0], 2.0);
+    }
+
+    #[test]
+    fn cg_to_base_from_base_altitude() {
+        // Nose up: the distance is the altitude difference. Row 2 has a
+        // non-finite base altitude and row 3 lies nearly horizontal: both
+        // hold the previous value.
+        let up = DQuat::from_xyzw(-0.5, -0.5, -0.5, 0.5);
+        let flat = DQuat::from_rotation_x(85f64.to_radians()) * up;
+        let tilted = DQuat::from_rotation_x(30f64.to_radians()) * up;
+        let att = [up, up, up, flat, tilted];
+        let alt = [100.0, 50.0, 40.0, 30.0, 20.0];
+        let base = [
+            85.8,
+            35.9,
+            f64::NAN,
+            29.0,
+            20.0 - 14.1 * 30f64.to_radians().cos(),
+        ];
+        let d = cg_to_base(&alt, Some(&base), &att);
+        let want = [14.2, 14.1, 14.1, 14.1, 14.1];
+        for (i, (a, b)) in d.iter().zip(want).enumerate() {
+            assert!((a - b).abs() < 1e-9, "row {i}: {a} vs {b}");
+        }
+        // No usable row yet, or no column: the reference distance.
+        let d = cg_to_base(&[10.0], Some(&[f64::NAN]), &[up]);
+        assert_eq!(d, [BOOSTER_CG_X_M]);
+        assert_eq!(cg_to_base(&alt, None, &att), [BOOSTER_CG_X_M; 5]);
+        // Outside the booster: rejected.
+        assert_eq!(cg_to_base(&[100.0], Some(&[0.0]), &[up]), [BOOSTER_CG_X_M]);
+    }
+
+    #[test]
+    fn base_altitude_is_read_from_parquet() {
+        let mut s = SynthFlight::descent(101);
+        let base: Vec<f64> = (0..101)
+            .map(|i| 1000.0 - 5.0 * f64::from(i) - 14.3)
+            .collect();
+        s.version(Some("4")).set("base_altitude", Col::F64(base));
+        let f = roundtrip(&s).unwrap();
+        assert!(f.warnings.is_empty());
+        assert!(f.cg_to_base.iter().all(|d| (d - 14.3).abs() < 1e-9));
+        let f = roundtrip(&SynthFlight::descent(10)).unwrap();
+        assert_eq!(f.cg_to_base, vec![BOOSTER_CG_X_M; 10]);
     }
 
     #[test]

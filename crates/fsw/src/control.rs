@@ -80,9 +80,12 @@ impl AttitudeController {
         let dp = libm::asin((-inertia_t * alpha_y / arm).clamp(-1.0, 1.0));
         let cdp = libm::cos(dp).max(1e-6);
         let dy = libm::asin((-inertia_t * alpha_z / (arm * cdp)).clamp(-1.0, 1.0));
+        // `max().min()` rather than `clamp`: a negative `max_angle` (an
+        // unvalidated configuration) must not panic.
         let limit = |new: f64, prev: f64| {
             (prev + (new - prev).clamp(-GIMBAL_STEP_MAX_RAD, GIMBAL_STEP_MAX_RAD))
-                .clamp(-max_angle, max_angle)
+                .max(-max_angle)
+                .min(max_angle)
         };
         let out = [limit(dp, self.prev[0]), limit(dy, self.prev[1])];
         // A non-finite input anywhere must never poison the stored command.
@@ -113,6 +116,15 @@ mod tests {
     fn up_q_maps_body_x_to_up() {
         let v = up_q().rotate(Vec3::new(1.0, 0.0, 0.0));
         assert!((v - up()).norm() < 1e-12);
+    }
+
+    #[test]
+    fn bad_gimbal_limit_does_not_panic() {
+        // An unvalidated negative limit: no panic, finite command.
+        let mut c = AttitudeController::new();
+        let w = Vec3::new(0.0, 0.1, 0.0);
+        let g = c.command(up_q(), w, up(), 5e5, 14.0, 3e6, -D);
+        assert!(g[0].is_finite() && g[1].is_finite());
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub struct RunRecord {
 
 impl RunRecord {
     pub fn new(spec: RunSpec, summary: RunSummary, tol: &Tolerances) -> RunRecord {
-        let outcome = classify(&summary, tol);
+        let outcome = classify(&summary, spec.fault.as_ref(), tol);
         let landed_despite_fault = outcome == Outcome::MissedFault
             && summary.end == EndReason::GroundContact
             && summary

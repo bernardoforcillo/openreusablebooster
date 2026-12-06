@@ -27,6 +27,9 @@ pub struct Sample {
     pub fault_code: u32,
     pub fault_active: Option<u32>,
     pub est_pos: Option<DVec3>,
+    /// Distance from the CG to the base (nozzle exit plane) along the body
+    /// axis, m (`Flight::cg_to_base`, interpolated).
+    pub cg_to_base: f64,
 }
 
 /// Livello del pennacchio (Decisione 5): 0 senza spinta; altrimenti la
@@ -98,6 +101,7 @@ impl Flight {
             fault_code: self.fault_code[i],
             fault_active: self.fault_active.as_ref().map(|v| v[i]),
             est_pos: self.est_pos.as_ref().and_then(|v| v[i]),
+            cg_to_base: lerp(self.cg_to_base[i], self.cg_to_base[j], w),
         }
     }
 
@@ -224,6 +228,14 @@ mod tests {
             p.z = f64::NAN;
         }
         assert_eq!(f.bounds(), None);
+    }
+
+    #[test]
+    fn cg_to_base_is_interpolated() {
+        let mut s = SynthFlight::descent(2);
+        s.set("base_altitude", Col::F64(vec![1000.0 - 14.0, 995.0 - 15.0]));
+        let f = s.flight();
+        assert!((f.sample(0.05).cg_to_base - 14.5).abs() < 1e-9);
     }
 
     #[test]

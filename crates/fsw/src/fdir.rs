@@ -114,8 +114,10 @@ pub const PROP_SIGMA_LIMIT: f64 = 3.0;
 
 // --- Timeouts ---------------------------------------------------------------
 
-/// `SENSOR_TIMEOUT`: gap between received samples above these values, s.
-/// False alarm per run ~0.
+/// `SENSOR_TIMEOUT`: gap between received samples at or above these values,
+/// s (Plan 2: an IMU gap "of 30 ms or more" is flagged; at 100 Hz that is two
+/// samples missing in a row). Gaps are compared in whole nanoseconds, so the
+/// boundary is exact. False alarm per run ~0.
 pub const IMU_TIMEOUT_S: f64 = 0.03;
 pub const GNSS_TIMEOUT_S: f64 = 0.5;
 pub const RADAR_TIMEOUT_S: f64 = 0.5;
@@ -275,21 +277,32 @@ impl Gap {
     }
 
     /// Delivered sample at `t`: true if the gap from the last received sample
-    /// exceeds `limit`. A received sample moves the reference forward.
+    /// is at least `limit`. A received sample moves the reference forward.
     fn on_sample(&mut self, t: TimeNs, received: bool, limit: f64) -> bool {
-        let gap = self.last.is_some_and(|l| t.secs_since(l) > limit);
+        let gap = self.last.is_some_and(|l| gap_ns(t, l) >= secs_to_ns(limit));
         if received {
             self.last = Some(self.last.map_or(t, |l| l.max(t)));
         }
         gap
     }
 
-    /// True if the gap still open at `now` exceeds `limit` (armed after the
-    /// first received sample).
+    /// True if the gap still open at `now`, less the margin, is at least
+    /// `limit` (armed after the first received sample).
     fn open(&self, now: TimeNs, limit: f64) -> bool {
-        self.last
-            .is_some_and(|l| now.secs_since(l) - TIMEOUT_OPEN_GAP_MARGIN_S > limit)
+        self.last.is_some_and(|l| {
+            gap_ns(now, l) - secs_to_ns(TIMEOUT_OPEN_GAP_MARGIN_S) >= secs_to_ns(limit)
+        })
     }
+}
+
+/// `t − earlier` in nanoseconds (negative if `t` is earlier).
+fn gap_ns(t: TimeNs, earlier: TimeNs) -> i128 {
+    i128::from(t.0) - i128::from(earlier.0)
+}
+
+/// A timeout constant in whole nanoseconds (nearest).
+fn secs_to_ns(s: f64) -> i128 {
+    i128::from(TimeNs::from_secs_f64(s).0)
 }
 
 /// Fault monitors. See the module documentation.
@@ -911,6 +924,31 @@ mod tests {
                 k += 1;
             }
             assert_eq!(m.code(), expect, "{duration} s");
+        }
+    }
+
+    #[test]
+    fn imu_gap_at_threshold_is_flagged() {
+        // Last received sample at 490 ms; the next one exactly 30 ms later is
+        // a timeout, 1 ns earlier it is not.
+        let mut r = rng(7);
+        for (gap_ns, expect) in [(30_000_000, SENSOR_TIMEOUT), (29_999_999, 0)] {
+            let mut m = monitor();
+            for k in 0..50 {
+                m.on_imu(&noisy_imu(&mut r, k, 1.0), &IMU_OK, false, false);
+            }
+            let mut s = noisy_imu(&mut r, 52, 1.0);
+            s.t = TimeNs(49 * IMU_DT_NS + gap_ns);
+            m.on_imu(&s, &IMU_OK, false, false);
+            assert_eq!(m.code(), expect, "gap {gap_ns} ns");
+        }
+        // Same boundary for a gap still open at a step (after the margin).
+        let margin_ns = 60_000_000;
+        for (age_ns, expect) in [(30_000_000, SENSOR_TIMEOUT), (29_999_999, 0)] {
+            let mut m = monitor();
+            m.on_imu(&noisy_imu(&mut r, 0, 1.0), &IMU_OK, false, false);
+            m.on_cycle(&quiet(TimeNs(margin_ns + age_ns), FswMode::Coast));
+            assert_eq!(m.code(), expect, "open gap {age_ns} ns");
         }
     }
 

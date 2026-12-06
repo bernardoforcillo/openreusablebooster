@@ -13,7 +13,10 @@ use std::f32::consts::TAU;
 pub const BOOSTER_LENGTH_M: f64 = 41.2;
 /// Diametro del booster.
 pub const BOOSTER_DIAMETER_M: f64 = 3.66;
-/// Distanza del baricentro dall'ugello (`dry_cg_x`).
+/// Reference distance of the CG from the nozzle (`dry_cg_x`): the booster
+/// mesh has its base this far behind its origin. The scene places the mesh
+/// with the per-sample distance from the telemetry (`Sample::cg_to_base`);
+/// this value is the fallback when the telemetry has no `base_altitude`.
 pub const BOOSTER_CG_X_M: f64 = 15.0;
 
 /// Segmenti attorno all'asse di cilindro e ogiva.

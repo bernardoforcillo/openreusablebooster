@@ -6,7 +6,8 @@
 //! il Task 5 confronta i due lati numericamente.
 
 use crate::env::G0;
-use core::f64::consts::PI;
+use core::f64::consts::{FRAC_PI_2, PI};
+use core::fmt;
 
 /// Punti massimi della tabella `ca0(Mach)`.
 pub const MAX_AERO_POINTS: usize = 16;
@@ -124,7 +125,7 @@ impl VehicleParams {
         if throttle.is_nan() || throttle <= 0.0 {
             return 0.0;
         }
-        let thr = throttle.clamp(self.min_throttle, self.max_throttle);
+        let thr = self.limit_throttle(throttle);
         (thr * self.thrust_vac - p_amb * self.exit_area).max(0.0)
     }
 
@@ -133,8 +134,108 @@ impl VehicleParams {
         if throttle.is_nan() || throttle <= 0.0 {
             return 0.0;
         }
-        let thr = throttle.clamp(self.min_throttle, self.max_throttle);
+        let thr = self.limit_throttle(throttle);
         thr * self.thrust_vac / (self.isp_vac * G0)
+    }
+
+    /// `throttle` limited to `[min_throttle, max_throttle]`. Unlike
+    /// `f64::clamp` it never panics, whatever the bounds (a configuration
+    /// that skipped [`FswConfig::validate`]): the maximum wins.
+    pub fn limit_throttle(&self, throttle: f64) -> f64 {
+        throttle.max(self.min_throttle).min(self.max_throttle)
+    }
+
+    /// Checks every parameter: finite, positive where it divides or scales a
+    /// physical quantity, throttle bounds ordered, `ca0` table usable.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        positive("vehicle.dry_mass", self.dry_mass)?;
+        positive("vehicle.dry_cg_x", self.dry_cg_x)?;
+        positive("vehicle.dry_inertia_t", self.dry_inertia_t)?;
+        positive("vehicle.tank_radius", self.tank_radius)?;
+        finite("vehicle.tank_bottom_x", self.tank_bottom_x)?;
+        positive("vehicle.prop_density", self.prop_density)?;
+        positive("vehicle.thrust_vac", self.thrust_vac)?;
+        positive("vehicle.isp_vac", self.isp_vac)?;
+        non_negative("vehicle.exit_area", self.exit_area)?;
+        non_negative("vehicle.min_throttle", self.min_throttle)?;
+        positive("vehicle.max_throttle", self.max_throttle)?;
+        if self.min_throttle > self.max_throttle {
+            return Err(ConfigError {
+                field: "vehicle.min_throttle",
+                rule: "must not exceed vehicle.max_throttle",
+            });
+        }
+        non_negative("vehicle.ignition_delay_s", self.ignition_delay_s)?;
+        non_negative("vehicle.throttle_tau_s", self.throttle_tau_s)?;
+        positive("vehicle.gimbal_max_rad", self.gimbal_max_rad)?;
+        positive("vehicle.gimbal_rate_rad_s", self.gimbal_rate_rad_s)?;
+        positive("vehicle.ref_area", self.ref_area)?;
+        if self.ca0_len > MAX_AERO_POINTS {
+            return Err(ConfigError {
+                field: "vehicle.ca0_len",
+                rule: "must not exceed MAX_AERO_POINTS",
+            });
+        }
+        let n = self.ca0_len;
+        for i in 0..n {
+            finite("vehicle.ca0_mach", self.ca0_mach[i])?;
+            finite("vehicle.ca0", self.ca0[i])?;
+            if i > 0 && self.ca0_mach[i] <= self.ca0_mach[i - 1] {
+                return Err(ConfigError {
+                    field: "vehicle.ca0_mach",
+                    rule: "must be strictly increasing",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A parameter of [`FswConfig`] that breaks a rule of
+/// [`FswConfig::validate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    /// Path of the parameter, e.g. `vehicle.min_throttle`.
+    pub field: &'static str,
+    pub rule: &'static str,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.field, self.rule)
+    }
+}
+
+fn finite(field: &'static str, v: f64) -> Result<(), ConfigError> {
+    if v.is_finite() {
+        Ok(())
+    } else {
+        Err(ConfigError {
+            field,
+            rule: "must be finite",
+        })
+    }
+}
+
+fn positive(field: &'static str, v: f64) -> Result<(), ConfigError> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        Err(ConfigError {
+            field,
+            rule: "must be finite and > 0",
+        })
+    }
+}
+
+fn non_negative(field: &'static str, v: f64) -> Result<(), ConfigError> {
+    if v.is_finite() && v >= 0.0 {
+        Ok(())
+    } else {
+        Err(ConfigError {
+            field,
+            rule: "must be finite and >= 0",
+        })
     }
 }
 
@@ -196,6 +297,48 @@ pub struct FswConfig {
     pub lateral: LateralLaw,
 }
 
+impl FswConfig {
+    /// Checks the whole boot configuration before the FSW is built: the
+    /// vehicle (`VehicleParams::validate`), the pad coordinates and the
+    /// navigation handover (finite state, non-degenerate quaternion,
+    /// non-negative sigmas). The FSW itself never validates: the composition
+    /// root calls this and refuses to fly an invalid configuration.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.vehicle.validate()?;
+        finite("pad_lat_rad", self.pad_lat_rad)?;
+        if !(-FRAC_PI_2..=FRAC_PI_2).contains(&self.pad_lat_rad) {
+            return Err(ConfigError {
+                field: "pad_lat_rad",
+                rule: "must be within [-pi/2, pi/2]",
+            });
+        }
+        finite("pad_lon_rad", self.pad_lon_rad)?;
+        let i = &self.init;
+        for v in i.pos_ecef {
+            finite("init.pos_ecef", v)?;
+        }
+        for v in i.vel_ecef {
+            finite("init.vel_ecef", v)?;
+        }
+        for v in i.q_ecef_b {
+            finite("init.q_ecef_b", v)?;
+        }
+        let q2: f64 = i.q_ecef_b.iter().map(|v| v * v).sum();
+        if q2 < 1e-12 {
+            return Err(ConfigError {
+                field: "init.q_ecef_b",
+                rule: "must not be zero",
+            });
+        }
+        finite("init.prop_mass_kg", i.prop_mass_kg)?;
+        non_negative("init.sigma_pos_m", i.sigma_pos_m)?;
+        non_negative("init.sigma_vel_mps", i.sigma_vel_mps)?;
+        non_negative("init.sigma_att_rad", i.sigma_att_rad)?;
+        non_negative("init.sigma_prop_kg", i.sigma_prop_kg)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +393,103 @@ mod tests {
         assert!((p.cg_x - cg).abs() < 1e-9);
         assert!(p.inertia_t > v.dry_inertia_t);
         assert_eq!(v.mass_props(-5.0), v.mass_props(0.0));
+    }
+
+    fn config() -> FswConfig {
+        FswConfig {
+            vehicle: booster(),
+            pad_lat_rad: 28.5f64.to_radians(),
+            pad_lon_rad: -80.6f64.to_radians(),
+            init: msgs::NavInit {
+                t: msgs::TimeNs(0),
+                pos_ecef: [6.0e6, 0.0, 0.0],
+                vel_ecef: [0.0; 3],
+                q_ecef_b: [1.0, 0.0, 0.0, 0.0],
+                prop_mass_kg: 4000.0,
+                sigma_pos_m: 3.0,
+                sigma_vel_mps: 0.3,
+                sigma_att_rad: 0.01,
+                sigma_prop_kg: 50.0,
+            },
+            lateral: LateralLaw::Cascade,
+        }
+    }
+
+    #[test]
+    fn valid_config_passes() {
+        assert_eq!(config().validate(), Ok(()));
+        let mut c = config();
+        // Bounds may coincide, sigmas may be zero.
+        c.vehicle.min_throttle = 1.0;
+        c.init.sigma_prop_kg = 0.0;
+        assert_eq!(c.validate(), Ok(()));
+    }
+
+    #[test]
+    fn invalid_configs_are_rejected_with_the_field() {
+        type Breaker = fn(&mut FswConfig);
+        let cases: [(Breaker, &str); 18] = [
+            (|c| c.vehicle.min_throttle = 1.1, "vehicle.min_throttle"),
+            (|c| c.vehicle.max_throttle = 0.3, "vehicle.min_throttle"),
+            (
+                |c| c.vehicle.min_throttle = f64::NAN,
+                "vehicle.min_throttle",
+            ),
+            (|c| c.vehicle.min_throttle = -0.1, "vehicle.min_throttle"),
+            (
+                |c| c.vehicle.max_throttle = f64::INFINITY,
+                "vehicle.max_throttle",
+            ),
+            (
+                |c| c.vehicle.gimbal_max_rad = -0.1,
+                "vehicle.gimbal_max_rad",
+            ),
+            (
+                |c| c.vehicle.gimbal_max_rad = f64::NAN,
+                "vehicle.gimbal_max_rad",
+            ),
+            (
+                |c| c.vehicle.gimbal_rate_rad_s = 0.0,
+                "vehicle.gimbal_rate_rad_s",
+            ),
+            (|c| c.vehicle.dry_mass = 0.0, "vehicle.dry_mass"),
+            (|c| c.vehicle.dry_cg_x = f64::NAN, "vehicle.dry_cg_x"),
+            (|c| c.vehicle.thrust_vac = -1.0, "vehicle.thrust_vac"),
+            (
+                |c| c.vehicle.ca0_len = MAX_AERO_POINTS + 1,
+                "vehicle.ca0_len",
+            ),
+            (|c| c.vehicle.ca0_mach[3] = 0.1, "vehicle.ca0_mach"),
+            (|c| c.vehicle.ca0[2] = f64::NAN, "vehicle.ca0"),
+            (|c| c.pad_lat_rad = 2.0, "pad_lat_rad"),
+            (|c| c.init.q_ecef_b = [0.0; 4], "init.q_ecef_b"),
+            (|c| c.init.pos_ecef[1] = f64::NAN, "init.pos_ecef"),
+            (|c| c.init.sigma_att_rad = -1.0, "init.sigma_att_rad"),
+        ];
+        for (i, (break_it, field)) in cases.iter().enumerate() {
+            let mut c = config();
+            break_it(&mut c);
+            let Err(e) = c.validate() else {
+                panic!("case {i} must be rejected");
+            };
+            assert_eq!(e.field, *field, "case {i}: {e}");
+        }
+    }
+
+    #[test]
+    fn throttle_limit_never_panics() {
+        let mut v = booster();
+        assert_eq!(v.limit_throttle(0.1), 0.4);
+        assert_eq!(v.limit_throttle(1.5), 1.0);
+        // Crossed or NaN bounds (an unvalidated configuration): no panic.
+        v.min_throttle = 0.9;
+        v.max_throttle = 0.3;
+        assert_eq!(v.limit_throttle(0.5), 0.3);
+        assert!(v.thrust(0.5, 0.0).is_finite());
+        assert!(v.mdot(0.5).is_finite());
+        v.min_throttle = f64::NAN;
+        v.max_throttle = f64::NAN;
+        assert_eq!(v.limit_throttle(0.5), 0.5);
     }
 
     #[test]

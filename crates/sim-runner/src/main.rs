@@ -236,7 +236,7 @@ fn metrics_report(m: &M1Metrics) -> String {
     format!(
         "nominal runs: {}\n  landed: {} ({:.2} %)\n  false aborts: {} ({:.2} %)\n\
          runs with a fault: {}\n  detected: {} ({:.2} %)\n  false aborts before the fault: {}\n  \
-         missed but landed: {}\n  isolation ok: {}\nrejected draws: {}\nM1: {}\n",
+         missed but landed: {}\n  aborts blaming another target: {}\nrejected draws: {}\nM1: {}\n",
         m.nominal_runs,
         m.landed,
         m.landing_pct,
@@ -247,7 +247,7 @@ fn metrics_report(m: &M1Metrics) -> String {
         m.detection_pct,
         m.false_aborts_fault_runs,
         m.missed_landed,
-        m.isolation_ok,
+        m.wrong_target_aborts,
         m.rejected_draws,
         if m.passed { "PASSED" } else { "NOT PASSED" }
     )

@@ -48,7 +48,7 @@ pub fn vertical_accel(h: f64, v_d: f64) -> f64 {
 /// con inclinazioni grandi.
 pub fn throttle_for(p: &VehicleParams, mass: f64, f_up: f64, cos_tilt: f64, p_amb: f64) -> f64 {
     let thrust = mass * f_up / cos_tilt.max(0.7) + p_amb * p.exit_area;
-    (thrust / p.thrust_vac).clamp(p.min_throttle, p.max_throttle)
+    p.limit_throttle(thrust / p.thrust_vac)
 }
 
 #[cfg(test)]
@@ -89,5 +89,10 @@ mod tests {
         );
         assert_eq!(throttle_for(&p, 26000.0, 100.0, 1.0, 0.0), 1.0);
         assert_eq!(throttle_for(&p, 26000.0, 0.5, 1.0, 0.0), 0.40);
+        // Crossed bounds (an unvalidated configuration): no panic.
+        let mut bad = p;
+        bad.min_throttle = 0.9;
+        bad.max_throttle = 0.5;
+        assert_eq!(throttle_for(&bad, 26000.0, 0.5, 1.0, 0.0), 0.5);
     }
 }
