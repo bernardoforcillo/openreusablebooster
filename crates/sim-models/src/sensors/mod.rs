@@ -1,4 +1,4 @@
-//! Simulated sensors: IMU, GNSS and radar altimeter.
+//! Simulated sensors: IMU, GNSS, radar altimeter and gear position.
 //!
 //! Each sensor reads the truth (`Truth`) and adds noise drawn from its own
 //! `ChaCha8Rng`, seeded with `seed_from_u64(run_seed ^ ID)` where `ID`
@@ -19,10 +19,12 @@
 //! `latency_s`, rounded to the physics tick). `sample` may return `None`
 //! when the sensor has no valid measurement (e.g. radar out of range).
 
+pub mod gear;
 pub mod gnss;
 pub mod imu;
 pub mod radar;
 
+pub use gear::GearSensor;
 pub use gnss::{Gnss, GnssConfig};
 pub use imu::{Imu, ImuConfig};
 pub use radar::{RadarAltimeter, RadarConfig};
@@ -36,6 +38,7 @@ use rand_distr::{Distribution, StandardNormal};
 pub const IMU_SEED_ID: u64 = 0x494D_5500_0000_0001;
 pub const GNSS_SEED_ID: u64 = 0x474E_5353_0000_0002;
 pub const RADAR_SEED_ID: u64 = 0x5241_4441_0000_0003;
+pub const GEAR_SEED_ID: u64 = 0x4745_4152_0000_0007;
 
 /// True vehicle state at an instant, as seen by the sensors.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,10 +56,13 @@ pub struct Truth {
     pub specific_force_b: Vector3<f64>,
     /// Geometric altitude above the sphere of radius RE [m].
     pub altitude: f64,
-    /// Geometric altitude of the base point (nozzle exit plane, body x = 0,
-    /// where the landing gear touches the ground) above the sphere of radius
-    /// RE [m]. The radar altimeter is mounted there.
-    pub base_altitude: f64,
+    /// Geometric altitude of the nozzle exit centre (body x = 0) above the
+    /// sphere of radius RE [m]. The radar altimeter is mounted there.
+    pub nozzle_altitude: f64,
+    /// Gear position, 0 = stowed, 1 = deployed.
+    pub gear_pos: f64,
+    /// Gear locked down.
+    pub gear_locked: bool,
 }
 
 pub trait Sensor {
@@ -120,13 +126,13 @@ pub(crate) mod test_util {
     use super::Truth;
     use nalgebra::{UnitQuaternion, Vector3};
 
-    /// Truth with the base (nozzle exit) at the same altitude as the CG.
+    /// Truth with the nozzle exit at the same altitude as the CG.
     pub fn truth(altitude: f64) -> Truth {
-        truth_with_base(altitude, altitude)
+        truth_with_nozzle(altitude, altitude)
     }
 
-    /// Truth with CG altitude `altitude` and base altitude `base_altitude`.
-    pub fn truth_with_base(altitude: f64, base_altitude: f64) -> Truth {
+    /// Truth with CG altitude `altitude` and base altitude `nozzle_altitude`.
+    pub fn truth_with_nozzle(altitude: f64, nozzle_altitude: f64) -> Truth {
         Truth {
             t: 1.25,
             pos_ecef: Vector3::new(6.4e6, 1.0e3, -2.0e3),
@@ -135,7 +141,9 @@ pub(crate) mod test_util {
             omega_b: Vector3::new(0.01, -0.02, 0.03),
             specific_force_b: Vector3::new(9.8, 0.1, -0.2),
             altitude,
-            base_altitude,
+            nozzle_altitude,
+            gear_pos: 0.0,
+            gear_locked: false,
         }
     }
 
@@ -157,5 +165,8 @@ mod tests {
         assert_ne!(IMU_SEED_ID, GNSS_SEED_ID);
         assert_ne!(IMU_SEED_ID, RADAR_SEED_ID);
         assert_ne!(GNSS_SEED_ID, RADAR_SEED_ID);
+        for id in [IMU_SEED_ID, GNSS_SEED_ID, RADAR_SEED_ID] {
+            assert_ne!(id, GEAR_SEED_ID);
+        }
     }
 }

@@ -42,7 +42,7 @@
 //!   the CG altitude: a start with the base at or below the ground is an
 //!   immediate contact at t = 0, never flight through the ground.
 //! - The radar altimeter is mounted at the base and measures its altitude
-//!   (`Truth::base_altitude`).
+//!   (`Truth::nozzle_altitude`).
 
 use crate::dynamics::{Loads, derivatives};
 use crate::integrator::rk4_step;
@@ -687,7 +687,9 @@ impl Simulation {
             omega_b: s.omega_b,
             specific_force_b,
             altitude: s.pos_i.norm() - RE,
-            base_altitude: self.base_altitude(s),
+            nozzle_altitude: self.base_altitude(s),
+            gear_pos: 0.0,
+            gear_locked: false,
         }
     }
 

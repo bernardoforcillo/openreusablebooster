@@ -1,8 +1,8 @@
 //! Radar altimeter: vertical distance from the ground, 20 Hz, 5000 m range.
 //!
-//! The radar is mounted at the base of the vehicle (nozzle exit plane, next
-//! to the landing gear): it measures the altitude of the base point, not of
-//! the CG.
+//! The radar is mounted at the nozzle exit centre: it measures the altitude of
+//! that point, not of the CG nor of the foot plane (the FSW subtracts the known
+//! foot offset).
 
 use super::{RADAR_SEED_ID, Sensor, SensorModel, Truth, check_nonneg, check_rate, gauss};
 use msgs::{RadarAltSample, SensorFrame, TimeNs};
@@ -82,12 +82,12 @@ impl Sensor for RadarAltimeter {
         self.config.rate_hz
     }
 
-    /// The range is the geometric altitude of the base point (ground =
+    /// The range is the geometric altitude of the nozzle point (ground =
     /// sphere, vertical beam). Above `max_range` it returns `None` without
     /// drawing random numbers.
     fn sample(&mut self, truth: &Truth, rng: &mut ChaCha8Rng) -> Option<RadarAltSample> {
         let c = &self.config;
-        let range = truth.base_altitude;
+        let range = truth.nozzle_altitude;
         if range.is_nan() || range > c.max_range {
             return None;
         }
@@ -123,7 +123,7 @@ impl SensorModel for RadarAltimeter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sensors::test_util::{stats, truth, truth_with_base};
+    use crate::sensors::test_util::{stats, truth, truth_with_nozzle};
     use rand::SeedableRng;
 
     #[test]
@@ -152,14 +152,14 @@ mod tests {
     }
 
     #[test]
-    fn radar_measures_base_altitude_not_cg() {
+    fn radar_measures_nozzle_altitude_not_cg() {
         // Radar mounted at the base: CG 15 m above the nozzle exit.
         let mut rng = ChaCha8Rng::seed_from_u64(5);
         let mut r = RadarAltimeter::new();
         let n = 20_000;
         let v: Vec<f64> = (0..n)
             .map(|_| {
-                r.sample(&truth_with_base(1015.0, 1000.0), &mut rng)
+                r.sample(&truth_with_nozzle(1015.0, 1000.0), &mut rng)
                     .unwrap()
                     .range_m
             })
@@ -171,11 +171,11 @@ mod tests {
         assert!((sd - sigma).abs() < sigma * 0.03, "{sd}");
         // Max range applies to the base altitude: CG beyond it, base within.
         assert!(
-            r.sample(&truth_with_base(5010.0, 4995.0), &mut rng)
+            r.sample(&truth_with_nozzle(5010.0, 4995.0), &mut rng)
                 .is_some()
         );
         assert!(
-            r.sample(&truth_with_base(5020.0, 5005.0), &mut rng)
+            r.sample(&truth_with_nozzle(5020.0, 5005.0), &mut rng)
                 .is_none()
         );
     }
