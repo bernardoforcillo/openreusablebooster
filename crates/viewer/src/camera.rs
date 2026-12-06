@@ -1,12 +1,12 @@
-//! Camera con origine flottante.
+//! Camera with a floating origin.
 //!
-//! Il mondo e' in `f64` (ENU del pad); la matrice di vista si costruisce in
-//! `f64` con l'occhio nell'origine e sulla GPU arrivano solo posizioni
-//! relative all'occhio in `f32` (`rel`). Cosi' a 2000 km dal pad un
-//! centimetro resta un centimetro.
+//! The world is in `f64` (pad ENU); the view matrix is built in
+//! `f64` with the eye at the origin, and only eye-relative positions in
+//! `f32` (`rel`) reach the GPU. So 2000 km from the pad a
+//! centimetre stays a centimetre.
 //!
-//! Profondita' reverse-Z con proiezione infinita: il piano vicino va a 1,
-//! l'infinito a 0 (`Depth32Float`, clear a 0, confronto `Greater`).
+//! Reverse-Z depth with an infinite projection: the near plane maps to 1,
+//! infinity to 0 (`Depth32Float`, clear to 0, `Greater` compare).
 
 use crate::flight::Flight;
 use crate::mesh::BOOSTER_LENGTH_M;
@@ -14,32 +14,32 @@ use crate::sample::Sample;
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use std::f64::consts::PI;
 
-/// Campo visivo verticale: 45°.
+/// Vertical field of view: 45°.
 pub const FOVY_RAD: f32 = std::f32::consts::FRAC_PI_4;
 
-/// Distanza del piano vicino.
+/// Near-plane distance.
 pub const NEAR_M: f32 = 0.5;
 
-/// Vista pronta per il disegno: occhio nel mondo e matrice
-/// vista-proiezione che agisce su coordinate relative all'occhio.
+/// View ready for drawing: eye in the world and the
+/// view-projection matrix acting on eye-relative coordinates.
 #[derive(Clone, Copy, Debug)]
 pub struct CameraView {
     pub eye: DVec3,
     pub view_proj: Mat4,
 }
 
-/// Vista da `eye` verso `target`, con +Z (Su) in alto.
+/// View from `eye` towards `target`, with +Z (Up) as up.
 ///
-/// Se la direzione e' (quasi) parallela a Z si usa +Y come alto. Se `target`
-/// coincide con `eye` o la direzione non e' finita si guarda a Nord: e' un
-/// errore del chiamante, ma la matrice resta finita.
+/// If the direction is (nearly) parallel to Z, +Y is used as up. If `target`
+/// coincides with `eye` or the direction is not finite, it looks North: that is a
+/// caller error, but the matrix stays finite.
 ///
-/// Un `aspect` non finito o `<= 0` e' un errore del chiamante (chi disegna
-/// salta la scena prima, Decisione 13): `debug_assert!` e ripiego su 1.0.
+/// A non-finite `aspect` or one `<= 0` is a caller error (the drawing code
+/// skips the scene first, Decision 13): `debug_assert!` and fall back to 1.0.
 pub fn camera_view(eye: DVec3, target: DVec3, aspect: f32) -> CameraView {
     debug_assert!(
         aspect.is_finite() && aspect > 0.0,
-        "aspect non valido: {aspect}"
+        "invalid aspect: {aspect}"
     );
     let aspect = if aspect.is_finite() && aspect > 0.0 {
         aspect
@@ -67,13 +67,13 @@ pub fn camera_view(eye: DVec3, target: DVec3, aspect: f32) -> CameraView {
 }
 
 impl CameraView {
-    /// Posizione relativa all'occhio, sottratta in `f64` e poi ridotta a `f32`.
+    /// Position relative to the eye, subtracted in `f64` and then reduced to `f32`.
     pub fn rel(&self, world: DVec3) -> Vec3 {
         (world - self.eye).as_vec3()
     }
 
-    /// Coordinate NDC (x, y in [-1, 1] nel campo visivo, z reverse-Z);
-    /// `None` se il punto e' dietro la camera o non finito.
+    /// NDC coordinates (x, y in [-1, 1] inside the field of view, z reverse-Z);
+    /// `None` if the point is behind the camera or not finite.
     pub fn project(&self, world: DVec3) -> Option<Vec3> {
         let clip = self.view_proj * Vec4::from((self.rel(world), 1.0));
         if !clip.is_finite() || clip.w <= 0.0 {
@@ -82,7 +82,7 @@ impl CameraView {
         Some(clip.truncate() / clip.w)
     }
 
-    /// Pixel (origine in alto a sinistra) in un'immagine `width × height`.
+    /// Pixel (origin at top left) in a `width × height` image.
     pub fn to_pixel(&self, world: DVec3, width: u32, height: u32) -> Option<(f32, f32)> {
         let ndc = self.project(world)?;
         let x = (ndc.x + 1.0) * 0.5 * width as f32;
@@ -91,8 +91,8 @@ impl CameraView {
     }
 }
 
-/// Camera orbitale attorno a un punto: azimut da Est in senso antiorario,
-/// elevazione sopra l'orizzonte, distanza in metri.
+/// Orbit camera around a point: azimuth from East counter-clockwise,
+/// elevation above the horizon, distance in metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Orbit {
     pub yaw_rad: f64,
@@ -101,14 +101,14 @@ pub struct Orbit {
 }
 
 impl Orbit {
-    /// Inseguimento: la camera sta a sud, 10° sopra, a 120 m, e guarda a nord.
+    /// Chase: the camera sits to the south, 10° up, at 120 m, looking north.
     pub const FOLLOW_DEFAULT: Orbit = Orbit {
         yaw_rad: -PI / 2.0,
         pitch_rad: 10.0 * PI / 180.0,
         distance_m: 120.0,
     };
 
-    /// Posizione dell'occhio per il punto osservato `focus`.
+    /// Eye position for the observed point `focus`.
     pub fn eye(&self, focus: DVec3) -> DVec3 {
         let (sy, cy) = self.yaw_rad.sin_cos();
         let (sp, cp) = self.pitch_rad.sin_cos();
@@ -295,7 +295,7 @@ mod tests {
         assert!(v.view_proj.is_finite(), "{:?}", v.view_proj);
         let p = v.project(DVec3::ZERO).unwrap();
         assert!(p.x.abs() < 1e-6 && p.y.abs() < 1e-6);
-        // Occhio coincidente col bersaglio: matrice comunque finita.
+        // Eye coincides with the target: the matrix is still finite.
         let v = camera_view(DVec3::ONE, DVec3::ONE, 1.0);
         assert!(v.view_proj.is_finite());
     }
@@ -304,7 +304,7 @@ mod tests {
     fn booster_focus_is_geometric_center() {
         let f = crate::synth::SynthFlight::descent(2).flight();
         let s = f.sample(0.0);
-        // Muso in su: il centro sta 5.6 m sopra il baricentro.
+        // Nose up: the centre sits 5.6 m above the CG.
         let c = booster_focus(&s);
         assert!(
             (c - (s.pos + DVec3::new(0.0, 0.0, 5.6))).length() < 1e-9,

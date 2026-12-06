@@ -1,8 +1,8 @@
-//! Lettura della telemetria Parquet per nome di colonna.
+//! Reading Parquet telemetry by column name.
 //!
-//! Non usa `telemetry::read_parquet`, che rifiuta le versioni dello schema
-//! diverse dalla propria: servono solo le colonne core (presenti dalla v1);
-//! tutto il resto e' opzionale e le colonne sconosciute si ignorano.
+//! Does not use `telemetry::read_parquet`, which rejects schema versions
+//! other than its own: only the core columns are needed (present since v1);
+//! everything else is optional and unknown columns are ignored.
 
 use crate::mesh::{BOOSTER_CG_X_M, BOOSTER_LENGTH_M};
 use arrow::array::{Array, Float64Array};
@@ -16,12 +16,12 @@ use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-/// Chiave dei metadati Parquet con la versione dello schema (come in `telemetry`).
+/// Parquet metadata key holding the schema version (as in `telemetry`).
 pub const SCHEMA_VERSION_KEY: &str = "orb.telemetry.schema_version";
-/// Versioni dello schema note (assente = v1).
+/// Known schema versions (absent = v1).
 pub const KNOWN_VERSIONS: [u32; 3] = [2, 3, 4];
 
-/// Colonne obbligatorie, presenti dalla v1.
+/// Required columns, present since v1.
 pub const CORE_COLUMNS: [&str; 21] = [
     "t",
     "pos_e",
@@ -45,7 +45,7 @@ pub const CORE_COLUMNS: [&str; 21] = [
     "mach",
     "thrust",
 ];
-/// Colonne che il viewer usa se ci sono.
+/// Columns the viewer uses when present.
 pub const OPTIONAL_COLUMNS: [&str; 11] = [
     "throttle_act",
     "gimbal_pitch_act",
@@ -78,15 +78,15 @@ impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, message } => {
-                write!(f, "impossibile aprire {}: {message}", path.display())
+                write!(f, "cannot open {}: {message}", path.display())
             }
-            Self::Parquet(m) => write!(f, "errore Parquet: {m}"),
+            Self::Parquet(m) => write!(f, "Parquet error: {m}"),
             Self::MissingColumns(c) => {
-                write!(f, "colonne obbligatorie mancanti: {}", c.join(", "))
+                write!(f, "missing required columns: {}", c.join(", "))
             }
-            Self::Empty => write!(f, "il file non contiene righe"),
+            Self::Empty => write!(f, "the file has no rows"),
             Self::TimeNotMonotonic { row } => {
-                write!(f, "la colonna t non è finita e crescente alla riga {row}")
+                write!(f, "column t is not finite and increasing at row {row}")
             }
         }
     }
@@ -94,7 +94,7 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Colonne lette, tutte convertite in `f64`.
+/// Columns read, all converted to `f64`.
 #[derive(Debug, Clone, Default)]
 pub struct RawColumns {
     pub schema_version: Option<String>,
@@ -105,8 +105,8 @@ fn parquet_err(e: impl fmt::Display) -> LoadError {
     LoadError::Parquet(e.to_string())
 }
 
-/// Legge le colonne note presenti nel file. Quali colonne ci sono si decide
-/// dallo schema del file, non dai batch: un file di 0 righe puo' non averne.
+/// Reads the known columns present in the file. Which columns exist is decided
+/// by the file schema, not by the batches: a 0-row file may have none.
 pub fn read_columns(path: &Path) -> Result<RawColumns, LoadError> {
     let file = File::open(path).map_err(|e| LoadError::Io {
         path: path.to_path_buf(),
@@ -135,15 +135,15 @@ pub fn read_columns(path: &Path) -> Result<RawColumns, LoadError> {
     for batch in reader {
         let batch = batch.map_err(parquet_err)?;
         for name in &wanted {
-            let col = batch
-                .column_by_name(name)
-                .ok_or_else(|| LoadError::Parquet(format!("colonna {name} assente nel batch")))?;
+            let col = batch.column_by_name(name).ok_or_else(|| {
+                LoadError::Parquet(format!("column {name} missing from the batch"))
+            })?;
             let cast = cast(col, &DataType::Float64).map_err(parquet_err)?;
             let f = cast
                 .as_any()
                 .downcast_ref::<Float64Array>()
-                .ok_or_else(|| LoadError::Parquet(format!("colonna {name}: tipo non numerico")))?;
-            let out = columns.get_mut(name).expect("colonna richiesta");
+                .ok_or_else(|| LoadError::Parquet(format!("column {name}: not a numeric type")))?;
+            let out = columns.get_mut(name).expect("requested column");
             out.extend(f.iter().map(|v| v.unwrap_or(f64::NAN)));
         }
     }
@@ -153,7 +153,7 @@ pub fn read_columns(path: &Path) -> Result<RawColumns, LoadError> {
     })
 }
 
-/// Un volo in `f64`, nel frame ENU del pad.
+/// A flight in `f64`, in the pad ENU frame.
 #[derive(Debug, Clone)]
 pub struct Flight {
     pub schema_version: Option<u32>,
@@ -174,7 +174,7 @@ pub struct Flight {
     pub fault_code: Vec<u32>,
     pub throttle_act: Option<Vec<f64>>,
     pub gimbal_act: Option<Vec<[f64; 2]>>,
-    /// Stima per riga; `None` se non valida o non finita.
+    /// Per-row estimate; `None` if invalid or not finite.
     pub est_pos: Option<Vec<Option<DVec3>>>,
     pub est_t: Option<Vec<f64>>,
     pub pos_sigma: Option<Vec<f64>>,
@@ -251,7 +251,7 @@ impl Flight {
                 let parsed = text.trim().parse::<u32>().ok();
                 if !parsed.is_some_and(|v| KNOWN_VERSIONS.contains(&v)) {
                     warnings.push(format!(
-                        "versione dello schema \"{text}\" non riconosciuta: lettura per nome di colonna"
+                        "schema version \"{text}\" not recognised: reading by column name"
                     ));
                 }
                 parsed
@@ -273,7 +273,7 @@ impl Flight {
             .collect();
         if bad_q > 0 {
             warnings.push(format!(
-                "quaternioni non validi in {bad_q} righe: sostituiti con l'identità"
+                "invalid quaternions in {bad_q} rows: replaced with identity"
             ));
         }
 
@@ -344,13 +344,13 @@ impl Flight {
         self.t.is_empty()
     }
 
-    /// Primo e ultimo istante.
+    /// First and last instant.
     pub fn t_range(&self) -> (f64, f64) {
         (self.t[0], self.t[self.t.len() - 1])
     }
 }
 
-/// Legge un file di telemetria in un `Flight`.
+/// Reads a telemetry file into a `Flight`.
 pub fn load_flight(path: &Path) -> Result<Flight, LoadError> {
     Flight::from_raw(read_columns(path)?)
 }
@@ -598,7 +598,7 @@ mod tests {
             if n.starts_with("dbg_") || *n == "fault_active" {
                 continue;
             }
-            assert!(cols.contains(n), "{n} non e' nello schema di telemetry");
+            assert!(cols.contains(n), "{n} is not in the telemetry schema");
         }
         assert_eq!(SCHEMA_VERSION_KEY, telemetry::SCHEMA_VERSION_KEY);
     }

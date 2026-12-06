@@ -1,5 +1,5 @@
-//! Voli sintetici per test ed esempi: si scrivono come veri file Parquet
-//! (colonne non nullable, tipi come in `telemetry`).
+//! Synthetic flights for tests and examples: written as real Parquet files
+//! (non-nullable columns, types as in `telemetry`).
 
 use crate::flight::RawColumns;
 use crate::flight::{CORE_COLUMNS, Flight, SCHEMA_VERSION_KEY};
@@ -14,7 +14,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Una colonna di un volo sintetico.
+/// One column of a synthetic flight.
 #[derive(Debug, Clone)]
 pub enum Col {
     F64(Vec<f64>),
@@ -40,7 +40,7 @@ impl Col {
     }
 }
 
-/// Un volo sintetico, modificabile prima di scriverlo.
+/// A synthetic flight, modifiable before writing it.
 #[derive(Debug, Clone)]
 pub struct SynthFlight {
     pub columns: Vec<(String, Col)>,
@@ -48,7 +48,7 @@ pub struct SynthFlight {
 }
 
 impl SynthFlight {
-    /// Discesa verticale a 50 m/s da 1000 m, muso in su, motore acceso.
+    /// Vertical descent at 50 m/s from 1000 m, nose up, engine on.
     pub fn descent(rows: usize) -> SynthFlight {
         let t: Vec<f64> = (0..rows).map(|i| 0.1 * i as f64).collect();
         let n = |f: &dyn Fn(f64) -> f64| Col::F64(t.iter().map(|&x| f(x)).collect());
@@ -99,7 +99,7 @@ impl SynthFlight {
         self.columns.first().map_or(0, |(_, c)| c.len())
     }
 
-    /// Sostituisce o aggiunge una colonna.
+    /// Replaces or adds a column.
     pub fn set(&mut self, name: &str, col: Col) -> &mut Self {
         match self.columns.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = col,
@@ -108,7 +108,7 @@ impl SynthFlight {
         self
     }
 
-    /// Toglie una colonna (se c'e').
+    /// Removes a column (if present).
     pub fn remove(&mut self, name: &str) -> &mut Self {
         self.columns.retain(|(n, _)| n != name);
         self
@@ -119,7 +119,7 @@ impl SynthFlight {
         self
     }
 
-    /// Posizione costante (aggiorna `altitude` e la stima, se presenti).
+    /// Constant position (updates `altitude` and the estimate, if present).
     pub fn place(&mut self, pos: [f64; 3]) -> &mut Self {
         let n = self.rows();
         let c = |x: f64| Col::F64(vec![x; n]);
@@ -135,7 +135,7 @@ impl SynthFlight {
         self
     }
 
-    /// Assetto costante `[w, x, y, z]`.
+    /// Constant attitude `[w, x, y, z]`.
     pub fn attitude(&mut self, q: [f64; 4]) -> &mut Self {
         let n = self.rows();
         let c = |x: f64| Col::F64(vec![x; n]);
@@ -145,7 +145,7 @@ impl SynthFlight {
             .set("q_z", c(q[3]))
     }
 
-    /// Motore costante; un motore spento ha risposta (`throttle_act`) 0.
+    /// Constant engine; an engine that is off has response (`throttle_act`) 0.
     pub fn engine(&mut self, on: bool, throttle: f64, thrust: f64) -> &mut Self {
         let n = self.rows();
         let c = |x: f64| Col::F64(vec![x; n]);
@@ -155,7 +155,7 @@ impl SynthFlight {
             .set("throttle_act", c(if on { throttle } else { 0.0 }))
     }
 
-    /// Scrive il volo come Parquet (colonne non nullable).
+    /// Writes the flight as Parquet (non-nullable columns).
     pub fn write_parquet(&self, path: &Path) -> Result<(), ParquetError> {
         let fields: Vec<Field> = self
             .columns
@@ -198,7 +198,7 @@ impl SynthFlight {
         Ok(())
     }
 
-    /// Le colonne come le darebbe `read_columns`, senza passare dal disco.
+    /// The columns as `read_columns` would give them, without going through disk.
     pub fn to_raw(&self) -> RawColumns {
         RawColumns {
             schema_version: self.schema_version.clone(),
@@ -211,6 +211,6 @@ impl SynthFlight {
     }
 
     pub fn flight(&self) -> Flight {
-        Flight::from_raw(self.to_raw()).expect("volo sintetico valido")
+        Flight::from_raw(self.to_raw()).expect("valid synthetic flight")
     }
 }

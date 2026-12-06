@@ -1,17 +1,17 @@
-//! Geometria della scena, costruita una volta sulla CPU.
+//! Scene geometry, built once on the CPU.
 //!
-//! Il booster e' in assi corpo relativi al baricentro (x = asse del muso,
-//! la telemetria da' la posizione del baricentro); terreno e piattaforma
-//! sono forme unitarie che la scena scala.
+//! The booster is in body axes relative to the CG (x = nose axis,
+//! telemetry gives the CG position); terrain and platform
+//! are unit shapes that the scene scales.
 
 use crate::palette::{BOOSTER_BODY, BOOSTER_DARK, GROUND, PAD, PLUME};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::f32::consts::TAU;
 
-/// Lunghezza totale del booster (`vehicles/booster.toml`, Decisione 3).
+/// Total booster length (`vehicles/booster.toml`, Decision 3).
 pub const BOOSTER_LENGTH_M: f64 = 41.2;
-/// Diametro del booster.
+/// Booster diameter.
 pub const BOOSTER_DIAMETER_M: f64 = 3.66;
 /// Reference distance of the CG from the nozzle (`dry_cg_x`): the booster
 /// mesh has its base this far behind its origin. The scene places the mesh
@@ -19,27 +19,27 @@ pub const BOOSTER_DIAMETER_M: f64 = 3.66;
 /// this value is the fallback when the telemetry has no `base_altitude`.
 pub const BOOSTER_CG_X_M: f64 = 15.0;
 
-/// Segmenti attorno all'asse di cilindro e ogiva.
+/// Segments around the cylinder and ogive axis.
 const ROUND_SEGMENTS: u32 = 32;
-/// Segmenti del disco della piattaforma.
+/// Segments of the platform disc.
 const PAD_SEGMENTS: u32 = 48;
 
-/// Lunghezza dell'ogiva (tronco di cono).
+/// Ogive length (truncated cone).
 const NOSE_LENGTH_M: f32 = 2.0;
-/// Raggio della punta dell'ogiva.
+/// Radius of the ogive tip.
 const NOSE_TIP_RADIUS_M: f32 = 1.0;
 
 /// Radius of the plume tip, relative to its base radius.
 const PLUME_TIP_RADIUS: f32 = 0.15;
 
-/// Gambe: attacco e piede (piani x e raggi), lato della sezione quadrata.
+/// Legs: attach point and foot (x planes and radii), side of the square section.
 const LEG_ATTACH_X_M: f32 = -7.0;
 const LEG_ATTACH_R_M: f32 = 1.83;
 const LEG_FOOT_X_M: f32 = -16.0;
 const LEG_FOOT_R_M: f32 = 5.0;
 const LEG_HALF_SIDE_M: f32 = 0.2;
 
-/// Vertice per la pipeline delle mesh.
+/// Vertex for the mesh pipeline.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Vertex {
@@ -48,7 +48,7 @@ pub struct Vertex {
     pub color: [f32; 4],
 }
 
-/// Mesh indicizzata a triangoli.
+/// Indexed triangle mesh.
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
@@ -66,7 +66,7 @@ impl Mesh {
         i
     }
 
-    /// Triangolo con avvolgimento antiorario visto dal lato delle normali.
+    /// Triangle with counter-clockwise winding seen from the normals side.
     fn tri(&mut self, a: u32, b: u32, c: u32) {
         let v = |i: u32| self.vertices[i as usize];
         let p = |i: u32| Vec3::from_array(v(i).pos);
@@ -79,15 +79,15 @@ impl Mesh {
         }
     }
 
-    /// Quadrilatero piano `p0 p1 p2 p3` (in ordine lungo il bordo), normale
-    /// unica.
+    /// Planar quadrilateral `p0 p1 p2 p3` (in order along the edge), normal
+    /// single.
     fn quad(&mut self, p: [Vec3; 4], normal: Vec3, color: [f32; 4]) {
         let i = p.map(|q| self.vertex(q, normal, color));
         self.tri(i[0], i[1], i[2]);
         self.tri(i[0], i[2], i[3]);
     }
 
-    /// Tronco di cono lungo x da `(x0, r0)` a `(x1, r1)`, normali lisce.
+    /// Truncated cone along x from `(x0, r0)` to `(x1, r1)`, smooth normals.
     fn frustum(&mut self, x0: f32, r0: f32, x1: f32, r1: f32, color: [f32; 4]) {
         let base = self.vertices.len() as u32;
         let len = x1 - x0;
@@ -106,7 +106,7 @@ impl Mesh {
         }
     }
 
-    /// Disco nel piano `x = x0` con normale `±x`.
+    /// Disc in the plane `x = x0` with normal `±x`.
     fn cap_x(&mut self, x0: f32, r: f32, facing: f32, color: [f32; 4]) {
         let normal = Vec3::new(facing, 0.0, 0.0);
         let center = self.vertex(Vec3::new(x0, 0.0, 0.0), normal, color);
@@ -121,14 +121,14 @@ impl Mesh {
         }
     }
 
-    /// Gamba all'angolo `phi` (nel piano y-z, da +y verso +z): prisma con le
-    /// facce terminali nei piani `x = LEG_ATTACH_X_M` e `x = LEG_FOOT_X_M`.
+    /// Leg at angle `phi` (in the y-z plane, from +y towards +z): prism with
+    /// end faces in the planes `x = LEG_ATTACH_X_M` and `x = LEG_FOOT_X_M`.
     fn leg(&mut self, phi: f32, color: [f32; 4]) {
         let (s, c) = phi.sin_cos();
         let radial = Vec3::new(0.0, c, s);
         let tangent = Vec3::new(0.0, -s, c);
         let h = LEG_HALF_SIDE_M;
-        // Angoli della sezione, in ordine attorno all'asse.
+        // Section corner angles, in order around the axis.
         let offsets = [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(a, b)| a * radial + b * tangent);
         let attach = Vec3::new(LEG_ATTACH_X_M, 0.0, 0.0) + LEG_ATTACH_R_M * radial;
         let foot = Vec3::new(LEG_FOOT_X_M, 0.0, 0.0) + LEG_FOOT_R_M * radial;
@@ -139,7 +139,7 @@ impl Mesh {
             let j = (k + 1) % 4;
             let p = [top[k], top[j], bottom[j], bottom[k]];
             let mut n = (p[1] - p[0]).cross(p[3] - p[0]).normalize();
-            // Normale uscente dall'asse della gamba.
+            // Normal pointing out from the leg axis.
             let center = (p[0] + p[1] + p[2] + p[3]) * 0.25;
             if n.dot(center - mid) < 0.0 {
                 n = -n;
@@ -151,8 +151,8 @@ impl Mesh {
     }
 }
 
-/// Booster in assi corpo relativi al baricentro: corpo cilindrico, ogiva a
-/// tronco di cono, tappi e quattro gambe aperte.
+/// Booster in body axes relative to the CG: cylindrical body, ogive as a
+/// truncated cone, end caps and four open legs.
 pub fn booster_mesh() -> Mesh {
     let mut m = Mesh::default();
     let r = (BOOSTER_DIAMETER_M / 2.0) as f32;
@@ -216,7 +216,7 @@ pub fn ground_mesh() -> Mesh {
     m
 }
 
-/// Disco di raggio 1 nel piano z = 0, normale +z.
+/// Disc of radius 1 in the plane z = 0, normal +z.
 pub fn pad_mesh() -> Mesh {
     let mut m = Mesh::default();
     let center = m.vertex(Vec3::ZERO, Vec3::Z, PAD);
@@ -251,10 +251,10 @@ mod tests {
         assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
         for v in &m.vertices {
             let n = Vec3::from_array(v.normal).length();
-            assert!((n - 1.0).abs() < 1e-5, "normale di norma {n}");
+            assert!((n - 1.0).abs() < 1e-5, "normal of norm {n}");
             assert!(Vec3::from_array(v.pos).is_finite());
         }
-        // Ogni triangolo e' antiorario visto dal lato delle normali.
+        // Every triangle is counter-clockwise seen from the normals side.
         for t in m.indices.as_chunks::<3>().0 {
             let v = t.map(|i| m.vertices[i as usize]);
             let p = v.map(|x| Vec3::from_array(x.pos));

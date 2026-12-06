@@ -1,26 +1,26 @@
-//! Campionamento di un `Flight` a un istante qualsiasi della timeline.
+//! Sampling a `Flight` at any instant of the timeline.
 
 use crate::flight::Flight;
 use glam::{DQuat, DVec3};
 
-/// Stato del volo a un istante: grandezze continue interpolate, discrete
-/// mantenute dalla riga precedente (zero-order hold).
+/// Flight state at an instant: continuous quantities interpolated, discrete ones
+/// held from the previous row (zero-order hold).
 #[derive(Clone, Copy, Debug)]
 pub struct Sample {
     pub t: f64,
-    /// Indice della riga precedente (o uguale) all'istante.
+    /// Index of the row preceding (or equal to) the instant.
     pub index: usize,
     pub pos: DVec3,
     pub vel: DVec3,
     pub att: DQuat,
     pub throttle: f64,
     pub thrust: f64,
-    /// Livello del pennacchio in [0, 1].
+    /// Plume level in [0, 1].
     pub plume: f64,
     pub altitude: f64,
     pub mach: f64,
     pub prop_mass: f64,
-    /// `[pitch, yaw]`: `gimbal_act` se c'e', altrimenti il comando.
+    /// `[pitch, yaw]`: `gimbal_act` if present, otherwise the command.
     pub gimbal: [f64; 2],
     pub engine_on: bool,
     pub mode: u32,
@@ -32,8 +32,8 @@ pub struct Sample {
     pub cg_to_base: f64,
 }
 
-/// Livello del pennacchio (Decisione 5): 0 senza spinta; altrimenti la
-/// risposta del motore se nota, o il comando con motore acceso.
+/// Plume level (Decision 5): 0 without thrust; otherwise the
+/// engine response if known, or the command with the engine on.
 pub fn plume_level(thrust: f64, engine_on: bool, throttle: f64, throttle_act: Option<f64>) -> f64 {
     if !thrust.is_finite() || thrust <= 0.0 {
         return 0.0;
@@ -59,13 +59,13 @@ fn lerp2(a: [f64; 2], b: [f64; 2], w: f64) -> [f64; 2] {
 }
 
 impl Flight {
-    /// Ultimo `i` con `t[i] <= t`, limitato a `[0, len - 1]`.
+    /// Last `i` with `t[i] <= t`, clamped to `[0, len - 1]`.
     pub fn index_at(&self, t: f64) -> usize {
         let n = self.t.partition_point(|&x| x <= t);
         n.saturating_sub(1).min(self.t.len() - 1)
     }
 
-    /// Stato interpolato all'istante `t` (limitato a `t_range()`).
+    /// State interpolated at instant `t` (clamped to `t_range()`).
     pub fn sample(&self, t: f64) -> Sample {
         let (t0, t1) = self.t_range();
         let t = if t.is_nan() { t0 } else { t.clamp(t0, t1) };
@@ -105,7 +105,7 @@ impl Flight {
         }
     }
 
-    /// AABB delle posizioni finite e delle stime presenti.
+    /// AABB of the finite positions and of the estimates present.
     pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
         let est = self.est_pos.iter().flatten().flatten().copied();
         self.pos
