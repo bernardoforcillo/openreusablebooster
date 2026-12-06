@@ -4,8 +4,8 @@
 mod common;
 
 use common::{
-    UP, count, gpu, is_booster, is_est_traj, is_grid, is_ground, is_pad, is_plume, is_sky,
-    is_thrust, is_true_traj, is_velocity, still,
+    UP, count, gpu, is_booster, is_est_traj, is_grid, is_ground, is_marker, is_pad, is_plume,
+    is_sky, is_thrust, is_true_traj, is_velocity, still,
 };
 use glam::{DVec3, Mat4, Vec3};
 use viewer::camera::{Camera, CameraMode, Orbit, booster_focus, camera_view};
@@ -340,4 +340,54 @@ fn grid_lines_continuous_in_orbit_view() {
             );
         }
     }
+}
+
+#[test]
+fn booster_marked_at_orbit_fit_distance() {
+    let Some(gpu) = gpu() else { return };
+    // 5 km descent seen by the fitted orbit camera (~7.8 km away) with all
+    // the overlays on, as in the window: the booster alone is ~0.4 x 4 px,
+    // the marker around it ~19 px across at 960 px of height.
+    let (w, h) = (1280, 960);
+    let flight = tall_descent(5000.0).flight();
+    let mut cam = Camera::for_flight(&flight);
+    cam.mode = CameraMode::Orbit;
+    assert!(cam.orbit.distance_m > 7000.0, "{}", cam.orbit.distance_m);
+    for t in [2.0, 5.0, 9.0] {
+        let s = flight.sample(t);
+        let view = cam.view(&s, w as f32 / h as f32);
+        let frame = build_scene(&flight, &s, view, &SceneOptions::default());
+        let mut r = SceneRenderer::new(gpu, COLOR_FORMAT);
+        let img = render_scene_image(gpu, &mut r, &frame, w, h);
+        let (x, y) = view.to_pixel(booster_focus(&s), w, h).expect("visible");
+        let (x, y) = (x as u32, y as u32);
+        let near = count(&img, x - 15, y - 15, x + 16, y + 16, is_marker);
+        let all = whole(&img, is_marker);
+        println!("t = {t}: marker pixels {near} near the booster, {all} in the image");
+        assert!(
+            near >= 40,
+            "t = {t}: marker pixels near the booster: {near}"
+        );
+        assert_eq!(near, all, "t = {t}: marker pixels away from the booster");
+        // Centred: as many marker pixels left and right of the booster.
+        let left = count(&img, x - 15, y - 15, x, y + 16, is_marker);
+        let right = count(&img, x + 1, y - 15, x + 16, y + 16, is_marker);
+        assert!(
+            left.abs_diff(right) <= 4,
+            "t = {t}: left {left}, right {right}"
+        );
+        // The marker is hollow: it does not hide the booster centre.
+        assert!(
+            !is_marker(img.pixel(x, y)),
+            "t = {t}: marker over the centre"
+        );
+    }
+    // The follow camera (120 m) shows the booster itself: no marker.
+    cam.mode = CameraMode::Follow;
+    let s = flight.sample(5.0);
+    let view = cam.view(&s, w as f32 / h as f32);
+    let frame = build_scene(&flight, &s, view, &SceneOptions::default());
+    let mut r = SceneRenderer::new(gpu, COLOR_FORMAT);
+    let img = render_scene_image(gpu, &mut r, &frame, w, h);
+    assert_eq!(whole(&img, is_marker), 0);
 }

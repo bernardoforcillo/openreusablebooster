@@ -42,3 +42,6 @@ pub const THRUST: [f32; 4] = [1.0, 0.15, 0.10, 1.0];
 
 /// Ground grid around the pad. sRGB ≈ (124, 135, 124).
 pub const GRID: [f32; 4] = [0.20, 0.24, 0.20, 1.0];
+
+/// Marker of the booster position in far views. sRGB ≈ (108, 255, 108).
+pub const BOOSTER_MARKER: [f32; 4] = [0.15, 1.0, 0.15, 1.0];

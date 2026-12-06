@@ -4,10 +4,10 @@
 //! origin): the translation is `view.rel(p)`, computed in `f64` and then
 //! reduced to `f32`.
 
-use crate::camera::CameraView;
+use crate::camera::{CameraView, booster_focus};
 use crate::flight::Flight;
 use crate::mesh::BOOSTER_CG_X_M;
-use crate::palette::{EST_TRAJ, GRID, THRUST, TRUE_TRAJ, VELOCITY};
+use crate::palette::{BOOSTER_MARKER, EST_TRAJ, GRID, THRUST, TRUE_TRAJ, VELOCITY};
 use crate::sample::Sample;
 use bytemuck::{Pod, Zeroable};
 use glam::{DQuat, DVec3, Mat4, Vec3};
@@ -27,6 +27,13 @@ pub const PLUME_MAX_LENGTH_M: f64 = 25.0;
 pub const PLUME_RADIUS_M: f64 = 1.2;
 /// Side of the three-axis cross drawn on the current estimate.
 pub const EST_MARKER_M: f64 = 4.0;
+/// Half diagonal of the booster marker, as a fraction of its distance from
+/// the eye: about 7 px (14 px across) at 720 px of height, whatever the
+/// distance.
+pub const MARKER_FRACTION: f64 = 0.008;
+/// The booster marker is drawn only from this far (the booster is then
+/// under about 35 px tall at 720 px of height).
+pub const MARKER_MIN_DISTANCE_M: f64 = 1000.0;
 /// Half side of the ground grid around the pad.
 pub const GRID_HALF_M: f64 = 1000.0;
 /// Spacing of the ground grid lines.
@@ -216,6 +223,19 @@ impl Lines<'_> {
         }
     }
 
+    /// Diamond facing the eye with half diagonal `half`, centred on `p`.
+    fn diamond(&mut self, p: DVec3, half: f64, color: [f32; 4]) {
+        let dir = p - self.view.eye;
+        let right = dir.cross(DVec3::Z).try_normalize().unwrap_or(DVec3::X);
+        let Some(up) = right.cross(dir).try_normalize() else {
+            return;
+        };
+        let corners = [right, up, -right, -up].map(|a| p + half * a);
+        for k in 0..4 {
+            self.segment(corners[k], corners[(k + 1) % 4], color);
+        }
+    }
+
     /// Three-axis cross of side `side` centred on `p`.
     fn cross(&mut self, p: DVec3, side: f64, color: [f32; 4]) {
         let h = side / 2.0;
@@ -296,6 +316,16 @@ pub fn build_scene(
         view: &view,
         out: Vec::new(),
     };
+    // In far views (the fitted orbit camera is 7-8 km from a 5 km flight)
+    // the booster is a few pixels: two concentric diamonds of constant
+    // screen size mark where it is.
+    let focus = booster_focus(sample);
+    let distance = (focus - eye).length();
+    if focus.is_finite() && distance >= MARKER_MIN_DISTANCE_M {
+        let half = MARKER_FRACTION * distance;
+        overlay.diamond(focus, half, BOOSTER_MARKER);
+        overlay.diamond(focus, 0.85 * half, BOOSTER_MARKER);
+    }
     if opts.estimate
         && let Some(p) = sample.est_pos
         && p.is_finite()
@@ -328,7 +358,7 @@ pub fn build_scene(
 mod tests {
     use super::*;
     use crate::camera::{Orbit, booster_focus, camera_view};
-    use crate::palette::{EST_TRAJ, GRID, THRUST, TRUE_TRAJ, VELOCITY};
+    use crate::palette::{BOOSTER_MARKER, EST_TRAJ, GRID, THRUST, TRUE_TRAJ, VELOCITY};
     use crate::synth::{Col, SynthFlight};
 
     fn find(frame: &SceneFrame, kind: MeshKind) -> Option<MeshDraw> {
@@ -540,6 +570,53 @@ mod tests {
         );
         let plume = find(&on, MeshKind::Plume).expect("plume");
         assert!(plume.unlit);
+    }
+
+    #[test]
+    fn marker_only_in_far_views_and_constant_on_screen() {
+        let f = SynthFlight::descent(101).flight();
+        let s = f.sample(5.0);
+        let focus = booster_focus(&s);
+        let opts = SceneOptions::default();
+        // Default follow view (120 m): no marker.
+        assert!(vertices_of(&scene_at(&f, 5.0, &opts), BOOSTER_MARKER).is_empty());
+
+        // Two diamonds (8 segments); the screen size does not depend on the
+        // distance.
+        let screen_size = |d: f64| {
+            let orbit = Orbit {
+                distance_m: d,
+                ..Orbit::FOLLOW_DEFAULT
+            };
+            let view = camera_view(orbit.eye(focus), focus, 1.0);
+            let frame = build_scene(&f, &s, view, &opts);
+            let marker = vertices_of(&frame, BOOSTER_MARKER);
+            assert_eq!(marker.len(), 16, "at {d} m");
+            let px: Vec<(f32, f32)> = marker
+                .iter()
+                .map(|v| {
+                    let world = view.eye + Vec3::from_array(v.pos).as_dvec3();
+                    view.to_pixel(world, 720, 720).expect("in front")
+                })
+                .collect();
+            let (cx, cy) = view.to_pixel(focus, 720, 720).unwrap();
+            px.iter()
+                .map(|(x, y)| (x - cx).abs().max((y - cy).abs()))
+                .fold(0.0_f32, f32::max)
+        };
+        let near = screen_size(1.01 * MARKER_MIN_DISTANCE_M);
+        let far = screen_size(50_000.0);
+        assert!((6.0..=8.0).contains(&near), "{near} px");
+        assert!((near - far).abs() < 0.2, "{near} px vs {far} px");
+
+        // Not finite: no marker.
+        let mut synth = SynthFlight::descent(101);
+        synth.set("pos_e", Col::F64(vec![f64::NAN; 101]));
+        let f = synth.flight();
+        let s = f.sample(5.0);
+        let view = camera_view(DVec3::new(0.0, -5000.0, 2000.0), DVec3::ZERO, 1.0);
+        let frame = build_scene(&f, &s, view, &opts);
+        assert!(vertices_of(&frame, BOOSTER_MARKER).is_empty());
     }
 
     #[test]

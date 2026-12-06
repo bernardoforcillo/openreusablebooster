@@ -128,3 +128,8 @@ pub fn is_grid(p: [u8; 4]) -> bool {
     let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
     (110..=150).contains(&g) && g - r >= 5 && g - b >= 5 && (r - b).abs() <= 10
 }
+
+/// Booster marker: bright green, sRGB ≈ (108, 255, 108).
+pub fn is_marker(p: [u8; 4]) -> bool {
+    p[1] >= 220 && p[0] <= 160 && p[2] <= 160
+}
