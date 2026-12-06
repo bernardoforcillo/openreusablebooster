@@ -1103,10 +1103,12 @@ dependencies = [
  "rand",
  "rand_chacha",
  "rand_distr",
+ "serde",
  "sim-core",
  "sim-models",
  "telemetry",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
