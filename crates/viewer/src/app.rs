@@ -13,6 +13,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 /// How the window starts and (for tests) when it stops.
@@ -84,7 +85,7 @@ struct App {
     last_tick: Option<Instant>,
     /// When egui wants the next frame (tooltips, animations).
     redraw_at: Option<Instant>,
-    shift: bool,
+    mods: ModifiersState,
     cursor: Option<PhysicalPosition<f64>>,
     dragging: bool,
 }
@@ -103,7 +104,7 @@ pub fn run(flight: Flight, state: ViewerState, opts: WindowOptions) -> Result<()
         frames: 0,
         last_tick: None,
         redraw_at: None,
-        shift: false,
+        mods: ModifiersState::empty(),
         cursor: None,
         dragging: false,
     };
@@ -169,11 +170,11 @@ impl App {
         let ctx = g.renderer.egui_ctx();
         match event {
             WindowEvent::ModifiersChanged(m) => {
-                self.shift = m.state().shift_key();
+                self.mods = m.state();
                 false
             }
             WindowEvent::Focused(false) => {
-                self.shift = false;
+                self.mods = ModifiersState::empty();
                 self.dragging = false;
                 false
             }
@@ -184,7 +185,10 @@ impl App {
                 {
                     return false;
                 }
-                match key_action(&event.logical_key, self.shift) {
+                if !shortcut_allowed(self.mods) {
+                    return false;
+                }
+                match key_action(&event.logical_key, self.mods.shift_key()) {
                     // Held keys repeat only for seeking.
                     Some(a) if !event.repeat || matches!(a, Action::Nudge(_)) => {
                         self.state.apply(a);
@@ -394,5 +398,36 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Release the surface and the device before the window goes away.
         self.gfx = None;
+    }
+}
+
+/// Whether a key press may trigger a viewer shortcut. Chords with Ctrl
+/// (egui commands such as Ctrl +/- zoom, Ctrl+C) or Super belong to egui
+/// or the OS. Ctrl+Alt stays allowed: Windows reports AltGr as Ctrl+Alt,
+/// and on the Italian layout `[` and `]` are typed with AltGr.
+fn shortcut_allowed(mods: ModifiersState) -> bool {
+    !(mods.control_key() && !mods.alt_key()) && !mods.super_key()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_gate() {
+        assert!(shortcut_allowed(ModifiersState::empty()));
+        assert!(shortcut_allowed(ModifiersState::SHIFT));
+        assert!(shortcut_allowed(ModifiersState::ALT));
+        assert!(shortcut_allowed(
+            ModifiersState::CONTROL | ModifiersState::ALT
+        ));
+        assert!(!shortcut_allowed(ModifiersState::CONTROL));
+        assert!(!shortcut_allowed(
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        ));
+        assert!(!shortcut_allowed(ModifiersState::SUPER));
+        assert!(!shortcut_allowed(
+            ModifiersState::SUPER | ModifiersState::ALT
+        ));
     }
 }
