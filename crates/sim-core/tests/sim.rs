@@ -50,6 +50,14 @@ fn run(s: Scenario, fsw: &mut dyn FlightComputer) -> RunResult {
     Simulation::new(vehicle(), s).unwrap().run(fsw)
 }
 
+/// Tutte le colonne finite, tranne il canale di debug (NaN se assente).
+fn finite_except_debug(r: &TelemetryRow) -> bool {
+    TelemetryRow::COLUMNS
+        .iter()
+        .zip(r.values())
+        .all(|(n, x)| n.starts_with("dbg_") || x.is_finite())
+}
+
 /// FSW di test: comanda sempre `CommandFrame::SAFE`.
 struct NullFsw;
 
@@ -163,12 +171,7 @@ fn drag_slows_drop() {
     let v_air = air.touchdown.unwrap().vel_enu.norm();
     assert!(v_air < v_vac, "{v_air} vs {v_vac}");
     // Caduta di coda (motore avanti): aoa ~180 deg, nessun NaN, Mach > 0.
-    assert!(
-        air.telemetry
-            .rows
-            .iter()
-            .all(|r| r.values().iter().all(|x| x.is_finite()))
-    );
+    assert!(air.telemetry.rows.iter().all(finite_except_debug));
     assert!(air.telemetry.rows.iter().any(|r| r.mach > 0.5));
 }
 
@@ -454,12 +457,7 @@ fn above_86_km_is_finite() {
         }),
         &mut NullFsw,
     );
-    assert!(
-        r.telemetry
-            .rows
-            .iter()
-            .all(|r| r.values().iter().all(|x| x.is_finite()))
-    );
+    assert!(r.telemetry.rows.iter().all(finite_except_debug));
 }
 
 #[test]
@@ -1020,4 +1018,102 @@ fn throttle_response_follows_ignition_delay_and_first_order_lag() {
             assert!((row.thrust - row.throttle_act * 914e3).abs() < 1e-6 * 914e3);
         }
     }
+}
+
+// ---- Task 2 (Piano 2): canale di debug, stato finale, velocita' angolare ----
+
+/// FSW con canale di debug fisso.
+struct DebugFsw;
+
+impl FlightComputer for DebugFsw {
+    fn step(&mut self, _t: TimeNs, _s: &SensorFrame) -> CommandFrame {
+        CommandFrame::SAFE
+    }
+    fn status(&self) -> FswStatus {
+        FswStatus::default()
+    }
+    fn debug(&self) -> msgs::FswDebug {
+        msgs::FswDebug {
+            h_stop_m: 123.0,
+            nav_rejects: 7,
+            att_sigma_rad: 0.01,
+            ..Default::default()
+        }
+    }
+}
+
+/// FSW che dichiara Abort dal primo passo con t >= 1.0 s.
+struct AbortAtFsw {
+    aborted: bool,
+}
+
+impl FlightComputer for AbortAtFsw {
+    fn step(&mut self, t: TimeNs, _s: &SensorFrame) -> CommandFrame {
+        self.aborted = t.as_secs_f64() >= 1.0;
+        CommandFrame::SAFE
+    }
+    fn status(&self) -> FswStatus {
+        if self.aborted {
+            FswStatus {
+                mode: FswMode::Abort,
+                fault_code: 0x0080,
+            }
+        } else {
+            FswStatus::default()
+        }
+    }
+}
+
+#[test]
+fn debug_columns_nan_without_debug() {
+    let r = run(scenario(|_| {}), &mut NullFsw);
+    assert!(!r.telemetry.rows.is_empty());
+    for row in &r.telemetry.rows {
+        assert!(row.dbg_h_stop.is_nan() && row.dbg_pos_sigma.is_nan());
+        assert_eq!(row.dbg_nav_rejects, 0);
+    }
+}
+
+#[test]
+fn debug_columns_record_fsw_debug() {
+    let r = run(scenario(|_| {}), &mut DebugFsw);
+    for row in &r.telemetry.rows[1..] {
+        assert_eq!(row.dbg_h_stop, 123.0);
+        assert_eq!(row.dbg_nav_rejects, 7);
+        assert_eq!(
+            row.dbg_att_sigma_deg.to_bits(),
+            0.01f64.to_degrees().to_bits()
+        );
+        assert!(row.dbg_k_cal.is_nan());
+    }
+}
+
+#[test]
+fn final_status_and_first_abort() {
+    let r = run(scenario(|_| {}), &mut AbortAtFsw { aborted: false });
+    assert_eq!(r.first_abort_t, Some(1.0));
+    assert_eq!(
+        r.final_status,
+        FswStatus {
+            mode: FswMode::Abort,
+            fault_code: 0x0080
+        }
+    );
+}
+
+#[test]
+fn no_abort_reports_none() {
+    let r = run(scenario(|_| {}), &mut NullFsw);
+    assert_eq!(r.first_abort_t, None);
+    assert_eq!(r.final_status, FswStatus::default());
+}
+
+#[test]
+fn touchdown_reports_body_rate() {
+    let r = run(
+        scenario(|s| s.initial.omega_b = [0.0, 0.02, 0.0]),
+        &mut NullFsw,
+    );
+    let td = r.touchdown.expect("contatto");
+    assert!((td.omega_b.y - 0.02).abs() < 1e-9, "{}", td.omega_b.y);
 }
