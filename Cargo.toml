@@ -31,6 +31,7 @@ arrow = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+glam = { version = "0.34.3", features = ["bytemuck"] }
 
 # I test integrano corse da decine di secondi simulati a 1 kHz e i test a ciclo
 # chiuso del FSW: con opt-level 0 una caduta da 5 km richiede ~1 minuto.
