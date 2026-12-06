@@ -170,3 +170,26 @@ fn cli_camera_flag_changes_image() {
     let p = [follow[i], follow[i + 1], follow[i + 2], follow[i + 3]];
     assert!(is_booster(p), "follow centre pixel {p:?}");
 }
+
+#[test]
+fn tiny_size_with_ui_does_not_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("still.parquet");
+    still([0.0, 0.0, 1000.0], UP).write_parquet(&path).unwrap();
+    let png_path = dir.path().join("out.png");
+    let out = viewer()
+        .arg(&path)
+        .arg("--screenshot")
+        .arg(&png_path)
+        .args(["--size", "16x16"])
+        .output()
+        .unwrap();
+    if skipped_for_gpu(&out) {
+        return;
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    let (w, h, _) = read_png(&png_path);
+    assert_eq!((w, h), (16, 16));
+}

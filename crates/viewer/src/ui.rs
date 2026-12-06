@@ -1,15 +1,175 @@
-//! egui panels drawn over the scene: status bar and timeline.
+//! egui panels drawn over the scene: status bar, timeline and charts.
 
 use crate::camera::CameraMode;
+use crate::charts::ChartSeries;
 use crate::flight::Flight;
 use crate::sample::Sample;
 use crate::state::ViewerState;
 use crate::timeline::SPEEDS;
+use egui::Color32;
+use egui::text::{LayoutJob, TextFormat};
+use egui_plot::{Line, LineStyle, Plot, VLine};
 
 /// Vertical inner margin of the top and bottom bars, in points. Larger than
 /// egui's default (2) so that the outer rows of pixels are always plain
 /// panel fill.
 const BAR_MARGIN_Y: i8 = 6;
+
+/// Width of the chart panel, in points, margins included.
+pub const CHARTS_WIDTH: f32 = 360.0;
+/// The chart panel is shown only on screens at least this wide, in points,
+/// so the scene keeps at least half of the width (Decision 13).
+pub const CHARTS_MIN_SCREEN_WIDTH: f32 = 2.0 * CHARTS_WIDTH;
+/// Limits of the height of one chart, in points.
+const CHART_HEIGHT_MIN: f32 = 20.0;
+const CHART_HEIGHT_MAX: f32 = 110.0;
+
+/// Mode colours: abort red, landing burn orange, touchdown green, the rest
+/// grey.
+const MODE_ABORT: Color32 = Color32::from_rgb(255, 90, 90);
+const MODE_LANDING_BURN: Color32 = Color32::from_rgb(255, 165, 60);
+const MODE_TOUCHDOWN: Color32 = Color32::from_rgb(110, 220, 110);
+const MODE_OTHER: Color32 = Color32::from_gray(170);
+/// Latched faults.
+const FAULT: Color32 = Color32::from_rgb(255, 90, 90);
+
+/// Chart line colours.
+const ALTITUDE_LINE: Color32 = Color32::from_rgb(255, 225, 90);
+const SPEED_LINE: Color32 = Color32::from_rgb(90, 230, 255);
+const THROTTLE_CMD_LINE: Color32 = Color32::from_gray(220);
+const THROTTLE_ACT_LINE: Color32 = Color32::from_rgb(255, 165, 60);
+const EST_ERROR_LINE: Color32 = Color32::from_rgb(240, 90, 240);
+const SIGMA_LINE: Color32 = Color32::from_gray(150);
+/// Current-time cursor in every chart.
+const CURSOR_LINE: Color32 = Color32::from_rgb(255, 255, 255);
+
+/// Injected fault classes in `fault_active` (sim-core fault injection).
+const INJECTED: [(u32, &str); 4] = [(1, "imu"), (2, "gnss"), (4, "radar"), (8, "thrust")];
+
+/// Name of an FSW mode code (`msgs::FswMode::code`).
+pub fn mode_name(code: u32) -> &'static str {
+    match code {
+        0 => "Coast",
+        1 => "Ignition",
+        2 => "LandingBurn",
+        3 => "Touchdown",
+        4 => "Abort",
+        _ => "unknown",
+    }
+}
+
+fn mode_color(code: u32) -> Color32 {
+    match code {
+        2 => MODE_LANDING_BURN,
+        3 => MODE_TOUCHDOWN,
+        4 => MODE_ABORT,
+        _ => MODE_OTHER,
+    }
+}
+
+/// Names of the bits set in `fault_code`, in bit order, from
+/// `msgs::fault::ALL` (Decision 10); unknown bits are `bit N`.
+pub fn fault_names(bits: u32) -> Vec<String> {
+    (0..u32::BITS)
+        .filter(|b| bits & (1 << b) != 0)
+        .map(|b| {
+            msgs::fault::ALL
+                .iter()
+                .find(|(mask, _)| u32::from(*mask) == 1 << b)
+                .map_or_else(|| format!("bit {b}"), |(_, name)| (*name).to_string())
+        })
+        .collect()
+}
+
+/// Names of the injected fault classes in `fault_active`, in bit order;
+/// unknown bits are left out.
+pub fn injected_names(bits: u32) -> Vec<&'static str> {
+    INJECTED
+        .iter()
+        .filter(|(mask, _)| bits & mask != 0)
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+/// Status of the flight at one instant, split into the parts the top bar
+/// colours separately.
+struct Status {
+    time: String,
+    mode: u32,
+    /// `None` without latched faults.
+    faults: Option<String>,
+    /// `None` when `fault_active` is missing or zero.
+    injected: Option<String>,
+}
+
+impl Status {
+    fn of(sample: &Sample) -> Status {
+        let faults = fault_names(sample.fault_code);
+        let injected = sample.fault_active.filter(|&b| b != 0).map(|b| {
+            let names = injected_names(b);
+            if names.is_empty() {
+                format!("0x{b:x}")
+            } else {
+                names.join(", ")
+            }
+        });
+        Status {
+            time: format!("t = {:.2} s", sample.t),
+            mode: sample.mode,
+            faults: (!faults.is_empty()).then(|| faults.join(", ")),
+            injected,
+        }
+    }
+}
+
+/// One-line status: time, FSW mode, latched faults and, when present and
+/// non-zero, the injected faults. For example
+/// `t = 12.34 s | mode: Abort | faults: thrust_deficit | injected: thrust`.
+pub fn status_text(sample: &Sample) -> String {
+    let s = Status::of(sample);
+    let mut text = format!(
+        "{} | mode: {} | faults: {}",
+        s.time,
+        mode_name(s.mode),
+        s.faults.as_deref().unwrap_or("none")
+    );
+    if let Some(inj) = &s.injected {
+        text.push_str(&format!(" | injected: {inj}"));
+    }
+    text
+}
+
+/// Status parts of `status_text`, with the mode and the faults coloured.
+fn status_bar(ui: &mut egui::Ui, sample: &Sample) {
+    let s = Status::of(sample);
+    ui.label(s.time);
+    ui.separator();
+    ui.label("mode:");
+    ui.colored_label(mode_color(s.mode), mode_name(s.mode));
+    ui.separator();
+    ui.label("faults:");
+    match s.faults {
+        Some(f) => ui.colored_label(FAULT, f),
+        None => ui.label("none"),
+    };
+    if let Some(inj) = s.injected {
+        ui.separator();
+        ui.label("injected:");
+        ui.colored_label(FAULT, inj);
+    }
+}
+
+/// Height of each of the four charts: what is left after the titles and
+/// the three gaps between charts, split in four and limited to
+/// `[20, 110]` points.
+pub fn chart_height(available: f32, titles: f32, item_spacing: f32) -> f32 {
+    let h = (available - titles - 3.0 * item_spacing) / 4.0;
+    if h.is_nan() {
+        CHART_HEIGHT_MIN
+    } else {
+        h.clamp(CHART_HEIGHT_MIN, CHART_HEIGHT_MAX)
+    }
+}
 
 /// Speed as shown in the UI: `×0.5`, `×1`, `×10`.
 fn speed_label(speed: f64) -> String {
@@ -19,8 +179,9 @@ fn speed_label(speed: f64) -> String {
 /// Draws the panels into the root `ui` and returns the central rectangle
 /// (in points) they leave free for the scene.
 ///
-/// Panel order matters: `top`, then `bottom` (and, from Task 8, `right`),
-/// so the top and bottom bars span the full width. There is no
+/// Panel order matters: `top`, then `bottom`, then `right` (charts, only
+/// on screens at least `CHARTS_MIN_SCREEN_WIDTH` wide), so the top and
+/// bottom bars span the full width. There is no
 /// `CentralPanel`: the scene area must not be egui's, or the pointer would
 /// always be over egui and the camera would never get the mouse.
 pub fn draw_ui(
@@ -38,7 +199,7 @@ pub fn draw_ui(
                 ui.label(&state.file_label);
                 ui.separator();
             }
-            ui.label(format!("t = {:.2} s", sample.t));
+            status_bar(ui, sample);
             for w in &flight.warnings {
                 ui.separator();
                 ui.colored_label(egui::Color32::YELLOW, w);
@@ -50,7 +211,106 @@ pub fn draw_ui(
         .frame(bar_frame)
         .show(ui, |ui| timeline_bar(ui, state));
 
+    if ui.ctx().content_rect().width() >= CHARTS_MIN_SCREEN_WIDTH {
+        let range = (state.playback.t_start, state.playback.t_end);
+        egui::Panel::right("charts")
+            .exact_size(CHARTS_WIDTH)
+            .resizable(false)
+            .show(ui, |ui| charts_panel(ui, &state.charts, range, sample.t));
+    }
+
     ui.available_rect_before_wrap()
+}
+
+/// A text with coloured parts, laid out as one label row.
+fn title(ui: &egui::Ui, parts: &[(&str, Color32)]) -> LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    for (text, color) in parts {
+        job.append(text, 0.0, TextFormat::simple(font.clone(), *color));
+    }
+    job
+}
+
+/// Four charts (altitude, speed, throttle, estimate error) with a cursor at
+/// the current time, sized to fit the panel height and inside a vertical
+/// scroll area for when they cannot.
+fn charts_panel(ui: &mut egui::Ui, charts: &ChartSeries, t_range: (f64, f64), t: f64) {
+    let spacing = ui.spacing().item_spacing.y;
+    let title_h = ui.text_style_height(&egui::TextStyle::Body);
+    let height = chart_height(ui.available_height(), 4.0 * (title_h + spacing), spacing);
+    let text = ui.visuals().text_color();
+    let chart = |id: &str, height: f32| {
+        Plot::new(id)
+            .height(height)
+            .allow_zoom(false)
+            .allow_drag(false)
+            .allow_scroll(false)
+            .allow_boxed_zoom(false)
+            .allow_double_click_reset(false)
+            .include_x(t_range.0)
+            .include_x(t_range.1)
+    };
+    let line = |name: &str, points: &[[f64; 2]], color: Color32| {
+        Line::new(name, points.to_vec()).color(color)
+    };
+    let cursor = || VLine::new("t", t).color(CURSOR_LINE).width(1.0);
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.label(title(ui, &[("altitude [m]", ALTITUDE_LINE)]));
+        chart("chart_altitude", height).show(ui, |p| {
+            p.line(line("altitude", &charts.altitude, ALTITUDE_LINE));
+            p.vline(cursor());
+        });
+
+        ui.label(title(ui, &[("speed [m/s]", SPEED_LINE)]));
+        chart("chart_speed", height).include_y(0.0).show(ui, |p| {
+            p.line(line("speed", &charts.speed, SPEED_LINE));
+            p.vline(cursor());
+        });
+
+        let mut parts = vec![("throttle: ", text), ("command", THROTTLE_CMD_LINE)];
+        if charts.throttle_act.is_some() {
+            parts.extend([(", ", text), ("response", THROTTLE_ACT_LINE)]);
+        }
+        ui.label(title(ui, &parts));
+        chart("chart_throttle", height)
+            .include_y(0.0)
+            .include_y(1.0)
+            .show(ui, |p| {
+                p.line(line("command", &charts.throttle, THROTTLE_CMD_LINE));
+                if let Some(act) = &charts.throttle_act {
+                    p.line(line("response", act, THROTTLE_ACT_LINE));
+                }
+                p.vline(cursor());
+            });
+
+        let mut parts = vec![("estimate error [m]", EST_ERROR_LINE)];
+        if charts.pos_sigma3.is_some() {
+            parts.extend([(", ", text), ("3σ", SIGMA_LINE)]);
+        }
+        ui.label(title(ui, &parts));
+        let response = chart("chart_estimate", height)
+            .include_y(0.0)
+            .show(ui, |p| {
+                if let Some(err) = &charts.est_error {
+                    p.line(line("error", err, EST_ERROR_LINE));
+                }
+                if let Some(sigma) = &charts.pos_sigma3 {
+                    p.line(line("3σ", sigma, SIGMA_LINE).style(LineStyle::dashed_dense()));
+                }
+                p.vline(cursor());
+            });
+        if charts.est_error.is_none() {
+            ui.painter().text(
+                response.response.rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "no estimate",
+                egui::TextStyle::Body.resolve(ui.style()),
+                text,
+            );
+        }
+    });
 }
 
 /// Full-width time slider above a row of playback and view controls.
@@ -92,6 +352,84 @@ fn timeline_bar(ui: &mut egui::Ui, state: &mut ViewerState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::synth::{Col, SynthFlight};
+
+    #[test]
+    fn mode_names() {
+        assert_eq!(mode_name(0), "Coast");
+        assert_eq!(mode_name(2), "LandingBurn");
+        assert_eq!(mode_name(4), "Abort");
+        assert_eq!(mode_name(9), "unknown");
+    }
+
+    #[test]
+    fn mode_names_match_fsw_codes() {
+        use msgs::FswMode;
+        for m in [
+            FswMode::Coast,
+            FswMode::Ignition,
+            FswMode::LandingBurn,
+            FswMode::Touchdown,
+            FswMode::Abort,
+        ] {
+            assert_eq!(mode_name(m.code()), format!("{m:?}"));
+        }
+    }
+
+    #[test]
+    fn fault_names_decode_bits() {
+        assert!(fault_names(0).is_empty());
+        assert_eq!(
+            fault_names(0x080 | 0x200),
+            ["thrust_deficit", "nav_divergence"]
+        );
+        assert_eq!(fault_names(0x800), ["bit 11"]);
+        assert_eq!(fault_names(0x8000_0001), ["imu_accel_stuck", "bit 31"]);
+    }
+
+    #[test]
+    fn injected_fault_names() {
+        assert_eq!(injected_names(0b1111), ["imu", "gnss", "radar", "thrust"]);
+        assert_eq!(injected_names(0b0100), ["radar"]);
+        assert!(injected_names(0x10).is_empty());
+    }
+
+    #[test]
+    fn status_text_contents() {
+        let mut s = SynthFlight::descent(3);
+        s.set("mode", Col::U32(vec![4; 3]))
+            .set("fault_code", Col::U32(vec![0x80; 3]))
+            .set("fault_active", Col::U32(vec![8; 3]));
+        let text = status_text(&s.flight().sample(0.1));
+        assert_eq!(
+            text,
+            "t = 0.10 s | mode: Abort | faults: thrust_deficit | injected: thrust"
+        );
+
+        let mut s = SynthFlight::descent(3);
+        s.set("mode", Col::U32(vec![0; 3]));
+        let text = status_text(&s.flight().sample(0.0));
+        assert!(text.contains("mode: Coast"), "{text}");
+        assert!(text.contains("faults: none"), "{text}");
+        assert!(!text.contains("injected"), "{text}");
+
+        // fault_active present but zero: nothing injected to show.
+        let mut s = SynthFlight::descent(3);
+        s.set("fault_active", Col::U32(vec![0; 3]));
+        let text = status_text(&s.flight().sample(0.0));
+        assert!(!text.contains("injected"), "{text}");
+    }
+
+    #[test]
+    fn chart_height_fits_and_clamps() {
+        // 4·h + titles + 3·spacing fills the available height.
+        let h = chart_height(400.0, 80.0, 4.0);
+        assert!((4.0 * h + 80.0 + 12.0 - 400.0).abs() < 1e-3, "{h}");
+        assert_eq!(chart_height(2000.0, 80.0, 4.0), 110.0);
+        assert_eq!(chart_height(50.0, 80.0, 4.0), 20.0);
+        assert_eq!(chart_height(f32::NAN, 80.0, 4.0), 20.0);
+    }
 
     #[test]
     fn speed_labels() {

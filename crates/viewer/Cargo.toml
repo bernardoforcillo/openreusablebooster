@@ -18,6 +18,9 @@ pollster = { workspace = true }
 png = { workspace = true }
 egui = { workspace = true }
 egui-wgpu = { workspace = true }
+egui_plot = { workspace = true }
+# Fault bit names, shared with the flight software (Decision 10).
+msgs = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
