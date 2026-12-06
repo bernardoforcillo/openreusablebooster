@@ -41,7 +41,8 @@ use crate::math::Vec3;
 use crate::modes::{ModeInputs, ModeManager};
 use crate::nav::{NavState, Navigator};
 use msgs::{
-    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs,
+    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, GearCommand, NavEstimate,
+    SensorFrame, TimeNs,
 };
 
 /// Thrust is detected when the measured axial specific force, minus drag,
@@ -147,6 +148,7 @@ impl GncFsw {
             throttle,
             gimbal_pitch_rad: gimbal[0],
             gimbal_yaw_rad: gimbal[1],
+            gear: GearCommand::Stow,
         }
     }
 }
@@ -282,6 +284,7 @@ impl FlightComputer for GncFsw {
                 throttle: THROTTLE_DESIGN,
                 gimbal_pitch_rad: 0.0,
                 gimbal_yaw_rad: 0.0,
+                gear: GearCommand::Stow,
             },
             FswMode::LandingBurn => self.burn_command(&s, mass, drag, p_a),
         };

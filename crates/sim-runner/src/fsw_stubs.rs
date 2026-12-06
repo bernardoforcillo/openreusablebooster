@@ -3,7 +3,7 @@
 use crate::wiring::fsw_config;
 use fsw::GncFsw;
 use fsw::config::LateralLaw;
-use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, SensorFrame, TimeNs};
+use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, GearCommand, SensorFrame, TimeNs};
 use sim_core::sim::Simulation;
 use sim_models::vehicle::VehicleConfig;
 use std::fmt;
@@ -39,6 +39,7 @@ impl FlightComputer for ConstantThrottleFsw {
             throttle: self.throttle,
             gimbal_pitch_rad: 0.0,
             gimbal_yaw_rad: 0.0,
+            gear: GearCommand::Stow,
         }
     }
 

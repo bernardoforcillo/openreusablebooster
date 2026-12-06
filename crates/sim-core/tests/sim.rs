@@ -1,6 +1,8 @@
 //! Integration tests of the simulation loop (Task 6).
 
-use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs};
+use msgs::{
+    CommandFrame, FlightComputer, FswMode, FswStatus, GearCommand, NavEstimate, SensorFrame, TimeNs,
+};
 use nalgebra::Vector3;
 use sim_core::scenario::Scenario;
 use sim_core::sim::{EndReason, RunResult, SimError, SimModels, Simulation, aero_loads};
@@ -197,6 +199,7 @@ fn nan_command_is_engine_off_and_counted() {
         throttle: f64::NAN,
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
+        gear: GearCommand::Stow,
     });
     let r = run(
         scenario(|s| {
@@ -225,6 +228,7 @@ fn nan_and_infinite_gimbal_and_throttle_are_counted() {
         throttle: f64::INFINITY,
         gimbal_pitch_rad: f64::NAN,
         gimbal_yaw_rad: 0.01,
+        gear: GearCommand::Stow,
     });
     let r = run(scenario(|s| s.duration_s = 0.1), &mut fsw);
     let last = r.telemetry.rows.last().unwrap();
@@ -242,6 +246,7 @@ fn out_of_range_commands_are_clamped_not_counted() {
         throttle: 5.0,
         gimbal_pitch_rad: 1.0,
         gimbal_yaw_rad: -1.0,
+        gear: GearCommand::Stow,
     });
     let r = run(
         scenario(|s| {
@@ -270,6 +275,7 @@ fn full_burn_runs_out_of_propellant() {
         throttle: 1.0,
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
+        gear: GearCommand::Stow,
     });
     let r = run(
         scenario(|s| {
@@ -921,6 +927,7 @@ fn throttle_response_follows_ignition_delay_and_first_order_lag() {
         throttle: 1.0,
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
+        gear: GearCommand::Stow,
     });
     let r = run(
         scenario(|s| {
