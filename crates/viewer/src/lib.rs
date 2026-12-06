@@ -5,6 +5,7 @@ pub mod camera;
 pub mod charts;
 pub mod flight;
 pub mod frame;
+pub mod gear;
 pub mod gpu;
 pub mod input;
 pub mod mesh;
