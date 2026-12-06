@@ -9,6 +9,7 @@ use viewer::gpu::{COLOR_FORMAT, Gpu};
 use viewer::offscreen::{Image, render_frame_image};
 use viewer::render::Viewport;
 use viewer::state::ViewerState;
+use viewer::synth::{Col, SynthFlight};
 
 const W: u32 = 640;
 const H: u32 = 400;
@@ -113,4 +114,77 @@ fn charts_hidden_when_narrow() {
     assert_eq!(vp.w, 640.0, "{vp:?}");
     assert_px(&img, 320, 5, is_panel, "top panel");
     assert_px(&img, 320, 395, is_panel, "bottom panel");
+}
+
+/// Texts painted by one UI frame of `flight` at `w × h` points (no GPU).
+fn ui_texts(flight: &Flight, w: f32, h: f32) -> Vec<String> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let mut state = ViewerState::new(flight, "flight.parquet");
+    let ctx = egui::Context::default();
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let sample = flight.sample(state.playback.t);
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(w, h),
+        )),
+        ..Default::default()
+    };
+    // The first frame lays out the panels; take the second.
+    let mut first = ctx.run_ui(input(), |ui| {
+        viewer::ui::draw_ui(ui, &mut state, flight, &sample);
+    });
+    first.textures_delta.clear();
+    let mut out = ctx.run_ui(input(), |ui| {
+        viewer::ui::draw_ui(ui, &mut state, flight, &sample);
+    });
+    out.textures_delta.clear();
+    let mut texts = Vec::new();
+    for s in &out.shapes {
+        collect(&s.shape, &mut texts);
+    }
+    texts
+}
+
+/// Vertical descent from `top_m` to 0 in 34 s, like `drop_5km`.
+fn drop_from(top_m: f64) -> Flight {
+    let rows = 341;
+    let u: Vec<f64> = (0..rows)
+        .map(|i| top_m * (1.0 - (i as f64 / (rows - 1) as f64).powi(2)))
+        .collect();
+    let mut s = SynthFlight::descent(rows);
+    s.set("pos_u", Col::F64(u.clone()))
+        .set("altitude", Col::F64(u.clone()))
+        .set("est_pos_u", Col::F64(u));
+    s.flight()
+}
+
+#[test]
+fn altitude_chart_labels_its_y_axis() {
+    // drop_5km (0–5000 m) and landing_nominal (0–4500 m) at the sizes of
+    // the default window and of a shorter one: besides 0, the altitude
+    // axis gets at least two labels on the 1-2-5 sequence.
+    for top in [5000.0, 4500.0] {
+        let flight = drop_from(top);
+        for (w, h) in [(1280.0, 720.0), (1024.0, 600.0)] {
+            let texts = ui_texts(&flight, w, h);
+            let altitude_labels: Vec<&String> = texts
+                .iter()
+                .filter(|t| {
+                    t.parse::<f64>()
+                        .is_ok_and(|v| v >= 500.0 && v <= top && v % 500.0 == 0.0)
+                })
+                .collect();
+            assert!(
+                altitude_labels.len() >= 2,
+                "{top} m at {w}x{h}: altitude labels {altitude_labels:?} in {texts:?}"
+            );
+        }
+    }
 }

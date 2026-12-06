@@ -9,7 +9,7 @@ use crate::state::ViewerState;
 use crate::timeline::SPEEDS;
 use egui::Color32;
 use egui::text::{LayoutJob, TextFormat};
-use egui_plot::{Line, LineStyle, Plot, VLine};
+use egui_plot::{GridInput, GridMark, Line, LineStyle, Plot, VLine};
 
 /// Legend of the scene colours shown in the top bar: label and linear RGBA.
 pub const LEGEND: [(&str, [f32; 4]); 4] = [
@@ -245,6 +245,65 @@ pub fn draw_ui(
     ui.available_rect_before_wrap()
 }
 
+/// Smallest value of the 1-2-5 sequence (`{1, 2, 5}·10^n`) not below `x`;
+/// `None` for a non-finite or non-positive `x`.
+pub fn nice_ceil(x: f64) -> Option<f64> {
+    if !(x.is_finite() && x > 0.0) {
+        return None;
+    }
+    let p = 10f64.powf(x.log10().floor());
+    // Relative tolerance: 1000 must stay 1000 despite rounding in log10.
+    [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * p)
+        .find(|&v| v >= x * (1.0 - 1e-9))
+}
+
+/// Next value of the 1-2-5 sequence after `v` (itself in the sequence).
+fn nice_next(v: f64) -> f64 {
+    nice_ceil(v * 1.5).unwrap_or(v)
+}
+
+/// Y grid of the charts on the 1-2-5 sequence: the thinnest step is the
+/// first value not below `input.base_step_size` (the minimum grid spacing),
+/// the other two the next values of the sequence. egui_plot's default
+/// base-10 grid jumps from 1000 to 10000 m, so a 90-point chart of a 5 km
+/// flight only got a label at 0.
+pub fn nice_marks(input: GridInput) -> Vec<GridMark> {
+    let (lo, hi) = input.bounds;
+    let Some(s0) = nice_ceil(input.base_step_size) else {
+        return Vec::new();
+    };
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) || (hi - lo) / s0 > 1000.0 {
+        return Vec::new();
+    }
+    let s1 = nice_next(s0);
+    let s2 = nice_next(s1);
+    let first = (lo / s0).ceil() as i64;
+    let last = (hi / s0).floor() as i64;
+    (first..=last)
+        .map(|i| {
+            let value = i as f64 * s0;
+            let on = |s: f64| ((value / s).round() * s - value).abs() < 1e-6 * s0;
+            let step_size = [s2, s1].into_iter().find(|&s| on(s)).unwrap_or(s0);
+            GridMark { value, step_size }
+        })
+        .collect()
+}
+
+/// Y tick label: as many decimals as the step needs (0.5 -> one, 2000 ->
+/// none).
+pub fn axis_label(mark: GridMark) -> String {
+    let decimals = (-mark.step_size.log10() - 1e-9).ceil().max(0.0);
+    let decimals = if decimals.is_finite() {
+        decimals as usize
+    } else {
+        0
+    };
+    // `+ 0.0` turns -0 into 0.
+    format!("{:.*}", decimals, mark.value + 0.0)
+}
+
 /// A text with coloured parts, laid out as one label row.
 fn title(ui: &egui::Ui, parts: &[(&str, Color32)]) -> LayoutJob {
     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -273,6 +332,8 @@ fn charts_panel(ui: &mut egui::Ui, charts: &ChartSeries, t_range: (f64, f64), t:
             .allow_double_click_reset(false)
             .include_x(t_range.0)
             .include_x(t_range.1)
+            .y_grid_spacer(nice_marks)
+            .y_axis_formatter(|mark, _| axis_label(mark))
     };
     let line = |name: &str, points: &[[f64; 2]], color: Color32| {
         Line::new(name, points.to_vec()).color(color)
@@ -461,6 +522,78 @@ mod tests {
         assert_eq!(chart_height(2000.0, 80.0, 4.0), 110.0);
         assert_eq!(chart_height(50.0, 80.0, 4.0), 20.0);
         assert_eq!(chart_height(f32::NAN, 80.0, 4.0), 20.0);
+    }
+
+    #[test]
+    fn nice_ceil_follows_one_two_five() {
+        let cases = [
+            (1.0, 1.0),
+            (1.01, 2.0),
+            (2.5, 5.0),
+            (6.0, 10.0),
+            (490.0, 500.0),
+            (1000.0, 1000.0),
+            (1100.0, 2000.0),
+            (0.03, 0.05),
+            (0.1, 0.1),
+        ];
+        for (x, want) in cases {
+            let got = nice_ceil(x).expect("positive");
+            assert!(
+                (got / want - 1.0).abs() < 1e-12,
+                "{x} -> {got}, want {want}"
+            );
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(nice_ceil(bad), None, "{bad}");
+        }
+        assert!((nice_next(2.0) - 5.0).abs() < 1e-12);
+        assert!((nice_next(5.0) - 10.0).abs() < 1e-12);
+        assert!((nice_next(1000.0) - 2000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nice_marks_for_a_5km_chart() {
+        // ~60 m per point and 8-point minimum spacing: 500 m thin lines,
+        // 1000 and 2000 m stronger ones.
+        let marks = nice_marks(GridInput {
+            bounds: (-250.0, 5250.0),
+            base_step_size: 490.0,
+        });
+        let values: Vec<f64> = marks.iter().map(|m| m.value).collect();
+        assert_eq!(values.len(), 11, "{values:?}");
+        assert_eq!(values[0], 0.0);
+        assert_eq!(*values.last().unwrap(), 5000.0);
+        let step = |v: f64| marks.iter().find(|m| m.value == v).unwrap().step_size;
+        assert_eq!(step(500.0), 500.0);
+        assert_eq!(step(1000.0), 1000.0);
+        assert_eq!(step(2000.0), 2000.0);
+        assert_eq!(step(0.0), 2000.0);
+        assert!(
+            nice_marks(GridInput {
+                bounds: (0.0, 1.0),
+                base_step_size: 0.0,
+            })
+            .is_empty()
+        );
+        assert!(
+            nice_marks(GridInput {
+                bounds: (f64::NAN, 1.0),
+                base_step_size: 0.1,
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn axis_labels_have_the_decimals_of_the_step() {
+        let mark = |value, step_size| GridMark { value, step_size };
+        assert_eq!(axis_label(mark(4000.0, 2000.0)), "4000");
+        assert_eq!(axis_label(mark(0.5, 0.5)), "0.5");
+        assert_eq!(axis_label(mark(1.0, 1.0)), "1");
+        assert_eq!(axis_label(mark(0.05, 0.05)), "0.05");
+        assert_eq!(axis_label(mark(-10.0, 10.0)), "-10");
+        assert_eq!(axis_label(mark(-0.0, 1.0)), "0");
     }
 
     #[test]
