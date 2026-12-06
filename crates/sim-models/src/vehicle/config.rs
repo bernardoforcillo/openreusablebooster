@@ -2,10 +2,13 @@
 
 use super::aero::TableAero;
 use super::engine::LinearEngine;
+use super::gear::{GearActuator, LandingGear, LandingGearConfig};
 use super::gimbal::GimbalActuator;
 use super::mass::MassModel;
 use super::throttle::ThrottleActuator;
-use crate::sensors::{Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, RadarConfig, SensorModel};
+use crate::sensors::{
+    GearSensor, Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, RadarConfig, SensorModel,
+};
 use nalgebra::{Matrix3, Vector3};
 use serde::Deserialize;
 use std::fmt;
@@ -98,6 +101,7 @@ pub struct VehicleConfig {
     pub aero: AeroConfig,
     #[serde(default)]
     pub sensors: SensorsConfig,
+    pub landing_gear: LandingGearConfig,
 }
 
 impl VehicleConfig {
@@ -144,7 +148,18 @@ impl VehicleConfig {
         ThrottleActuator::new(e.throttle_tau, e.ignition_delay, e.min_throttle)
     }
 
-    /// Default onboard sensors (IMU, GNSS, radar) from the
+    /// Landing gear geometry and contact parameters.
+    pub fn landing_gear(&self) -> LandingGear {
+        LandingGear::new(self.landing_gear.clone())
+    }
+
+    /// Gear drive starting at `initial_pos` (1.0 = locked down).
+    pub fn gear_actuator(&self, initial_pos: f64) -> GearActuator {
+        let g = &self.landing_gear;
+        GearActuator::new(g.deploy_s, g.stow_s, initial_pos)
+    }
+
+    /// Default onboard sensors (IMU, GNSS, radar, gear) from the
     /// `[sensors]` section. The IMU bias is drawn at every `reset`.
     pub fn sensor_models(&self) -> Vec<Box<dyn SensorModel>> {
         let s = &self.sensors;
@@ -152,6 +167,7 @@ impl VehicleConfig {
             Box::new(Imu::from_config(s.imu.clone())),
             Box::new(Gnss::from_config(s.gnss.clone())),
             Box::new(RadarAltimeter::from_config(s.radar.clone())),
+            Box::new(GearSensor),
         ]
     }
 
@@ -236,6 +252,7 @@ impl VehicleConfig {
         s.imu.validate().map_err(ConfigError::Invalid)?;
         s.gnss.validate().map_err(ConfigError::Invalid)?;
         s.radar.validate().map_err(ConfigError::Invalid)?;
+        self.landing_gear.validate().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 }
@@ -268,11 +285,29 @@ mod tests {
         assert_eq!((t.tau, t.ignition_delay, t.start_level), (0.1, 0.2, 0.40));
         let s = c.sensor_models();
         let names: Vec<_> = s.iter().map(|m| m.name()).collect();
-        assert_eq!(names, ["imu", "gnss", "radar"]);
+        assert_eq!(names, ["imu", "gnss", "radar", "gear"]);
         let rates: Vec<_> = s.iter().map(|m| m.rate_hz()).collect();
-        assert_eq!(rates, [100.0, 10.0, 20.0]);
+        assert_eq!(rates, [100.0, 10.0, 20.0, 100.0]);
         let lat: Vec<_> = s.iter().map(|m| m.latency_s()).collect();
-        assert_eq!(lat, [0.002, 0.05, 0.01]);
+        assert_eq!(lat, [0.002, 0.05, 0.01, 0.0]);
+        let g = &c.landing_gear;
+        assert_eq!(g.azimuths_deg, [45.0, 135.0, 225.0, 315.0]);
+        assert_eq!(
+            (g.foot_radius_m, g.foot_below_nozzle_m, g.deploy_s, g.stow_s),
+            (9.0, 0.5, 2.0, 4.0)
+        );
+        assert_eq!(
+            (g.stiffness_n_per_m, g.damping_n_s_per_m, g.leg_max_load_n),
+            (6.0e5, 6.0e4, 3.4e5)
+        );
+        assert_eq!(
+            (
+                g.friction_mu,
+                g.friction_v_eps_mps,
+                g.structural_impact_speed_mps
+            ),
+            (0.6, 0.05, 1.0)
+        );
     }
 
     #[test]
@@ -314,6 +349,13 @@ mod tests {
             ("gyro_bias_rw = 1e-6", "gyro_bias_rw = -1e-6"),
             ("latency_s = 0.05", "latency_s = inf"),
             ("rate_hz = 20.0", "rate_hz = 0.0"),
+            ("stiffness_n_per_m = 6.0e5", "stiffness_n_per_m = -1.0"),
+            ("friction_mu = 0.6", "friction_mu = -0.1"),
+            ("deploy_s = 2.0", "deploy_s = 0.0"),
+            ("foot_radius_m = 9.0", "foot_radius_m = 1.0"),
+            ("foot_below_nozzle_m = 0.5", "foot_below_nozzle_m = -0.5"),
+            ("leg_max_load_n = 3.4e5", "leg_max_load_n = nan"),
+            ("probe_spacing_m = 5.0", "probe_spacing_m = 0.0"),
         ];
         for (from, to) in cases {
             assert!(t.contains(from), "missing {from}");

@@ -113,3 +113,27 @@ xcp = [
   [24.0000, 23.1200, 22.3000, 21.5958, 21.0555, 20.7159, 20.6000, 20.7159, 21.0555, 21.5958, 22.3000, 23.1200, 24.0000],
   [24.0000, 23.1200, 22.3000, 21.5958, 21.0555, 20.7159, 20.6000, 20.7159, 21.0555, 21.5958, 22.3000, 23.1200, 24.0000],
 ]
+
+# Landing gear: four legs hinged on the tank wall, folded along the body when
+# stowed and rotated down about the hinge when deployed (see
+# docs/superpowers/plans/2026-12-06-piano-4-contact-physics.md, "Derived
+# physical parameters", for every value below; copied into the comments of
+# crates/sim-models/src/vehicle/gear.rs).
+[landing_gear]
+azimuths_deg = [45.0, 135.0, 225.0, 315.0]  # from body +y towards +z
+hinge_x_m = 3.0
+hinge_radius_m = 1.83
+foot_radius_m = 9.0
+foot_below_nozzle_m = 0.5
+deploy_s = 2.0
+stow_s = 4.0
+stiffness_n_per_m = 6.0e5      # static stroke ~0.10 m per leg at 25 t
+damping_n_s_per_m = 6.0e4      # damping ratio ~0.5 on 4 legs at 25 t
+leg_max_load_n = 3.4e5         # vertical failure speed 5.5 m/s at 25 t
+friction_mu = 0.6
+friction_v_eps_mps = 0.05
+aero_drag_area_m2 = 6.0
+aero_xcp_shift_m = -2.0
+structural_impact_speed_mps = 1.0
+structural_contact_max_s = 0.1
+probe_spacing_m = 5.0
