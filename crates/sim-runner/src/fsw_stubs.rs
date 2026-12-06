@@ -9,7 +9,7 @@ use sim_models::vehicle::VehicleConfig;
 use std::fmt;
 use std::str::FromStr;
 
-/// Comanda sempre `CommandFrame::SAFE` (motore spento).
+/// Always commands `CommandFrame::SAFE` (engine off).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NullFsw;
 
@@ -26,7 +26,7 @@ impl FlightComputer for NullFsw {
     }
 }
 
-/// Motore acceso a manetta costante, gimbal a 0.
+/// Engine on at constant throttle, gimbal at 0.
 #[derive(Debug, Clone, Copy)]
 pub struct ConstantThrottleFsw {
     pub throttle: f64,
@@ -105,11 +105,9 @@ impl FromStr for FswChoice {
         };
         let t: f64 = v
             .parse()
-            .map_err(|_| format!("throttle non numerico: '{v}'"))?;
+            .map_err(|_| format!("non-numeric throttle: '{v}'"))?;
         if !(t.is_finite() && (0.0..=1.0).contains(&t)) {
-            return Err(format!(
-                "throttle deve essere finito in [0, 1], trovato {v}"
-            ));
+            return Err(format!("throttle must be finite in [0, 1], found {v}"));
         }
         Ok(Self::Const(t))
     }
