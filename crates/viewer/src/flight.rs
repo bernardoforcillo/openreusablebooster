@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 /// Parquet metadata key holding the schema version (as in `telemetry`).
 pub const SCHEMA_VERSION_KEY: &str = "orb.telemetry.schema_version";
 /// Known schema versions (absent = v1).
-pub const KNOWN_VERSIONS: [u32; 3] = [2, 3, 4];
+pub const KNOWN_VERSIONS: [u32; 4] = [2, 3, 4, 5];
 
 /// Required columns, present since v1.
 pub const CORE_COLUMNS: [&str; 21] = [
