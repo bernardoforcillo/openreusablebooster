@@ -6,6 +6,7 @@
 #![no_std]
 
 pub mod config;
+pub mod control;
 pub mod engine;
 pub mod env;
 pub mod guidance;
