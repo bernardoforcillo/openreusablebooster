@@ -1097,7 +1097,12 @@ name = "sim-runner"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "fsw",
  "msgs",
+ "nalgebra",
+ "rand",
+ "rand_chacha",
+ "rand_distr",
  "sim-core",
  "sim-models",
  "telemetry",
