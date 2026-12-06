@@ -62,7 +62,13 @@ impl AttitudeController {
         let arm = cg_x * thrust;
         // NaN-safe: a NaN fails both comparisons and holds the command.
         let has_authority = thrust >= MIN_THRUST && cg_x > 0.0;
-        if !has_authority {
+        let finite = [
+            q_nb.w, q_nb.x, q_nb.y, q_nb.z, omega_b.x, omega_b.y, omega_b.z, d_enu.x, d_enu.y,
+            d_enu.z, inertia_t, max_angle,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !has_authority || !finite {
             return self.prev;
         }
         let b_x = q_nb.rotate(Vec3::new(1.0, 0.0, 0.0));
@@ -79,6 +85,10 @@ impl AttitudeController {
                 .clamp(-max_angle, max_angle)
         };
         let out = [limit(dp, self.prev[0]), limit(dy, self.prev[1])];
+        // A non-finite input anywhere must never poison the stored command.
+        if !(out[0].is_finite() && out[1].is_finite()) {
+            return self.prev;
+        }
         self.prev = out;
         out
     }
@@ -164,6 +174,36 @@ mod tests {
             c.command(up_q(), Vec3::ZERO, up(), 5e5, 0.0, 3e6, D),
             [0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn nonfinite_inputs_hold_previous_finite_command() {
+        let w = Vec3::new(0.0, 0.1, 0.0);
+        let nan = f64::NAN;
+        let cases: [(Vec3, Vec3, f64); 4] = [
+            (Vec3::new(nan, nan, nan), up(), 3e6),
+            (w, Vec3::new(nan, 0.0, 1.0), 3e6),
+            (w, up(), nan),
+            (Vec3::new(0.0, f64::INFINITY, 0.0), up(), 3e6),
+        ];
+        for (omega, d, it) in cases {
+            let mut c = AttitudeController::new();
+            let g1 = c.command(up_q(), w, up(), 5e5, 14.0, 3e6, D);
+            assert!(g1[0] > 0.0);
+            let g2 = c.command(up_q(), omega, d, 5e5, 14.0, it, D);
+            assert_eq!(g1, g2);
+            // Recovery: the next valid call continues from the held command.
+            let g3 = c.command(up_q(), w, up(), 5e5, 14.0, 3e6, D);
+            assert!((g3[0] - (g1[0] + 0.2f64.to_radians())).abs() < 1e-12);
+        }
+        let mut c = AttitudeController::new();
+        let bad = Quat {
+            w: nan,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        assert_eq!(c.command(bad, w, up(), 5e5, 14.0, 3e6, D), [0.0, 0.0]);
     }
 
     #[test]
