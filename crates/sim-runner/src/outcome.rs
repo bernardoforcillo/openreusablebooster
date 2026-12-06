@@ -50,14 +50,18 @@ pub fn landed_within(td: &TouchdownState, tol: &Tolerances) -> bool {
 pub enum Outcome {
     /// Nominal run, touchdown within the tolerances.
     Landed,
-    /// Active fault, abort with a fault code at or after the onset.
+    /// Active fault, abort at or after the onset with a fault code that
+    /// includes a bit of the faulty target (`sensor_bits`).
     CorrectAbort,
     /// Nominal run that did not land within the tolerances (timeout included).
     Crash,
     /// Abort in a nominal run, or before the fault onset.
     FalseAbort,
-    /// Active fault never followed by a correct abort.
+    /// Active fault never followed by an abort with a fault code.
     MissedFault,
+    /// Active fault, abort at or after the onset, but the fault code has no
+    /// bit of the faulty target: the abort blames something else.
+    WrongTargetAbort,
 }
 
 /// The part of a `RunResult` needed to classify it (no telemetry).
@@ -82,16 +86,21 @@ impl RunSummary {
     }
 }
 
-/// Classifies a run.
+/// Classifies a run with the injected fault `fault` (the campaign's fault of
+/// the run, `None` for a nominal run).
 ///
 /// - No active fault (`fault_onset_t == None`, even if the scenario has a
 ///   fault that never started): an abort is a `FalseAbort`; otherwise the run
 ///   is `Landed` if the touchdown is within `tol`, else `Crash` (timeout
 ///   included).
 /// - Active fault: an abort before the onset is a `FalseAbort`; an abort at or
-///   after the onset with a fault code is a `CorrectAbort`; anything else
-///   (no abort, or an abort without a fault code) is a `MissedFault`.
-pub fn classify(r: &RunSummary, tol: &Tolerances) -> Outcome {
+///   after the onset whose fault code includes a bit of the faulty target
+///   (`sensor_bits`) is a `CorrectAbort`, one whose code is non-zero but has
+///   no bit of the target is a `WrongTargetAbort`; anything else (no abort,
+///   or an abort without a fault code) is a `MissedFault`. Without `fault`
+///   the target is unknown and any non-zero code counts as isolated.
+pub fn classify(r: &RunSummary, fault: Option<&FaultSpec>, tol: &Tolerances) -> Outcome {
+    let code = r.final_status.fault_code;
     match (r.fault_onset_t, r.first_abort_t) {
         (None, Some(_)) => Outcome::FalseAbort,
         (None, None) => match &r.touchdown {
@@ -101,7 +110,13 @@ pub fn classify(r: &RunSummary, tol: &Tolerances) -> Outcome {
             _ => Outcome::Crash,
         },
         (Some(onset), Some(t)) if t < onset => Outcome::FalseAbort,
-        (Some(_), Some(_)) if r.final_status.fault_code != 0 => Outcome::CorrectAbort,
+        (Some(_), Some(_)) if code != 0 => {
+            if fault.is_none_or(|f| code & sensor_bits(f) != 0) {
+                Outcome::CorrectAbort
+            } else {
+                Outcome::WrongTargetAbort
+            }
+        }
         (Some(_), _) => Outcome::MissedFault,
     }
 }
@@ -213,6 +228,10 @@ mod tests {
     #[test]
     fn classifier_table() {
         let tol = Tolerances::M1;
+        let gnss = FaultSpec::SensorStuck {
+            sensor: SensorId::Gnss,
+            onset_s: 10.0,
+        };
         let gc = EndReason::GroundContact;
         let mut hard = good();
         hard.vel_enu.z = -4.0;
@@ -251,8 +270,55 @@ mod tests {
             ),
         ];
         for (i, (s, want)) in cases.iter().enumerate() {
-            assert_eq!(classify(s, &tol), *want, "case {i}: {s:?}");
+            let fault = s.fault_onset_t.map(|_| &gnss);
+            assert_eq!(classify(s, fault, &tol), *want, "case {i}: {s:?}");
         }
+    }
+
+    #[test]
+    fn abort_must_name_the_faulty_target() {
+        use msgs::fault::*;
+        let tol = Tolerances::M1;
+        let gc = EndReason::GroundContact;
+        let radar = FaultSpec::SensorNoise {
+            sensor: SensorId::Radar,
+            onset_s: 10.0,
+            factor: 10.0,
+        };
+        let thrust = FaultSpec::ThrustLoss {
+            onset_s: 10.0,
+            factor: 0.5,
+        };
+        let cases = [
+            // A target bit, alone or with others: isolated.
+            (&radar, RADAR_NOISY, Outcome::CorrectAbort),
+            (&radar, RADAR_STUCK | NAV_DIVERGENCE, Outcome::CorrectAbort),
+            (
+                &thrust,
+                THRUST_DEFICIT | GUIDANCE_INFEASIBLE,
+                Outcome::CorrectAbort,
+            ),
+            // Only unrelated bits: the abort blames another target.
+            (&radar, GNSS_NOISY, Outcome::WrongTargetAbort),
+            (
+                &radar,
+                SENSOR_TIMEOUT | NAV_DIVERGENCE,
+                Outcome::WrongTargetAbort,
+            ),
+            (&thrust, GUIDANCE_INFEASIBLE, Outcome::WrongTargetAbort),
+            // No code at all: still a missed fault.
+            (&thrust, 0, Outcome::MissedFault),
+        ];
+        for (i, (fault, code, want)) in cases.into_iter().enumerate() {
+            let s = summary(Some(good()), gc, Some(10.5), code, Some(10.0));
+            assert_eq!(classify(&s, Some(fault), &tol), want, "case {i}");
+        }
+        // An abort before the onset stays a false abort whatever the bits.
+        let s = summary(Some(good()), gc, Some(9.0), RADAR_NOISY, Some(10.0));
+        assert_eq!(classify(&s, Some(&radar), &tol), Outcome::FalseAbort);
+        // Unknown target: any code counts.
+        let s = summary(Some(good()), gc, Some(10.5), GNSS_NOISY, Some(10.0));
+        assert_eq!(classify(&s, None, &tol), Outcome::CorrectAbort);
     }
 
     #[test]
@@ -279,7 +345,14 @@ mod tests {
                 Some(13.0)
             )
         );
-        assert_eq!(classify(&s, &Tolerances::M1), Outcome::CorrectAbort);
+        let thrust = FaultSpec::ThrustLoss {
+            onset_s: 13.0,
+            factor: 0.5,
+        };
+        assert_eq!(
+            classify(&s, Some(&thrust), &Tolerances::M1),
+            Outcome::CorrectAbort
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::campaign::config::Targets;
 use crate::campaign::runner::RunRecord;
-use crate::outcome::{Outcome, sensor_bits};
+use crate::outcome::Outcome;
 use msgs::fault;
 use sim_models::faults::{FaultSpec, SensorId};
 use std::fmt::Write as _;
@@ -28,9 +28,9 @@ pub struct M1Metrics {
     pub false_abort_pct: f64,
     pub false_aborts_fault_runs: u32,
     pub missed_landed: u32,
-    /// Correct aborts whose fault code includes a bit of the faulty target
-    /// (informative only).
-    pub isolation_ok: u32,
+    /// Fault runs aborted after the onset with a fault code that has no bit
+    /// of the faulty target (`Outcome::WrongTargetAbort`): not detected.
+    pub wrong_target_aborts: u32,
     pub rejected_draws: u32,
     /// Nominal false aborts with the bit `fault::ALL[k]` in the final code.
     pub false_abort_bits: [u32; 11],
@@ -64,7 +64,7 @@ pub fn metrics(records: &[RunRecord], targets: &Targets) -> M1Metrics {
         false_abort_pct: 0.0,
         false_aborts_fault_runs: 0,
         missed_landed: 0,
-        isolation_ok: 0,
+        wrong_target_aborts: 0,
         rejected_draws: 0,
         false_abort_bits: [0; 11],
         passed: false,
@@ -89,16 +89,8 @@ pub fn metrics(records: &[RunRecord], targets: &Targets) -> M1Metrics {
         } else {
             m.fault_runs += 1;
             match r.outcome {
-                Outcome::CorrectAbort => {
-                    m.detected += 1;
-                    if r.spec
-                        .fault
-                        .as_ref()
-                        .is_some_and(|f| code & sensor_bits(f) != 0)
-                    {
-                        m.isolation_ok += 1;
-                    }
-                }
+                Outcome::CorrectAbort => m.detected += 1,
+                Outcome::WrongTargetAbort => m.wrong_target_aborts += 1,
                 Outcome::FalseAbort => m.false_aborts_fault_runs += 1,
                 _ => {}
             }
@@ -194,7 +186,7 @@ fn metrics_text(m: &M1Metrics) -> String {
     kv("false_abort_pct", &m.false_abort_pct);
     kv("false_aborts_fault_runs", &m.false_aborts_fault_runs);
     kv("missed_landed", &m.missed_landed);
-    kv("isolation_ok", &m.isolation_ok);
+    kv("wrong_target_aborts", &m.wrong_target_aborts);
     kv("rejected_draws", &m.rejected_draws);
     let bits: Vec<String> = m.false_abort_bits.iter().map(u32::to_string).collect();
     kv("false_abort_bits", &bits.join(","));
@@ -322,6 +314,13 @@ mod tests {
             ));
         }
         recs.push(record(29, Outcome::MissedFault, fault(), 0, true));
+        recs.push(record(
+            30,
+            Outcome::WrongTargetAbort,
+            fault(),
+            fault::RADAR_NOISY,
+            false,
+        ));
         let targets = Targets {
             min_landing_pct: 95.0,
             min_detection_pct: 95.0,
@@ -330,12 +329,12 @@ mod tests {
         let m = metrics(&recs, &targets);
         assert_eq!(
             (m.nominal_runs, m.landed, m.fault_runs, m.detected),
-            (20, 18, 10, 9)
+            (20, 18, 11, 9)
         );
         assert_eq!(m.landing_pct, 90.0);
-        assert_eq!(m.detection_pct, 90.0);
+        assert_eq!(m.detection_pct, 100.0 * 9.0 / 11.0);
         assert_eq!(m.false_abort_pct, 5.0);
-        assert_eq!((m.missed_landed, m.isolation_ok), (1, 9));
+        assert_eq!((m.missed_landed, m.wrong_target_aborts), (1, 1));
         let k = fault::ALL
             .iter()
             .position(|(b, _)| *b == fault::GNSS_NOISY)
