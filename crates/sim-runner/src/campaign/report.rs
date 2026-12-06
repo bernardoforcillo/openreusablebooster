@@ -256,7 +256,7 @@ mod tests {
         despite: bool,
     ) -> RunRecord {
         let summary = RunSummary {
-            end: EndReason::GroundContact,
+            end: EndReason::Settled,
             touchdown: Some(TouchdownState {
                 t: 30.0,
                 vel_enu: Vector3::new(0.1, 0.2, -1.0),
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(lines.len(), 3);
         let cols = CSV_HEADER.split(',').count();
         assert!(lines[1..].iter().all(|l| l.split(',').count() == cols));
-        assert!(lines[1].starts_with("0,0,none,,Landed,GroundContact,30,1,"));
+        assert!(lines[1].starts_with("0,0,none,,Landed,Settled,30,1,"));
         assert!(lines[2].ends_with(",a;b c"));
         assert!(dir.path().join("failures/run_1.toml").exists());
         assert!(!dir.path().join("failures/run_0.toml").exists());

@@ -8,7 +8,7 @@ use sim_core::scenario::Scenario;
 use sim_core::sim::{EndReason, RunResult, SimError, SimModels, Simulation, aero_loads};
 use sim_core::telemetry::TelemetryRow;
 use sim_models::sensors::{Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, RadarConfig};
-use sim_models::vehicle::{TableAero, VehicleConfig};
+use sim_models::vehicle::{GearAero, TableAero, VehicleConfig};
 use std::path::Path;
 
 mod common;
@@ -66,7 +66,8 @@ fn speed(r: &TelemetryRow) -> f64 {
 #[test]
 fn vacuum_drop_matches_energy() {
     let r = run(scenario(|_| {}), &mut NullFsw);
-    assert_eq!(r.end, EndReason::GroundContact);
+    // Gear stowed: the nozzle exit strikes the ground.
+    assert_eq!(r.end, EndReason::StructuralImpact);
     let td = r.touchdown.expect("touchdown");
     let v = td.vel_enu.norm();
     // Contact on the nozzle exit: the CG falls 1000 m minus the dry cg_x.
@@ -168,24 +169,31 @@ fn different_seed_differs() {
 
 #[test]
 fn ground_contact_interpolated() {
+    // Gear stowed: the first contact is the nozzle exit, interpolated to
+    // altitude 0; the run ends at the end of that tick (structural impact).
     let r = run(scenario(|_| {}), &mut NullFsw);
-    assert_eq!(r.end, EndReason::GroundContact);
+    assert_eq!(r.end, EndReason::StructuralImpact);
     let td = r.touchdown.unwrap();
     assert!(td.alt.abs() < 1e-6, "{}", td.alt);
     let dt = 1e-3;
-    for row in &r.telemetry.rows {
-        assert!(
-            row.base_altitude >= -speed(row) * dt,
-            "{}",
-            row.base_altitude
-        );
+    // `base_altitude` is the foot plane, 0.5 m below the nozzle exit.
+    let nozzle = |row: &TelemetryRow| row.base_altitude + 0.5;
+    let rows = &r.telemetry.rows;
+    let (last, flight) = rows.split_last().unwrap();
+    for row in flight {
+        assert!(nozzle(row) > 0.0, "{}", nozzle(row));
     }
-    let last = r.telemetry.rows.last().unwrap();
-    assert!(last.base_altitude.abs() < 1e-6);
-    assert_eq!(last.t, td.t);
+    // Last row: the state at the end of the contact tick, the nozzle at most
+    // one tick of travel below the ground.
+    assert!(
+        nozzle(last) <= 1e-6 && nozzle(last) >= -speed(last) * dt,
+        "{}",
+        nozzle(last)
+    );
+    assert!(last.t > td.t && last.t - td.t <= dt + 1e-12);
     // The contact falls between two consecutive ticks, no bounce.
-    let prev = &r.telemetry.rows[r.telemetry.rows.len() - 2];
-    assert!(prev.base_altitude > 0.0 && td.t > prev.t && td.t - prev.t <= 0.01 + 1e-12);
+    let prev = &rows[rows.len() - 2];
+    assert!(td.t > prev.t && td.t - prev.t <= 0.01 + 1e-12);
     // Vertical drop from the pad: small horizontal offset, vertical attitude.
     assert!(td.horiz_offset_m < 5.0, "{}", td.horiz_offset_m);
     assert!(td.tilt_deg < 0.1, "{}", td.tilt_deg);
@@ -466,7 +474,7 @@ fn booster_aero() -> TableAero {
 fn aero_zero_at_zero_airspeed() {
     let a = booster_aero();
     for v in [Vector3::zeros(), Vector3::new(0.0, 5e-4, 0.0)] {
-        let l = aero_loads(&a, &v, 1.225, 340.0, 10.52, 15.0);
+        let l = aero_loads(&a, &GearAero::NONE, &v, 1.225, 340.0, 10.52, 15.0);
         assert_eq!(l.force_b, Vector3::zeros());
         assert_eq!(l.torque_b, Vector3::zeros());
         assert_eq!(l.mach, 0.0);
@@ -479,6 +487,7 @@ fn aero_engine_first_descent() {
     // Wind relative from the tail: relative velocity along body -x.
     let l = aero_loads(
         &a,
+        &GearAero::NONE,
         &Vector3::new(-100.0, 0.0, 0.0),
         1.225,
         340.0,
@@ -498,6 +507,7 @@ fn aero_engine_first_descent() {
     // Nose first: drag along -x.
     let l = aero_loads(
         &a,
+        &GearAero::NONE,
         &Vector3::new(100.0, 0.0, 0.0),
         1.225,
         340.0,
@@ -509,6 +519,7 @@ fn aero_engine_first_descent() {
     // velocity, torque from the xcp - cg arm.
     let l = aero_loads(
         &a,
+        &GearAero::NONE,
         &Vector3::new(0.0, 0.0, -50.0),
         1.225,
         340.0,
@@ -526,6 +537,7 @@ fn aero_engine_first_descent() {
     // Nearly tail-first with a small misalignment: everything finite.
     let l = aero_loads(
         &a,
+        &GearAero::NONE,
         &Vector3::new(-300.0, 1e-9, 0.0),
         1.0,
         300.0,
@@ -563,7 +575,7 @@ fn aero_normal_force_is_restoring_engine_first() {
             10.0_f64.to_radians().sin(),
             0.0,
         );
-    let l = aero_loads(&a, &v, 1.0, 300.0, 10.52, 15.0);
+    let l = aero_loads(&a, &GearAero::NONE, &v, 1.0, 300.0, 10.52, 15.0);
     assert!(
         (l.aoa.to_degrees() - 170.0).abs() < 1e-9,
         "{}",
@@ -577,7 +589,7 @@ fn aero_normal_force_is_restoring_engine_first() {
     for aoa in [91.0, 105.0, 120.0, 135.0, 150.0, 165.0, 170.0, 179.0] {
         for dir in [Vector3::y(), Vector3::z(), -Vector3::y(), -Vector3::z()] {
             let v = v_rel_at(aoa, 250.0, dir);
-            let l = aero_loads(&a, &v, 1.0, 300.0, 10.52, 15.0);
+            let l = aero_loads(&a, &GearAero::NONE, &v, 1.0, 300.0, 10.52, 15.0);
             let cross = Vector3::new(0.0, v.y, v.z);
             assert!(
                 l.force_b.dot(&cross) < 0.0,
@@ -609,7 +621,7 @@ fn engine_first_drop(f: impl FnOnce(&mut Scenario)) -> (f64, f64) {
         }),
         &mut NullFsw,
     );
-    assert_eq!(r.end, EndReason::GroundContact);
+    assert_eq!(r.end, EndReason::StructuralImpact);
     let td = r.touchdown.unwrap();
     (td.tilt_deg, td.horiz_offset_m)
 }
@@ -627,7 +639,7 @@ fn engine_first_drop_is_passively_stable() {
     )))
     .unwrap();
     let r = Simulation::new(v, s).unwrap().run(&mut NullFsw);
-    assert_eq!(r.end, EndReason::GroundContact);
+    assert_eq!(r.end, EndReason::StructuralImpact);
     let td = r.touchdown.unwrap();
     assert!(td.tilt_deg < 1.0, "tilt {}", td.tilt_deg);
     assert!(td.horiz_offset_m < 25.0, "offset {}", td.horiz_offset_m);
@@ -667,8 +679,8 @@ fn start_at_or_below_ground_is_rejected() {
 
 #[test]
 fn start_just_above_ground_is_immediate_contact() {
-    // Positive altitude but below the resolution of |r| - RE: the loop treats it
-    // as immediate contact, never as flight underground.
+    // Positive CG altitude but the nozzle 15 m underground: an immediate
+    // structural impact at t = 0, never flight underground.
     let r = run(
         scenario(|s| {
             s.initial.alt_m = 1e-12;
@@ -676,9 +688,9 @@ fn start_just_above_ground_is_immediate_contact() {
         }),
         &mut NullFsw,
     );
-    assert_eq!(r.end, EndReason::GroundContact);
+    assert_eq!(r.end, EndReason::StructuralImpact);
     let td = r.touchdown.unwrap();
-    assert!(td.t < 1e-3, "{}", td.t);
+    assert_eq!(td.t, 0.0);
     assert!(r.telemetry.rows.iter().all(|row| row.altitude > -1e-6));
 }
 
@@ -1057,39 +1069,48 @@ fn touchdown_reports_body_rate() {
 
 #[test]
 fn vertical_descent_touches_down_when_base_reaches_ground() {
-    // Nose-up drop in vacuum: the nozzle exit (body x = 0, landing-gear
-    // contact point) is cg_x below the CG. Contact happens when the base
-    // reaches altitude 0, i.e. with the CG still cg_x above the ground.
+    // Nose-up drop in vacuum, gear stowed: the nozzle exit plane (body x = 0)
+    // is cg_x below the CG and touches first. Contact happens when it reaches
+    // altitude 0, i.e. with the CG still cg_x above the ground.
     let mass = vehicle().mass_model();
+    let foot = vehicle().landing_gear.foot_below_nozzle_m;
     for prop in [0.0, 4720.0] {
         let r = run(scenario(|s| s.initial.prop_mass_kg = prop), &mut NullFsw);
-        assert_eq!(r.end, EndReason::GroundContact);
+        assert_eq!(r.end, EndReason::StructuralImpact);
         let td = r.touchdown.unwrap();
         let cg_x = mass.properties(td.prop_mass).cg_x;
         assert!(cg_x > 10.0, "{cg_x}");
-        assert!(td.alt.abs() < 1e-6, "base altitude at contact {}", td.alt);
+        assert!(td.alt.abs() < 1e-6, "nozzle altitude at contact {}", td.alt);
+        // The inertial `omega_b = 0` tilts the vehicle by Omega_E·t relative
+        // to the ground (~1 mrad at contact): the low side of the x = 0 ring
+        // probe touches first, up to r·sin(tilt) below the nozzle centre.
+        let ring = vehicle().geometry.diameter / 2.0;
+        let lean = ring * td.tilt_deg.to_radians().sin();
+        assert!(lean < 3e-3, "{lean}");
         assert!(
-            (td.cg_alt - cg_x).abs() < 1e-4,
+            (td.cg_alt - cg_x).abs() < 1e-4 + lean,
             "CG altitude at contact {} vs cg_x {cg_x}",
             td.cg_alt
         );
         // Telemetry: `altitude` stays the CG altitude, `base_altitude` is
-        // the nozzle exit, cg_x lower for a vertical vehicle.
+        // the foot plane, cg_x + foot_below_nozzle_m lower for a vertical
+        // vehicle.
         let last = r.telemetry.rows.last().unwrap();
-        assert!((last.altitude - cg_x).abs() < 1e-4, "{}", last.altitude);
-        assert!(last.base_altitude.abs() < 1e-6, "{}", last.base_altitude);
+        assert!(last.altitude <= cg_x + 1e-6, "{}", last.altitude);
         for row in &r.telemetry.rows {
             let d = row.altitude - row.base_altitude;
-            let want = mass.properties(row.prop_mass).cg_x;
+            let want = mass.properties(row.prop_mass).cg_x + foot;
             assert!((d - want).abs() < 1e-4, "t = {}: {d} vs {want}", row.t);
         }
     }
 }
 
 #[test]
-fn tilted_vehicle_touches_down_on_nozzle_exit() {
-    // Tilted 20 degrees in vacuum, no rotation: the base is cg_x·cos(tilt)
-    // below the CG and the horizontal offset is the base point's.
+fn tilted_stowed_vehicle_touches_down_on_the_base_ring() {
+    // Tilted 20 degrees in vacuum, no rotation, gear stowed: the first point
+    // to touch is the structural ring probe at x = 0 on the low side (body
+    // +y, radius 1.83 m), cg_x·cos(tilt) + r·sin(tilt) below the CG. The
+    // horizontal offset is the foot-plane centre's.
     let tilt = 20.0_f64;
     let r = run(
         scenario(|s| {
@@ -1098,23 +1119,26 @@ fn tilted_vehicle_touches_down_on_nozzle_exit() {
         }),
         &mut NullFsw,
     );
-    assert_eq!(r.end, EndReason::GroundContact);
+    assert_eq!(r.end, EndReason::StructuralImpact);
     let td = r.touchdown.unwrap();
-    let cg_x = vehicle().mass_model().properties(0.0).cg_x;
+    let v = vehicle();
+    let cg_x = v.mass_model().properties(0.0).cg_x;
+    let ring = v.geometry.diameter / 2.0;
+    let foot = v.landing_gear.foot_below_nozzle_m;
     assert!((td.tilt_deg - tilt).abs() < 0.1, "{}", td.tilt_deg);
     assert!(td.alt.abs() < 1e-6, "{}", td.alt);
-    let want = cg_x * td.tilt_deg.to_radians().cos();
+    let (st, ct) = td.tilt_deg.to_radians().sin_cos();
+    let want = cg_x * ct + ring * st;
     assert!((td.cg_alt - want).abs() < 1e-3, "{} vs {want}", td.cg_alt);
     // The nose leans towards the azimuth (east) and the base the other way:
-    // along the azimuth the base point is cg_x·sin(tilt) behind the CG.
-    // The CG offset comes from the touchdown telemetry row; the base offset
+    // along the azimuth the foot-plane centre is (cg_x + foot)·sin(tilt)
+    // behind the CG. The CG offset comes from the last telemetry row (one
+    // tick after the contact, the CG moves ~0.14 m); the base offset
     // `horiz_offset_m` is a distance, so its along-azimuth component is
-    // recovered from the cross-azimuth one, shared with the CG (the base is
-    // displaced along the azimuth only).
-    let base_shift = cg_x * td.tilt_deg.to_radians().sin();
+    // recovered from the cross-azimuth one, shared with the CG.
+    let base_shift = (cg_x + foot) * st;
     let last = r.telemetry.rows.last().unwrap();
-    assert_eq!(last.t, td.t);
-    // Unit vectors (E, N) along the azimuth and across it.
+    assert!(last.t > td.t && last.t - td.t <= 1e-3 + 1e-12);
     let (s, c) = 90f64.to_radians().sin_cos();
     let cg_along = last.pos_e * s + last.pos_n * c;
     let cg_across = last.pos_e * c - last.pos_n * s;
@@ -1135,8 +1159,9 @@ fn tilted_vehicle_touches_down_on_nozzle_exit() {
 
 #[test]
 fn start_with_base_below_ground_is_immediate_contact() {
-    // CG 5 m above the ground but nozzle exit 10 m below it: contact at t = 0
-    // with the initial state, never flight through the ground.
+    // CG 5 m above the ground but nozzle exit 10 m below it (gear stowed): a
+    // structural impact at t = 0 with the initial state, never flight through
+    // the ground.
     let r = run(
         scenario(|s| {
             s.initial.alt_m = 5.0;
@@ -1144,7 +1169,7 @@ fn start_with_base_below_ground_is_immediate_contact() {
         }),
         &mut NullFsw,
     );
-    assert_eq!(r.end, EndReason::GroundContact);
+    assert_eq!(r.end, EndReason::StructuralImpact);
     let td = r.touchdown.unwrap();
     assert_eq!(td.t, 0.0);
     assert!((td.cg_alt - 5.0).abs() < 1e-6, "{}", td.cg_alt);
@@ -1154,13 +1179,16 @@ fn start_with_base_below_ground_is_immediate_contact() {
 
 #[test]
 fn radar_measures_base_altitude() {
-    // Radar at the base: over a vertical drop the measured range follows the
-    // base altitude, cg_x below the CG altitude, within the noise.
+    // Radar at the nozzle exit: over a vertical drop the measured range
+    // follows the nozzle altitude, foot_below_nozzle_m above the foot plane
+    // (`base_altitude`) and cg_x below the CG altitude, within the noise.
     let mut fsw = RecordingFsw::default();
     let r = run(scenario(|_| {}), &mut fsw);
     let rows = &r.telemetry.rows;
-    let cg_x = vehicle().mass_model().properties(0.0).cg_x;
-    let (mut n, mut sum_base, mut sum_cg) = (0, 0.0, 0.0);
+    let v = vehicle();
+    let cg_x = v.mass_model().properties(0.0).cg_x;
+    let foot = v.landing_gear.foot_below_nozzle_m;
+    let (mut n, mut sum_nozzle, mut sum_cg) = (0, 0.0, 0.0);
     for (_, f) in &fsw.frames {
         let Some(a) = f.radar else { continue };
         let t = a.t.as_secs_f64();
@@ -1168,19 +1196,22 @@ fn radar_measures_base_altitude() {
             .iter()
             .find(|row| (row.t - t).abs() < 1e-9)
             .expect("telemetry row at the radar instant");
-        let sigma = 0.5 + 0.005 * row.base_altitude;
+        let nozzle = row.base_altitude + foot;
+        let sigma = 0.5 + 0.005 * nozzle;
         assert!(
-            (a.range_m - row.base_altitude).abs() < 5.0 * sigma,
-            "t = {t}: range {} base {}",
-            a.range_m,
-            row.base_altitude
+            (a.range_m - nozzle).abs() < 5.0 * sigma,
+            "t = {t}: range {} nozzle {nozzle}",
+            a.range_m
         );
-        sum_base += a.range_m - row.base_altitude;
+        sum_nozzle += a.range_m - nozzle;
         sum_cg += a.range_m - row.altitude;
         n += 1;
     }
     assert!(n > 100, "{n} radar samples");
-    let (m_base, m_cg) = (sum_base / n as f64, sum_cg / n as f64);
-    assert!(m_base.abs() < 1.0, "mean range - base altitude {m_base}");
+    let (m_nozzle, m_cg) = (sum_nozzle / n as f64, sum_cg / n as f64);
+    assert!(
+        m_nozzle.abs() < 1.0,
+        "mean range - nozzle altitude {m_nozzle}"
+    );
     assert!((m_cg + cg_x).abs() < 1.0, "mean range - CG altitude {m_cg}");
 }

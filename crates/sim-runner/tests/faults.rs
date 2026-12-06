@@ -56,13 +56,14 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 fn report(name: &str, r: &RunResult) -> String {
     let mut s = format!(
         "{name}: end {:?}, status {:?} (code {:#06x}), first abort {:?}, onset {:?}\n\
-         touchdown {:?}\n",
+         touchdown {:?}\nend state {:?}\n",
         r.end,
         r.final_status.mode,
         r.final_status.fault_code,
         r.first_abort_t,
         r.fault_onset_t,
-        r.touchdown
+        r.touchdown,
+        r.end_state
     );
     let rows = &r.telemetry.rows;
     let first = rows.iter().position(|row| row.fault_code != 0);
@@ -183,6 +184,7 @@ fn faults_are_detected_and_aborted() {
     });
     for (c, r) in cases.iter().zip(&results) {
         let why = report(c.name, r);
+        assert_ne!(r.end, EndReason::Timeout, "{why}");
         assert_eq!(r.final_status.mode, FswMode::Abort, "{why}");
         assert_ne!(r.final_status.fault_code & c.mask, 0, "{why}");
         let abort_t = r.first_abort_t.expect("first abort");
@@ -241,7 +243,12 @@ fn nominal_seeds_never_abort() {
         let why = report(&format!("{name} seed {seed}"), r);
         assert_eq!(r.first_abort_t, None, "{why}");
         assert_eq!(r.final_status.fault_code, 0, "{why}");
-        assert_eq!(r.end, EndReason::GroundContact, "{why}");
+        assert_eq!(r.end, EndReason::Settled, "{why}");
+        let e = r.end_state;
+        assert!(
+            e.tilt_deg < 10.0 && e.failed_legs == 0 && e.foot_offset_m <= 10.0,
+            "{why}"
+        );
         let td = r.touchdown.as_ref().expect("touchdown");
         assert!(landed_within(td, &Tolerances::M1), "{why}");
     }
@@ -262,7 +269,7 @@ fn infeasible_start_aborts_before_ground() {
         0,
         "{why}"
     );
-    assert_eq!(r.end, EndReason::GroundContact, "{why}");
+    assert!(r.touchdown.is_some(), "{why}");
     let t_contact = r.touchdown.as_ref().expect("touchdown").t;
     let abort_t = r.first_abort_t.expect("first abort");
     assert!(abort_t < t_contact, "{why}");
@@ -285,7 +292,7 @@ fn nominal_false_alarm_budget() {
         let mut s = scenario(name);
         s.seed = seed;
         let r = run(&v, s);
-        let landed = r.end == EndReason::GroundContact
+        let landed = r.end == EndReason::Settled
             && r.touchdown
                 .as_ref()
                 .is_some_and(|td| landed_within(td, &Tolerances::M1));

@@ -26,7 +26,7 @@ fn iip_aiming_lands_near_pad_with_null_fsw() {
         let off = spec.scenario.initial.offset_en_m;
         let mut sim = Simulation::new(v.clone(), spec.scenario).unwrap();
         let r = sim.run(&mut NullFsw);
-        assert_eq!(r.end, EndReason::GroundContact, "run {i}");
+        assert_eq!(r.end, EndReason::StructuralImpact, "run {i}");
         let td = r.touchdown.unwrap();
         println!(
             "run {i}: start offset {:.1} m, impact offset {:.2} m",

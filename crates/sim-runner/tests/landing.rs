@@ -35,8 +35,8 @@ fn run(scenario: &str, law: LateralLaw) -> RunResult {
 /// diagnose a failed landing.
 fn report(name: &str, r: &RunResult) -> String {
     let mut s = format!(
-        "{name}: end {:?}, status {:?}, first abort {:?}\ntouchdown {:?}\n",
-        r.end, r.final_status, r.first_abort_t, r.touchdown
+        "{name}: end {:?}, status {:?}, first abort {:?}\ntouchdown {:?}\nend state {:?}\n",
+        r.end, r.final_status, r.first_abort_t, r.touchdown, r.end_state
     );
     let rows = &r.telemetry.rows;
     for row in rows.iter().rev().take(40).rev() {
@@ -60,17 +60,19 @@ fn report(name: &str, r: &RunResult) -> String {
 
 fn assert_landed(name: &str, r: &RunResult) {
     let why = report(name, r);
-    assert_eq!(r.end, EndReason::GroundContact, "{why}");
-    let td = r.touchdown.as_ref().expect("touchdown state");
-    assert!(landed_within(td, &Tolerances::M1), "{why}");
-    assert_eq!(r.final_status.fault_code, 0, "{why}");
+    assert_eq!(r.end, EndReason::Settled, "{why}");
+    let e = r.end_state;
     assert!(
-        matches!(
-            r.final_status.mode,
-            FswMode::LandingBurn | FswMode::Touchdown
-        ),
+        e.tilt_deg < 10.0 && e.failed_legs == 0 && e.foot_offset_m <= 10.0,
         "{why}"
     );
+    // First-contact metrics.
+    assert!(
+        landed_within(r.touchdown.as_ref().expect("touchdown"), &Tolerances::M1),
+        "{why}"
+    );
+    assert_eq!(r.final_status.mode, FswMode::Touchdown, "{why}");
+    assert_eq!(r.final_status.fault_code, 0, "{why}");
 }
 
 #[test]
@@ -126,22 +128,26 @@ fn landing_from_6km_without_initial_radar() {
 }
 
 #[test]
-fn landing_targets_base_height_zero() {
-    // The guidance brings the nozzle exit (landing-gear contact point) to the
-    // pad at the touchdown speed V_TD = 1 m/s: at contact the CG is
-    // cg_x·cos(tilt) above the pad. A guidance aiming the CG at height 0
-    // would hit the pad with the base at ~13 m/s (v_ref at h = cg_x).
+fn landing_targets_foot_plane_height_zero() {
+    // The guidance brings the foot plane (deployed landing gear, 0.5 m below
+    // the nozzle exit) to the pad at the touchdown speed V_TD = 1 m/s: the
+    // first contact is the lowest foot (9 m off axis), with the CG
+    // (cg_x + 0.5)·cos(tilt) above the pad within the foot radius times
+    // sin(tilt).
     let r = run("scenarios/landing_nominal.toml", LateralLaw::Cascade);
     let why = report("landing_nominal", &r);
-    assert_eq!(r.end, EndReason::GroundContact, "{why}");
+    assert_eq!(r.end, EndReason::Settled, "{why}");
     let td = r.touchdown.expect("touchdown state");
     let v = VehicleConfig::load(&repo("vehicles/booster.toml")).unwrap();
     let cg_x = v.mass_model().properties(td.prop_mass).cg_x;
-    assert!(td.alt.abs() < 1e-6, "base altitude {}", td.alt);
-    let want = cg_x * td.tilt_deg.to_radians().cos();
+    let foot = v.landing_gear.foot_below_nozzle_m;
+    assert!(td.alt.abs() < 1e-6, "lowest foot altitude {}", td.alt);
+    let (st, ct) = td.tilt_deg.to_radians().sin_cos();
+    let want = (cg_x + foot) * ct;
     assert!(
-        (td.cg_alt - want).abs() < 0.05,
-        "CG {} vs {want}",
+        (td.cg_alt - want).abs() < 0.05 + v.landing_gear.foot_radius_m * st,
+        "CG {} vs {want}
+{why}",
         td.cg_alt
     );
     assert!(
@@ -150,6 +156,31 @@ fn landing_targets_base_height_zero() {
 {why}",
         td.vel_enu.z
     );
+    // The gear was locked before the contact.
+    let before = r
+        .telemetry
+        .rows
+        .iter()
+        .rev()
+        .find(|row| row.t < td.t)
+        .expect("row before the touchdown");
+    assert!(before.gear_locked && before.gear_pos == 1.0, "{why}");
+}
+
+#[test]
+fn engine_is_cut_within_100_ms_of_first_contact() {
+    let r = run("scenarios/landing_nominal.toml", LateralLaw::Cascade);
+    let why = report("landing_nominal", &r);
+    let td = r.touchdown.expect("touchdown state");
+    let row = r
+        .telemetry
+        .rows
+        .iter()
+        .find(|row| row.t >= td.t + 0.1)
+        .expect("row 100 ms after the touchdown");
+    assert_eq!(row.throttle_act, 0.0, "{why}");
+    assert_eq!(row.mode, FswMode::Touchdown.code(), "{why}");
+    assert_eq!(row.mode, 3);
 }
 
 #[test]
@@ -179,7 +210,7 @@ fn estimate_tracks_truth_during_landing() {
 #[test]
 fn zem_zev_variant_runs() {
     let r = run("scenarios/landing_nominal.toml", LateralLaw::ZemZev);
-    assert_eq!(r.end, EndReason::GroundContact, "{}", report("zem_zev", &r));
+    assert_eq!(r.end, EndReason::Settled, "{}", report("zem_zev", &r));
 }
 
 fn assert_bitwise_eq(a: &Telemetry, b: &Telemetry) {

@@ -6,8 +6,8 @@ use serde::Deserialize;
 use sim_core::sim::{EndReason, RunResult, TouchdownState};
 use sim_models::faults::{FaultSpec, SensorId};
 
-/// Touchdown tolerances, all evaluated at ground contact of the base point
-/// (nozzle exit plane); the horizontal offset is the base point's, the
+/// Touchdown tolerances, all evaluated at the first ground contact (of any
+/// foot or probe); the horizontal offset is the foot-plane centre's, the
 /// velocities, tilt and rate are the vehicle's (Decision 8, amended).
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,7 +91,8 @@ impl RunSummary {
 ///
 /// - No active fault (`fault_onset_t == None`, even if the scenario has a
 ///   fault that never started): an abort is a `FalseAbort`; otherwise the run
-///   is `Landed` if the touchdown is within `tol`, else `Crash` (timeout
+///   is `Landed` if it ended `Settled` and the first-contact state is within
+///   `tol` (interim rule, Plan 4 Task 6), else `Crash` (timeout
 ///   included).
 /// - Active fault: an abort before the onset is a `FalseAbort`; an abort at or
 ///   after the onset whose fault code includes a bit of the faulty target
@@ -104,9 +105,7 @@ pub fn classify(r: &RunSummary, fault: Option<&FaultSpec>, tol: &Tolerances) -> 
     match (r.fault_onset_t, r.first_abort_t) {
         (None, Some(_)) => Outcome::FalseAbort,
         (None, None) => match &r.touchdown {
-            Some(td) if r.end == EndReason::GroundContact && landed_within(td, tol) => {
-                Outcome::Landed
-            }
+            Some(td) if r.end == EndReason::Settled && landed_within(td, tol) => Outcome::Landed,
             _ => Outcome::Crash,
         },
         (Some(onset), Some(t)) if t < onset => Outcome::FalseAbort,
@@ -143,6 +142,7 @@ mod tests {
     use super::*;
     use msgs::FswMode;
     use nalgebra::Vector3;
+    use sim_core::sim::EndState;
 
     fn good() -> TouchdownState {
         TouchdownState {
@@ -232,7 +232,7 @@ mod tests {
             sensor: SensorId::Gnss,
             onset_s: 10.0,
         };
-        let gc = EndReason::GroundContact;
+        let gc = EndReason::Settled;
         let mut hard = good();
         hard.vel_enu.z = -4.0;
         let cases = [
@@ -279,7 +279,7 @@ mod tests {
     fn abort_must_name_the_faulty_target() {
         use msgs::fault::*;
         let tol = Tolerances::M1;
-        let gc = EndReason::GroundContact;
+        let gc = EndReason::Settled;
         let radar = FaultSpec::SensorNoise {
             sensor: SensorId::Radar,
             onset_s: 10.0,
@@ -325,7 +325,7 @@ mod tests {
     fn summary_from_result() {
         let r = RunResult {
             telemetry: Default::default(),
-            end: EndReason::GroundContact,
+            end: EndReason::Settled,
             touchdown: Some(good()),
             final_status: FswStatus {
                 mode: FswMode::Abort,
@@ -333,13 +333,14 @@ mod tests {
             },
             first_abort_t: Some(14.5),
             fault_onset_t: Some(13.0),
+            end_state: EndState::default(),
         };
         let s = RunSummary::from_result(&r);
         assert_eq!(
             s,
             summary(
                 Some(good()),
-                EndReason::GroundContact,
+                EndReason::Settled,
                 Some(14.5),
                 0x0080,
                 Some(13.0)
