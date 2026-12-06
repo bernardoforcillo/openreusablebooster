@@ -1,6 +1,7 @@
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use viewer::app::{AppError, WindowOptions};
 use viewer::camera::CameraMode;
 use viewer::flight::Flight;
 use viewer::frame::FrameRenderer;
@@ -17,18 +18,24 @@ struct Args {
     /// Render one frame without a window and save it as a PNG.
     #[arg(long, value_name = "PNG")]
     screenshot: Option<PathBuf>,
-    /// Screenshot time in seconds (default: start of the flight).
+    /// Print a summary of the file (rows, time range, schema) and exit.
+    #[arg(long, conflicts_with = "screenshot")]
+    info: bool,
+    /// Start time in seconds (default: start of the flight).
     #[arg(long = "t", value_name = "S", allow_negative_numbers = true)]
     t: Option<f64>,
-    /// Screenshot size in pixels.
+    /// Size in pixels of the screenshot, or initial size of the window.
     #[arg(long, value_name = "WxH", default_value = "1280x720", value_parser = parse_size)]
     size: (u32, u32),
-    /// Screenshot camera.
+    /// Initial camera.
     #[arg(long, value_enum, default_value = "follow")]
     camera: CameraMode,
-    /// Screenshot of the scene only, without the panels.
+    /// Scene only, without the panels (`h` toggles them in the window).
     #[arg(long)]
     no_ui: bool,
+    /// Close the window after this many frames (smoke tests).
+    #[arg(long, value_name = "N", hide = true)]
+    exit_after_frames: Option<u32>,
 }
 
 /// Allowed side lengths for `--size`.
@@ -68,27 +75,42 @@ fn main() -> ExitCode {
     for w in &flight.warnings {
         eprintln!("avviso: {w}");
     }
+    if args.info {
+        let (a, b) = flight.t_range();
+        let schema = match flight.schema_version {
+            Some(v) => format!("v{v}"),
+            None => "assente".to_string(),
+        };
+        println!(
+            "righe: {}, t: {a:.2}–{b:.2} s, schema: {schema}",
+            flight.len()
+        );
+        return ExitCode::SUCCESS;
+    }
+    let mut state = ViewerState::new(&flight, &file_label(&args.file));
+    // Apply the flags before drawing: the state starts at t_start with the
+    // follow camera.
+    state.playback.seek(args.t.unwrap_or(flight.t_range().0));
+    state.camera.mode = args.camera;
+    state.show_ui = !args.no_ui;
     match &args.screenshot {
-        Some(png) => {
-            let mut state = ViewerState::new(&flight, &file_label(&args.file));
-            // Apply the flags before drawing: the state starts at t_start
-            // with the follow camera.
-            state.playback.seek(args.t.unwrap_or(flight.t_range().0));
-            state.camera.mode = args.camera;
-            state.show_ui = !args.no_ui;
-            screenshot(&flight, &mut state, png, args.size)
-        }
+        Some(png) => screenshot(&flight, &mut state, png, args.size),
         None => {
-            let (a, b) = flight.t_range();
-            let schema = match flight.schema_version {
-                Some(v) => format!("v{v}"),
-                None => "assente".to_string(),
+            let opts = WindowOptions {
+                size: args.size,
+                exit_after_frames: args.exit_after_frames,
             };
-            println!(
-                "righe: {}, t: {a:.2}–{b:.2} s, schema: {schema}",
-                flight.len()
-            );
-            ExitCode::SUCCESS
+            match viewer::app::run(flight, state, opts) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    // Exit codes as for the screenshot: 3 without a usable GPU.
+                    match e {
+                        AppError::Gpu(_) => ExitCode::from(3),
+                        _ => ExitCode::from(1),
+                    }
+                }
+            }
         }
     }
 }

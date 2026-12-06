@@ -42,6 +42,8 @@ png = "0.18.1"
 egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = { version = "0.38.0", default-features = false }
 egui_plot = "0.39.0"
+winit = "0.30.13"
+egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "links"] }
 
 # I test integrano corse da decine di secondi simulati a 1 kHz e i test a ciclo
 # chiuso del FSW: con opt-level 0 una caduta da 5 km richiede ~1 minuto.

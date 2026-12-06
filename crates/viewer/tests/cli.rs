@@ -54,7 +54,8 @@ fn cli_prints_summary() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("d.parquet");
     SynthFlight::descent(101).write_parquet(&path).unwrap();
-    let out = viewer().arg(&path).output().unwrap();
+    // Without `--info` (or `--screenshot`) the viewer opens a window.
+    let out = viewer().arg(&path).arg("--info").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("righe: 101"), "{s}");
