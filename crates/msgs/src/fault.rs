@@ -1,4 +1,4 @@
-//! Bit del `fault_code` (bitmask latched).
+//! Bits of the `fault_code` (latched bitmask).
 
 pub const NONE: u16 = 0;
 pub const IMU_ACCEL_STUCK: u16 = 0x0001;
@@ -13,7 +13,7 @@ pub const GUIDANCE_INFEASIBLE: u16 = 0x0100;
 pub const NAV_DIVERGENCE: u16 = 0x0200;
 pub const SENSOR_TIMEOUT: u16 = 0x0400;
 
-/// Tutti i bit con il nome snake_case.
+/// All bits with their snake_case name.
 pub const ALL: [(u16, &str); 11] = [
     (IMU_ACCEL_STUCK, "imu_accel_stuck"),
     (IMU_GYRO_STUCK, "imu_gyro_stuck"),

@@ -1,8 +1,8 @@
-# Booster generico ispirato al Falcon 9: primo stadio, un solo motore acceso
-# per l'atterraggio. I valori sono plausibili ma APPROSSIMATI, non dati reali.
+# Generic booster inspired by the Falcon 9: first stage, a single engine lit
+# for landing. Values are plausible but APPROXIMATE, not real data.
 #
-# Convenzioni: SI (m, kg, s, N, Pa); angoli in GRADI nel file (convertiti in
-# radianti dai modelli runtime). Asse corpo +x verso la punta, x = 0 all'ugello.
+# Conventions: SI (m, kg, s, N, Pa); angles in DEGREES in the file (converted
+# to radians by the runtime models). Body axis +x towards the nose, x = 0 at the nozzle.
 
 [geometry]
 length = 41.2      # m
@@ -10,63 +10,63 @@ diameter = 3.66    # m
 ref_area = 10.52   # m^2, pi * (diameter/2)^2
 
 [mass]
-dry_mass = 22200.0                     # kg, massa a secco
-dry_inertia = [60000.0, 3.0e6, 3.0e6]  # kg m^2, diagonale [Ixx (rollio), Iyy, Izz] nel corpo, attorno al cg a secco
-dry_cg_x = 15.0                        # m dall'ugello (motore e gambe in basso)
-tank_radius = 1.83                     # m, raggio interno serbatoio
-tank_bottom_x = 2.0                    # m dall'ugello, fondo del serbatoio
-prop_density = 1000.0                  # kg/m^3, media RP-1/LOX; propellente = cilindro pieno sul fondo
+dry_mass = 22200.0                     # kg, dry mass
+dry_inertia = [60000.0, 3.0e6, 3.0e6]  # kg m^2, diagonal [Ixx (roll), Iyy, Izz] in the body frame, about the dry cg
+dry_cg_x = 15.0                        # m from the nozzle (engine and legs at the bottom)
+tank_radius = 1.83                     # m, tank inner radius
+tank_bottom_x = 2.0                    # m from the nozzle, tank bottom
+prop_density = 1000.0                  # kg/m^3, RP-1/LOX average; propellant = full cylinder at the bottom
 
 [engine]
-thrust_vac = 914e3     # N, spinta nel vuoto (singolo motore)
+thrust_vac = 914e3     # N, vacuum thrust (single engine)
 isp_vac = 311.0        # s
-exit_area = 0.68       # m^2, area di uscita ugello
-min_throttle = 0.40    # frazione
-max_throttle = 1.0     # frazione
-throttle_tau = 0.1     # s, costante di tempo del primo ordine della manetta
-ignition_delay = 0.2   # s, dal comando di accensione alla spinta (parte a min_throttle)
+exit_area = 0.68       # m^2, nozzle exit area
+min_throttle = 0.40    # fraction
+max_throttle = 1.0     # fraction
+throttle_tau = 0.1     # s, first-order time constant of the throttle
+ignition_delay = 0.2   # s, from the ignition command to thrust (starts at min_throttle)
 
 [gimbal]
-max_angle_deg = 5.0      # deg, escursione massima per asse
-max_rate_deg_s = 20.0    # deg/s, velocita massima
-tau = 0.05               # s, costante di tempo del primo ordine
+max_angle_deg = 5.0      # deg, maximum deflection per axis
+max_rate_deg_s = 20.0    # deg/s, maximum rate
+tau = 0.05               # s, first-order time constant
 
-# Sensori di bordo. Ogni sensore ha frequenza, latenza di consegna al FSW,
-# rumore bianco e (IMU) bias d'accensione con deriva a random walk.
-# Le frequenze devono dividere physics_hz dello scenario; le latenze sono
-# arrotondate al tick fisico.
+# Onboard sensors. Each sensor has a rate, delivery latency to the FSW,
+# white noise and (IMU) turn-on bias with random-walk drift.
+# The rates must divide the scenario's physics_hz; latencies are
+# rounded to the physics tick.
 [sensors.imu]
 rate_hz = 100.0
 latency_s = 0.002
 accel_noise = 0.01         # m/s^2, 1 sigma
 gyro_noise = 1e-4          # rad/s, 1 sigma
-accel_bias_sigma = 0.02    # m/s^2, bias d'accensione 1 sigma
+accel_bias_sigma = 0.02    # m/s^2, turn-on bias 1 sigma
 gyro_bias_sigma = 5e-5     # rad/s
-accel_bias_rw = 1e-4       # (m/s^2)/sqrt(s), deriva del bias
+accel_bias_rw = 1e-4       # (m/s^2)/sqrt(s), bias drift
 gyro_bias_rw = 1e-6        # (rad/s)/sqrt(s)
 
 [sensors.gnss]
 rate_hz = 10.0
 latency_s = 0.05
-pos_noise = 2.0            # m, 1 sigma per asse (ECEF)
+pos_noise = 2.0            # m, 1 sigma per axis (ECEF)
 vel_noise = 0.1            # m/s
 
 [sensors.radar]
 rate_hz = 20.0
 latency_s = 0.01
 noise_const = 0.5          # m, 1 sigma
-noise_frac = 0.005         # frazione della distanza, 1 sigma
+noise_frac = 0.005         # fraction of the range, 1 sigma
 max_range = 5000.0         # m
 
 [aero]
-# ATTENZIONE: coefficienti grezzi, approssimati, per un cilindro.
-# ca = ca0(Mach) * cos(aoa), con ca0 tra 0.30 e 1.20 (picco transonico).
-# cn = |sin(2 aoa)| + 1.5 sin^2(aoa), indipendente da Mach: cn >= 0 e simmetrico
-# attorno a 90 gradi. La forza normale e' sempre opposta alla velocita' trasversale,
-# quindi con xcp dietro il cg (rispetto al flusso) la discesa e' stabile anche
-# motore-avanti (aoa ~ 180 gradi).
-# xcp = 24.0 - 3.4 sin(aoa) m dall'ugello (centro di pressione).
-# Le tabelle sono indicizzate [mach][aoa]; aoa in gradi, da 0 a 180.
+# WARNING: raw, approximate coefficients for a cylinder.
+# ca = ca0(Mach) * cos(aoa), with ca0 between 0.30 and 1.20 (transonic peak).
+# cn = |sin(2 aoa)| + 1.5 sin^2(aoa), independent of Mach: cn >= 0 and symmetric
+# about 90 degrees. The normal force is always opposite to the transverse velocity,
+# so with xcp behind the cg (relative to the flow) the descent is stable even
+# engine-first (aoa ~ 180 degrees).
+# xcp = 24.0 - 3.4 sin(aoa) m from the nozzle (center of pressure).
+# The tables are indexed [mach][aoa]; aoa in degrees, from 0 to 180.
 mach = [0, 0.3, 0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 1.5, 2, 3, 5]
 aoa_deg = [0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180]
 ca = [

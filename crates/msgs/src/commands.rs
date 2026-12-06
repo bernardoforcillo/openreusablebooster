@@ -1,4 +1,4 @@
-/// Comandi dal software di volo verso il motore e il gimbal.
+/// Commands from the flight software to the engine and gimbal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CommandFrame {
     pub engine_on: bool,
@@ -8,7 +8,7 @@ pub struct CommandFrame {
 }
 
 impl CommandFrame {
-    /// Motore spento, throttle 0, gimbal a zero.
+    /// Engine off, throttle 0, gimbal at zero.
     pub const SAFE: CommandFrame = CommandFrame {
         engine_on: false,
         throttle: 0.0,

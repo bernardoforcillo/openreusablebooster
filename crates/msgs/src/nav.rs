@@ -1,14 +1,14 @@
 use crate::time::TimeNs;
 
-/// Stato di consegna dalla navigazione delle fasi precedenti.
+/// Handover state from the navigation of the previous phases.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavInit {
     pub t: TimeNs,
-    /// Posizione ECEF, m.
+    /// ECEF position, m.
     pub pos_ecef: [f64; 3],
-    /// Velocita' relativa alla Terra, assi ECEF, m/s.
+    /// Earth-relative velocity, ECEF axes, m/s.
     pub vel_ecef: [f64; 3],
-    /// Quaternione `[w, x, y, z]` da corpo a ECEF.
+    /// Quaternion `[w, x, y, z]` from body to ECEF.
     pub q_ecef_b: [f64; 4],
     pub prop_mass_kg: f64,
     pub sigma_pos_m: f64,

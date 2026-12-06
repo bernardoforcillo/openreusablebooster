@@ -1,6 +1,6 @@
 use crate::time::TimeNs;
 
-/// Campione IMU: forza specifica (m/s²) e velocità angolare (rad/s) in assi corpo.
+/// IMU sample: specific force (m/s²) and angular rate (rad/s) in body axes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImuSample {
     pub t: TimeNs,
