@@ -120,17 +120,22 @@ pub fn nav_init(sim: &Simulation) -> NavInit {
 }
 
 /// Complete FSW boot configuration: vehicle, pad and navigation handover.
+/// Fails if the result does not pass `FswConfig::validate` (the FSW relies
+/// on ordered, finite bounds and never checks them itself).
 pub fn fsw_config(
     v: &VehicleConfig,
     sim: &Simulation,
     lateral: LateralLaw,
 ) -> Result<FswConfig, String> {
     let sc = sim.scenario();
-    Ok(FswConfig {
+    let cfg = FswConfig {
         vehicle: vehicle_params(v)?,
         pad_lat_rad: sc.pad_lat_deg.to_radians(),
         pad_lon_rad: sc.pad_lon_deg.to_radians(),
         init: nav_init(sim),
         lateral,
-    })
+    };
+    cfg.validate()
+        .map_err(|e| format!("invalid FSW configuration: {e}"))?;
+    Ok(cfg)
 }

@@ -310,6 +310,21 @@ fn fsw_config_assembles_pad_and_init() {
 }
 
 #[test]
+fn invalid_fsw_config_is_rejected_with_context() {
+    let s = sim(1);
+    let mut v = vehicle();
+    v.gimbal.max_angle_deg = -5.0;
+    let e = fsw_config(&v, &s, LateralLaw::Cascade).unwrap_err();
+    assert!(e.contains("invalid FSW configuration"), "{e}");
+    assert!(e.contains("vehicle.gimbal_max_rad"), "{e}");
+
+    let mut v = vehicle();
+    v.engine.min_throttle = v.engine.max_throttle + 0.1;
+    let e = fsw_config(&v, &s, LateralLaw::Cascade).unwrap_err();
+    assert!(e.contains("vehicle.min_throttle"), "{e}");
+}
+
+#[test]
 fn oversized_aero_grid_is_rejected() {
     let mut v = vehicle();
     let n = MAX_AERO_POINTS + 1;
