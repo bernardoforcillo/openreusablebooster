@@ -1,5 +1,5 @@
-//! Elementi condivisi dai test di integrazione (ogni file in `tests/` e' un
-//! crate a se').
+//! Items shared by the integration tests (each file in `tests/` is a separate
+//! crate in itself).
 #![allow(dead_code)]
 
 use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, SensorFrame, TimeNs};
@@ -29,7 +29,7 @@ fsw_hz = 100
 telemetry_hz = 100
 "#;
 
-/// FSW di test: comanda sempre `CommandFrame::SAFE`.
+/// Test FSW: always commands `CommandFrame::SAFE`.
 pub struct NullFsw;
 
 impl FlightComputer for NullFsw {
@@ -44,7 +44,7 @@ impl FlightComputer for NullFsw {
     }
 }
 
-/// FSW che restituisce un comando fisso.
+/// FSW that returns a fixed command.
 pub struct ConstFsw(pub CommandFrame);
 
 impl FlightComputer for ConstFsw {
@@ -59,8 +59,8 @@ impl FlightComputer for ConstFsw {
     }
 }
 
-/// FSW che registra i frame ricevuti e produce un comando dipendente dai
-/// sensori, cosi' la telemetria dipende dal rumore.
+/// FSW that records the received frames and produces a command depending on the
+/// sensors, so the telemetry depends on the noise.
 #[derive(Default)]
 pub struct RecordingFsw {
     pub frames: Vec<(u64, SensorFrame)>,

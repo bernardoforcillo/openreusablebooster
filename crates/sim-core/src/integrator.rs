@@ -2,7 +2,7 @@ use crate::dynamics::StateDot;
 use crate::state::RigidBodyState;
 use nalgebra::UnitQuaternion;
 
-/// Un passo Runge-Kutta 4 con quaternione rinormalizzato a fine passo.
+/// One Runge-Kutta 4 step with the quaternion renormalized at the end of the step.
 pub fn rk4_step(
     s: &RigidBodyState,
     dt: f64,
@@ -24,8 +24,8 @@ pub fn rk4_step(
     }
 }
 
-/// Stato di stadio intermedio `s + h * k`; il quaternione e' normalizzato solo
-/// per la valutazione dello stadio.
+/// Intermediate stage state `s + h * k`; the quaternion is normalized only
+/// for the stage evaluation.
 fn advance(s: &RigidBodyState, k: &StateDot, h: f64) -> RigidBodyState {
     RigidBodyState {
         pos_i: s.pos_i + k.d_pos * h,

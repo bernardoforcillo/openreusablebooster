@@ -1,8 +1,8 @@
 use nalgebra::{UnitQuaternion, Vector3};
 
-/// Stato del corpo rigido in frame inerziale centrato nella Terra (ECI).
+/// Rigid-body state in the Earth-centered inertial frame (ECI).
 ///
-/// `att_ib` ruota vettori dal frame corpo a quello inerziale.
+/// `att_ib` rotates vectors from the body frame to the inertial one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RigidBodyState {
     pub pos_i: Vector3<f64>,

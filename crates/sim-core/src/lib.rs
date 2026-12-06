@@ -1,5 +1,5 @@
-//! Nucleo della simulazione: stato del corpo rigido, dinamica, integratore,
-//! scenario, telemetria e loop multi-frequenza con modelli intercambiabili.
+//! Simulation core: rigid-body state, dynamics, integrator,
+//! scenario, telemetry and multi-rate loop with interchangeable models.
 
 pub mod dynamics;
 pub mod integrator;

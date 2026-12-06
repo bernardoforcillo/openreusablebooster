@@ -1,4 +1,4 @@
-//! Iniezione dei guasti e scarto iniziale (Piano 2, Task 3).
+//! Fault injection and initial offset (Plan 2, Task 3).
 
 use msgs::{CommandFrame, FlightComputer, SensorFrame};
 use sim_core::scenario::Scenario;
@@ -17,7 +17,7 @@ fn vehicle() -> VehicleConfig {
     VehicleConfig::load(Path::new(VEHICLE)).unwrap()
 }
 
-/// `BASE` con `extra` aggiunto in coda (le sezioni `[[faults]]`) e `duration_s`.
+/// `BASE` with `extra` appended at the end (the `[[faults]]` sections) and `duration_s`.
 fn scenario(duration_s: f64, extra: &str) -> Scenario {
     let text = BASE.replace("duration_s = 60.0", &format!("duration_s = {duration_s:?}"));
     format!("{text}\n{extra}\n").parse().unwrap()
@@ -69,7 +69,7 @@ factor = 10.0
     let (pa, pb) = (pre(&a), pre(&b));
     assert!(pa.len() >= 499, "{}", pa.len());
     assert_eq!(pa, pb);
-    // Dopo l'onset le righe differiscono davvero.
+    // After the onset the rows really differ.
     assert_ne!(
         a.telemetry.rows.iter().map(bits).collect::<Vec<_>>(),
         b.telemetry.rows.iter().map(bits).collect::<Vec<_>>()
@@ -129,7 +129,7 @@ fn row_at(r: &RunResult, t: f64) -> &TelemetryRow {
         .rows
         .iter()
         .find(|x| (x.t - t).abs() < 1e-9)
-        .unwrap_or_else(|| panic!("nessuna riga a t = {t}"))
+        .unwrap_or_else(|| panic!("no row at t = {t}"))
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn fault_active_and_onset_reported() {
     let r = run(scenario(6.0, ""), &mut full_thrust());
     assert_eq!(r.fault_onset_t, None);
     assert!(r.telemetry.rows.iter().all(|x| x.fault_active == 0));
-    // Onset oltre la fine della corsa (contatto prima): non riportato.
+    // Onset beyond the end of the run (contact first): not reported.
     let extra = "[[faults]]\nkind = \"thrust_loss\"\nonset_s = 55.0\nfactor = 0.7\n";
     let r = run(scenario(60.0, extra), &mut common::NullFsw);
     assert!(r.touchdown.is_some());
