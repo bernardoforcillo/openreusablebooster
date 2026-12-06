@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// Chiave dei metadati Parquet con la versione dello schema (come in `telemetry`).
 pub const SCHEMA_VERSION_KEY: &str = "orb.telemetry.schema_version";
 /// Versioni dello schema note (assente = v1).
-pub const KNOWN_VERSIONS: [u32; 2] = [2, 3];
+pub const KNOWN_VERSIONS: [u32; 3] = [2, 3, 4];
 
 /// Colonne obbligatorie, presenti dalla v1.
 pub const CORE_COLUMNS: [&str; 21] = [
