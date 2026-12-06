@@ -1,4 +1,4 @@
-//! Scenario di simulazione letto da TOML. Angoli nel file in gradi.
+//! Simulation scenario read from TOML. Angles in the file are in degrees.
 
 use serde::{Deserialize, Serialize};
 use sim_models::faults::FaultSpec;
@@ -15,32 +15,32 @@ pub enum ScenarioError {
 impl fmt::Display for ScenarioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "errore di lettura: {e}"),
-            Self::Parse(e) => write!(f, "errore TOML: {e}"),
-            Self::Invalid(s) => write!(f, "scenario non valido: {s}"),
+            Self::Io(e) => write!(f, "read error: {e}"),
+            Self::Parse(e) => write!(f, "TOML error: {e}"),
+            Self::Invalid(s) => write!(f, "invalid scenario: {s}"),
         }
     }
 }
 
 impl std::error::Error for ScenarioError {}
 
-/// Condizioni iniziali.
+/// Initial conditions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitialConfig {
-    /// Quota geometrica sopra la sfera di raggio RE, m. Deve essere > 0.
+    /// Geometric altitude above the sphere of radius RE, m. Must be > 0.
     pub alt_m: f64,
-    /// Velocita' relativa al suolo in ENU locale al pad, m/s.
+    /// Ground-relative velocity in the pad-local ENU frame, m/s.
     pub vel_enu_mps: [f64; 3],
-    /// Inclinazione dell'asse +x corpo (muso) dalla verticale locale, gradi.
+    /// Tilt of the body +x axis (nose) from the local vertical, degrees.
     pub tilt_deg: f64,
-    /// Direzione verso cui il muso e' inclinato, gradi da nord verso est.
+    /// Direction the nose is tilted towards, degrees from north towards east.
     pub tilt_azimuth_deg: f64,
     pub prop_mass_kg: f64,
-    /// Velocita' angolare inerziale in assi corpo, rad/s.
+    /// Inertial angular velocity in body axes, rad/s.
     pub omega_b: [f64; 3],
-    /// Posizione iniziale spostata di (E, N) metri dal pad, sulla sfera alla
-    /// stessa quota.
+    /// Initial position displaced by (E, N) metres from the pad, on the sphere at
+    /// the same altitude.
     #[serde(default)]
     pub offset_en_m: [f64; 2],
 }
@@ -48,14 +48,14 @@ pub struct InitialConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvConfig {
-    /// `false` = vuoto: nessuna forza aerodinamica, pressione ambiente 0.
+    /// `false` = vacuum: no aerodynamic force, ambient pressure 0.
     pub atmosphere: bool,
-    /// Vento costante in ENU locale, m/s.
+    /// Constant wind in the local ENU frame, m/s.
     pub wind_enu_mps: [f64; 3],
 }
 
-/// Frequenze del loop, Hz interi. `fsw_hz`, `telemetry_hz` e le frequenze dei
-/// sensori devono dividere `physics_hz`.
+/// Loop rates, integer Hz. `fsw_hz`, `telemetry_hz` and the sensor rates
+/// must divide `physics_hz`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RatesConfig {
@@ -86,7 +86,7 @@ pub struct Scenario {
     pub env: EnvConfig,
     #[serde(default)]
     pub rates: RatesConfig,
-    /// Guasti iniettati (al massimo uno per bersaglio).
+    /// Injected faults (at most one per target).
     #[serde(default)]
     pub faults: Vec<FaultSpec>,
 }
@@ -97,8 +97,8 @@ impl Scenario {
         text.parse()
     }
 
-    /// Controlla valori finiti, range e divisibilita' delle frequenze di
-    /// `[rates]` (le frequenze dei sensori sono controllate da `Simulation::new`).
+    /// Checks finite values, ranges and divisibility of the `[rates]`
+    /// rates (the sensor rates are checked by `Simulation::new`).
     pub fn validate(&self) -> Result<(), ScenarioError> {
         fn bad(name: &str, why: &str) -> Result<(), ScenarioError> {
             Err(ScenarioError::Invalid(format!("{name}: {why}")))
@@ -107,26 +107,23 @@ impl Scenario {
             if v.is_finite() {
                 Ok(())
             } else {
-                bad(name, "deve essere finito")
+                bad(name, "must be finite")
             }
         }
         if !(self.duration_s.is_finite() && self.duration_s > 0.0) {
-            return bad("duration_s", "deve essere finito e > 0");
+            return bad("duration_s", "must be finite and > 0");
         }
         if !(self.pad_lat_deg.is_finite() && self.pad_lat_deg.abs() <= 90.0) {
-            return bad("pad_lat_deg", "deve essere in [-90, 90]");
+            return bad("pad_lat_deg", "must be in [-90, 90]");
         }
         finite("pad_lon_deg", self.pad_lon_deg)?;
         let i = &self.initial;
-        // Regola: si parte sempre sopra il terreno. Il contatto col suolo e'
-        // rilevato come passaggio da quota > 0 a <= 0, quindi una partenza a
-        // quota <= 0 non lo genererebbe mai e il veicolo attraverserebbe il
-        // terreno.
+        // Rule: the run always starts above the ground. Ground contact is
+        // detected as a crossing from altitude > 0 to <= 0, so a start at
+        // altitude <= 0 would never produce it and the vehicle would fly through
+        // the ground.
         if !(i.alt_m.is_finite() && i.alt_m > 0.0) {
-            return bad(
-                "initial.alt_m",
-                "deve essere finito e > 0 (sopra il terreno)",
-            );
+            return bad("initial.alt_m", "must be finite and > 0 (above the ground)");
         }
         for v in i.vel_enu_mps.iter().chain(&i.omega_b) {
             finite("initial.vel_enu_mps/omega_b", *v)?;
@@ -134,7 +131,7 @@ impl Scenario {
         finite("initial.tilt_deg", i.tilt_deg)?;
         finite("initial.tilt_azimuth_deg", i.tilt_azimuth_deg)?;
         if !(i.prop_mass_kg.is_finite() && i.prop_mass_kg >= 0.0) {
-            return bad("initial.prop_mass_kg", "deve essere finito e >= 0");
+            return bad("initial.prop_mass_kg", "must be finite and >= 0");
         }
         for v in i.offset_en_m {
             finite("initial.offset_en_m", v)?;
@@ -145,18 +142,18 @@ impl Scenario {
         }
         let r = &self.rates;
         if r.physics_hz == 0 || r.physics_hz > 1_000_000_000 {
-            return bad("rates.physics_hz", "deve essere in [1, 1e9]");
+            return bad("rates.physics_hz", "must be in [1, 1e9]");
         }
         for (name, hz) in [
             ("rates.fsw_hz", r.fsw_hz),
             ("rates.telemetry_hz", r.telemetry_hz),
         ] {
             if hz == 0 || !r.physics_hz.is_multiple_of(hz) {
-                return bad(name, "deve essere > 0 e dividere physics_hz");
+                return bad(name, "must be > 0 and divide physics_hz");
             }
         }
         if self.duration_s * f64::from(r.physics_hz) > 1.0e12 {
-            return bad("duration_s", "troppi tick");
+            return bad("duration_s", "too many ticks");
         }
         Ok(())
     }
@@ -170,7 +167,7 @@ impl Scenario {
             let onset = f.onset_s();
             if !(onset.is_finite() && (0.0..=self.duration_s).contains(&onset)) {
                 return bad(format!(
-                    "faults.onset_s: deve essere finito e in [0, duration_s], trovato {onset}"
+                    "faults.onset_s: must be finite and in [0, duration_s], found {onset}"
                 ));
             }
             let target = match f {
@@ -178,7 +175,7 @@ impl Scenario {
                 FaultSpec::SensorNoise { sensor, factor, .. } => {
                     if !(factor.is_finite() && *factor >= 1.0) {
                         return bad(format!(
-                            "faults.factor (sensor_noise): deve essere finito e >= 1, trovato {factor}"
+                            "faults.factor (sensor_noise): must be finite and >= 1, found {factor}"
                         ));
                     }
                     sensor.name()
@@ -186,14 +183,14 @@ impl Scenario {
                 FaultSpec::ThrustLoss { factor, .. } => {
                     if !(factor.is_finite() && *factor > 0.0 && *factor <= 1.0) {
                         return bad(format!(
-                            "faults.factor (thrust_loss): deve essere in (0, 1], trovato {factor}"
+                            "faults.factor (thrust_loss): must be in (0, 1], found {factor}"
                         ));
                     }
                     "thrust"
                 }
             };
             if targets.contains(&target) {
-                return bad(format!("faults: piu' di un guasto sul bersaglio {target}"));
+                return bad(format!("faults: more than one fault on target {target}"));
             }
             targets.push(target);
         }
@@ -270,9 +267,9 @@ mod tests {
         for (frag, expect) in cases {
             let text = format!("{DROP}\n[[faults]]\n{frag}\n");
             let err = text.parse::<Scenario>().expect_err(frag).to_string();
-            assert!(err.contains(expect), "{expect:?} non in {err:?}");
+            assert!(err.contains(expect), "{expect:?} not in {err:?}");
         }
-        // onset oltre la durata e offset non finito.
+        // onset beyond the duration and non-finite offset.
         let late =
             format!("{DROP}\n[[faults]]\nkind = \"thrust_loss\"\nonset_s = 500.0\nfactor = 0.5\n");
         assert!(late.parse::<Scenario>().is_err());

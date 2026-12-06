@@ -1,37 +1,37 @@
-//! Loop di simulazione deterministico multi-frequenza.
+//! Deterministic multi-rate simulation loop.
 //!
-//! Convenzioni:
-//! - Integrazione in ECI (a t = 0 coincide con ECEF), RK4 a passo fisso
-//!   `1 / physics_hz`. Il tempo e' un contatore intero di tick: `t = tick / hz`,
-//!   mai una somma di float.
-//! - Modelli intercambiabili ([`SimModels`]): massa, motore, aerodinamica,
-//!   atmosfera, gravita', vento e sensori sono trait object. `Simulation::new`
-//!   costruisce i default da veicolo e scenario; `Simulation::with_models`
-//!   accetta modelli qualsiasi (es. un sensore avvolto da un iniettore di
-//!   guasti) senza modificare il loop.
-//! - Ordine dentro un tick `k`: (1) i sensori dovuti campionano la verita' al
-//!   tick `k` e la misura entra nella coda del sensore; le misure la cui
-//!   latenza e' trascorsa (consegna al tick `misura + latenza`) passano al
-//!   FSW; (2) se dovuto, il FSW riceve le misure consegnate dall'ultima
-//!   chiamata e il suo comando (sanificato) resta costante fino alla chiamata
-//!   successiva (zero-order hold); (3) gli attuatori (gimbal, manetta con
-//!   ritardo d'accensione) avanzano di `dt`; (4) se dovuta si registra la riga
-//!   di telemetria; (5) passo RK4 `k -> k+1`.
-//! - Ogni sensore ha il proprio `ChaCha8Rng` seminato `run_seed ^ seed_id` e
-//!   viene riportato allo stato d'accensione (`reset`) all'inizio di ogni corsa.
-//! - Asse corpo +x = muso; ugello in x = 0. Spinta lungo +x deflessa dal gimbal
-//!   (pitch attorno a y corpo, yaw attorno a z corpo), coppia `r_ugello × F`
-//!   con `r_ugello = (0 - cg_x, 0, 0)`.
-//! - Aerodinamica sulla velocita' relativa all'aria (Terra rotante + vento).
-//!   `aoa` = angolo tra +x corpo e la velocita' relativa: discesa di coda
-//!   (motore avanti) = 180 gradi. Forza assiale `-ca·q·S` lungo x, forza
-//!   normale `cn·q·S` (con `cn >= 0`) opposta alla componente trasversale
-//!   della velocita' relativa, applicata in `xcp`. Sotto `MIN_AIRSPEED`
-//!   nessuna forza.
-//! - Spinta e portata del motore sono costanti nel tick; gravita' e
-//!   aerodinamica sono rivalutate in ogni stadio RK4 (il vento all'istante
-//!   d'inizio tick). Se nel tick il propellente finirebbe, spinta e portata
-//!   sono scalate cosi' che il propellente arrivi esattamente a 0 a fine tick.
+//! Conventions:
+//! - Integration in ECI (coincides with ECEF at t = 0), fixed-step RK4
+//!   `1 / physics_hz`. Time is an integer tick counter: `t = tick / hz`,
+//!   never a float sum.
+//! - Interchangeable models ([`SimModels`]): mass, engine, aerodynamics,
+//!   atmosphere, gravity, wind and sensors are trait objects. `Simulation::new`
+//!   builds the defaults from vehicle and scenario; `Simulation::with_models`
+//!   accepts arbitrary models (e.g. a sensor wrapped by a fault
+//!   injector) without changing the loop.
+//! - Order within a tick `k`: (1) the due sensors sample the truth at
+//!   tick `k` and the measurement enters the sensor queue; measurements whose
+//!   latency has elapsed (delivery at tick `measurement + latency`) pass to the
+//!   FSW; (2) if due, the FSW receives the measurements delivered since the last
+//!   call and its (sanitized) command stays constant until the next
+//!   call (zero-order hold); (3) the actuators (gimbal, throttle with
+//!   ignition delay) advance by `dt`; (4) if due, the telemetry row is
+//!   recorded; (5) RK4 step `k -> k+1`.
+//! - Each sensor has its own `ChaCha8Rng` seeded `run_seed ^ seed_id` and
+//!   is brought back to its power-on state (`reset`) at the start of every run.
+//! - Body axis +x = nose; nozzle at x = 0. Thrust along +x deflected by the gimbal
+//!   (pitch about body y, yaw about body z), torque `r_nozzle × F`
+//!   with `r_nozzle = (0 - cg_x, 0, 0)`.
+//! - Aerodynamics on the air-relative velocity (rotating Earth + wind).
+//!   `aoa` = angle between body +x and the relative velocity: tail-first descent
+//!   (engine forward) = 180 degrees. Axial force `-ca·q·S` along x, normal force
+//!   `cn·q·S` (with `cn >= 0`) opposite to the transverse component
+//!   of the relative velocity, applied at `xcp`. Below `MIN_AIRSPEED`
+//!   no force.
+//! - Engine thrust and flow rate are constant within the tick; gravity and
+//!   aerodynamics are re-evaluated at every RK4 stage (wind at the instant
+//!   the tick starts). If the propellant would run out within the tick, thrust and flow rate
+//!   are scaled so that the propellant reaches exactly 0 at the end of the tick.
 //! - Ground: the lowest point of the vehicle is the base point, the centre
 //!   of the nozzle exit plane (body x = 0), where the landing gear touches
 //!   the ground: `p_base = pos - cg_x(prop) · x_body`. The run ends at the
@@ -70,17 +70,17 @@ use sim_models::vehicle::{
 use std::collections::VecDeque;
 use std::fmt;
 
-/// Velocita' relativa all'aria sotto cui le forze aerodinamiche sono nulle, m/s.
+/// Air-relative velocity below which the aerodynamic forces are zero, m/s.
 pub const MIN_AIRSPEED: f64 = 1e-3;
 
 #[derive(Debug)]
 pub enum SimError {
     InvalidScenario(ScenarioError),
     InvalidVehicle(ConfigError),
-    /// Una frequenza (FSW, telemetria o sensore) non divide `physics_hz`.
+    /// A rate (FSW, telemetry or sensor) does not divide `physics_hz`.
     InvalidRate(String),
-    /// Un modello dichiara parametri inutilizzabili (es. latenza non finita,
-    /// `seed_id` ripetuto tra due sensori).
+    /// A model declares unusable parameters (e.g. non-finite latency,
+    /// repeated `seed_id` across two sensors).
     InvalidModel(String),
 }
 
@@ -89,8 +89,8 @@ impl fmt::Display for SimError {
         match self {
             Self::InvalidScenario(e) => write!(f, "{e}"),
             Self::InvalidVehicle(e) => write!(f, "{e}"),
-            Self::InvalidRate(s) => write!(f, "frequenza non valida: {s}"),
-            Self::InvalidModel(s) => write!(f, "modello non valido: {s}"),
+            Self::InvalidRate(s) => write!(f, "invalid rate: {s}"),
+            Self::InvalidModel(s) => write!(f, "invalid model: {s}"),
         }
     }
 }
@@ -107,9 +107,9 @@ pub enum EndReason {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TouchdownState {
     pub t: f64,
-    /// Velocita' relativa al suolo in ENU del pad, m/s.
+    /// Ground-relative velocity in the pad ENU frame, m/s.
     pub vel_enu: Vector3<f64>,
-    /// Angolo tra +x corpo e la verticale locale, gradi.
+    /// Angle between body +x and the local vertical, degrees.
     pub tilt_deg: f64,
     /// Horizontal distance (E, N) of the base point from the pad, m.
     pub horiz_offset_m: f64,
@@ -120,7 +120,7 @@ pub struct TouchdownState {
     /// Geometric altitude of the CG of the interpolated state (~cg_x·cos
     /// tilt), m.
     pub cg_alt: f64,
-    /// Velocita' angolare inerziale in assi corpo, rad/s (stato interpolato).
+    /// Inertial angular velocity in body axes, rad/s (interpolated state).
     pub omega_b: Vector3<f64>,
 }
 
@@ -129,29 +129,29 @@ pub struct RunResult {
     pub telemetry: Telemetry,
     pub end: EndReason,
     pub touchdown: Option<TouchdownState>,
-    /// Ultimo stato letto dal FSW.
+    /// Last state read by the FSW.
     pub final_status: FswStatus,
-    /// Tempo `t` del primo passo FSW dopo il quale `status.mode == Abort`.
+    /// Time `t` of the first FSW step after which `status.mode == Abort`.
     pub first_abort_t: Option<f64>,
-    /// Minimo `onset_s` tra i guasti con `onset_s` <= tempo finale della corsa.
+    /// Minimum `onset_s` among the faults with `onset_s` <= the final time of the run.
     pub fault_onset_t: Option<f64>,
 }
 
-/// Carichi aerodinamici in assi corpo.
+/// Aerodynamic loads in body axes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AeroLoads {
     pub force_b: Vector3<f64>,
-    /// Coppia attorno al cg, assi corpo.
+    /// Torque about the CG, body axes.
     pub torque_b: Vector3<f64>,
     pub mach: f64,
-    /// Angolo d'attacco totale in [0, pi], rad.
+    /// Total angle of attack in [0, pi], rad.
     pub aoa: f64,
 }
 
-/// Forze aerodinamiche dalla velocita' relativa all'aria in assi corpo.
+/// Aerodynamic forces from the air-relative velocity in body axes.
 ///
-/// Restituisce zero (anche Mach e aoa) se `|v_rel_b| < MIN_AIRSPEED` o non e'
-/// finita.
+/// Returns zero (including Mach and aoa) if `|v_rel_b| < MIN_AIRSPEED` or it is not
+/// finite.
 pub fn aero_loads(
     aero: &dyn Aero,
     v_rel_b: &Vector3<f64>,
@@ -185,7 +185,7 @@ pub fn aero_loads(
     } else {
         Vector3::zeros()
     };
-    // La forza assiale passa per l'asse x: solo la normale genera coppia.
+    // The axial force passes through the x axis: only the normal one generates torque.
     let torque_b = Vector3::new(c.xcp - cg_x, 0.0, 0.0).cross(&normal);
     AeroLoads {
         force_b: axial + normal,
@@ -195,8 +195,8 @@ pub fn aero_loads(
     }
 }
 
-/// Forza e coppia (attorno al cg) della spinta in assi corpo.
-/// `gimbal = [pitch attorno a y, yaw attorno a z]`, rad.
+/// Force and torque (about the CG) of the thrust in body axes.
+/// `gimbal = [pitch about y, yaw about z]`, rad.
 pub fn thrust_loads(thrust: f64, gimbal: [f64; 2], cg_x: f64) -> (Vector3<f64>, Vector3<f64>) {
     let (sp, cp) = gimbal[0].sin_cos();
     let (sy, cy) = gimbal[1].sin_cos();
@@ -206,12 +206,12 @@ pub fn thrust_loads(thrust: f64, gimbal: [f64; 2], cg_x: f64) -> (Vector3<f64>, 
     (f, r.cross(&f))
 }
 
-/// Sanifica un comando del FSW.
+/// Sanitizes an FSW command.
 ///
-/// - throttle non finito: motore spento, throttle 0, +1 al contatore;
-/// - gimbal non finito: 0, +1 al contatore per asse;
-/// - valori finiti fuori range: clamp (throttle in [0, 1], gimbal in
-///   [-max_gimbal, max_gimbal]) senza contare.
+/// - non-finite throttle: engine off, throttle 0, +1 to the counter;
+/// - non-finite gimbal: 0, +1 to the counter per axis;
+/// - finite out-of-range values: clamp (throttle in [0, 1], gimbal in
+///   [-max_gimbal, max_gimbal]) without counting.
 pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u32) {
     let mut invalid = 0;
     let (engine_on, throttle) = if raw.throttle.is_finite() {
@@ -241,7 +241,7 @@ pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u
     )
 }
 
-/// Ogni quanti tick fisici scatta un evento a `rate` Hz.
+/// Every how many physics ticks an event at `rate` Hz fires.
 fn ticks_per(physics_hz: u32, rate: f64, name: &str) -> Result<u64, SimError> {
     let ok = rate.is_finite()
         && rate >= 1.0
@@ -250,18 +250,18 @@ fn ticks_per(physics_hz: u32, rate: f64, name: &str) -> Result<u64, SimError> {
         && physics_hz.is_multiple_of(rate as u32);
     if !ok {
         return Err(SimError::InvalidRate(format!(
-            "{name} = {rate} Hz non divide physics_hz = {physics_hz}"
+            "{name} = {rate} Hz does not divide physics_hz = {physics_hz}"
         )));
     }
     Ok(u64::from(physics_hz / rate as u32))
 }
 
-/// Latenza in tick fisici, arrotondata al tick piu' vicino.
+/// Latency in physics ticks, rounded to the nearest tick.
 fn latency_ticks(physics_hz: u32, latency_s: f64, name: &str) -> Result<u64, SimError> {
     let ticks = latency_s * f64::from(physics_hz);
     if !(latency_s.is_finite() && latency_s >= 0.0 && ticks <= 1e9) {
         return Err(SimError::InvalidModel(format!(
-            "{name}: latency_s = {latency_s} deve essere finita, >= 0 e sotto 1e9 tick"
+            "{name}: latency_s = {latency_s} must be finite, >= 0 and below 1e9 ticks"
         )));
     }
     Ok(ticks.round() as u64)
@@ -271,7 +271,7 @@ fn ns_at(tick: u64, hz: u64) -> TimeNs {
     TimeNs((u128::from(tick) * 1_000_000_000 / u128::from(hz)) as u64)
 }
 
-/// Copia in `dst` i campi presenti in `src` (la misura piu' recente vince).
+/// Copies into `dst` the fields present in `src` (the most recent measurement wins).
 fn merge(dst: &mut SensorFrame, src: &SensorFrame) {
     if src.imu.is_some() {
         dst.imu = src.imu;
@@ -284,8 +284,8 @@ fn merge(dst: &mut SensorFrame, src: &SensorFrame) {
     }
 }
 
-/// Modelli fisici e sensori usati dal loop, dietro trait: sostituirli o
-/// decorarli (es. guasti iniettati) non richiede modifiche al nucleo.
+/// Physical models and sensors used by the loop, behind traits: replacing or
+/// decorating them (e.g. injected faults) requires no changes to the core.
 pub struct SimModels {
     pub mass: Box<dyn MassProperties>,
     pub engine: Box<dyn Engine>,
@@ -293,14 +293,14 @@ pub struct SimModels {
     pub atmosphere: Box<dyn Atmosphere>,
     pub gravity: Box<dyn Gravity>,
     pub wind: Box<dyn Wind>,
-    /// Sensori di bordo. Frequenza, latenza e seme sono letti dal modello.
+    /// On-board sensors. Rate, latency and seed are read from the model.
     pub sensors: Vec<Box<dyn SensorModel>>,
 }
 
 impl SimModels {
-    /// Modelli di default: massa, motore, aerodinamica e sensori dal veicolo;
-    /// atmosfera US76 (vuoto se `env.atmosphere = false`), gravita' J2 e
-    /// vento costante dallo scenario.
+    /// Default models: mass, engine, aerodynamics and sensors from the vehicle;
+    /// US76 atmosphere (vacuum if `env.atmosphere = false`), J2 gravity and
+    /// constant wind from the scenario.
     pub fn from_config(vehicle: &VehicleConfig, scenario: &Scenario) -> Result<Self, SimError> {
         let aero = vehicle.aero().map_err(SimError::InvalidVehicle)?;
         let atmosphere: Box<dyn Atmosphere> = if scenario.env.atmosphere {
@@ -321,9 +321,9 @@ impl SimModels {
         Ok(models)
     }
 
-    /// Avvolge con i decoratori di guasto dello scenario il sensore con lo
-    /// stesso nome e il motore. Un guasto su un sensore assente da
-    /// `SimModels::sensors` da' `InvalidModel` (e non modifica nulla).
+    /// Wraps with the scenario's fault decorators the sensor with the
+    /// same name and the engine. A fault on a sensor absent from
+    /// `SimModels::sensors` gives `InvalidModel` (and changes nothing).
     pub fn apply_faults(
         &mut self,
         scenario: &Scenario,
@@ -334,7 +334,7 @@ impl SimModels {
                 && !self.sensors.iter().any(|m| m.name() == sensor.name())
             {
                 return Err(SimError::InvalidModel(format!(
-                    "guasto su un sensore assente: {}",
+                    "fault on an absent sensor: {}",
                     sensor.name()
                 )));
             }
@@ -377,7 +377,7 @@ impl SimModels {
     }
 }
 
-/// Segnaposto temporaneo mentre il motore reale viene avvolto.
+/// Temporary placeholder while the real engine is being wrapped.
 struct NoEngine;
 
 impl Engine for NoEngine {
@@ -389,25 +389,25 @@ impl Engine for NoEngine {
     }
 }
 
-/// Dati dell'aria in un punto.
+/// Air data at a point.
 struct Air {
     density: f64,
     pressure: f64,
     speed_of_sound: f64,
-    /// Velocita' relativa all'aria, ECI.
+    /// Air-relative velocity, ECI.
     v_rel_i: Vector3<f64>,
 }
 
-/// Carichi valutati all'inizio di un tick.
+/// Loads evaluated at the start of a tick.
 struct TickForces {
-    /// Forze non gravitazionali (spinta + aero) in assi corpo.
+    /// Non-gravitational forces (thrust + aero) in body axes.
     nongrav_b: Vector3<f64>,
     thrust_f_b: Vector3<f64>,
     thrust_t_b: Vector3<f64>,
     mdot: f64,
     thrust: f64,
     mach: f64,
-    /// La portata del tick esaurisce il propellente.
+    /// The tick's flow rate exhausts the propellant.
     exhausts: bool,
 }
 
@@ -419,22 +419,22 @@ struct Schedule {
     end_tick: u64,
 }
 
-/// Cadenza e latenza di un sensore, in tick fisici.
+/// Cadence and latency of a sensor, in physics ticks.
 #[derive(Debug, Clone, Copy)]
 struct SensorSlot {
     every: u64,
     latency: u64,
 }
 
-/// Stato per-corsa di un sensore: generatore e misure in attesa di consegna.
+/// Per-run state of a sensor: generator and measurements awaiting delivery.
 struct SensorRun {
     rng: ChaCha8Rng,
     slot: SensorSlot,
-    /// `(tick di consegna, misura)` in ordine di consegna.
+    /// `(delivery tick, measurement)` in delivery order.
     queue: VecDeque<(u64, SensorFrame)>,
 }
 
-/// Tutto cio' che una riga registra oltre allo stato vero.
+/// Everything a row records beyond the true state.
 #[derive(Clone, Copy)]
 struct LogCtx {
     cmd: CommandFrame,
@@ -442,13 +442,13 @@ struct LogCtx {
     invalid: u32,
     throttle_act: f64,
     gimbal_act: [f64; 2],
-    /// Ultima misura consegnata di ogni sensore.
+    /// Last measurement delivered by each sensor.
     sensors: SensorFrame,
     estimate: Option<NavEstimate>,
     debug: FswDebug,
 }
 
-/// Simulazione di un booster con un software di volo esterno.
+/// Simulation of a booster with an external flight software.
 pub struct Simulation {
     vehicle: VehicleConfig,
     scenario: Scenario,
@@ -457,20 +457,20 @@ pub struct Simulation {
     slots: Vec<SensorSlot>,
     pad_lat: f64,
     pad_lon: f64,
-    /// Origine ENU (pad a quota 0), ECEF.
+    /// ENU origin (pad at altitude 0), ECEF.
     pad_origin: Vector3<f64>,
-    /// Colonne E, N, U del pad in ECEF.
+    /// E, N, U columns of the pad in ECEF.
     pad_enu: Matrix3<f64>,
-    /// Rotazione ECEF -> ENU del pad.
+    /// ECEF -> ENU rotation of the pad.
     q_enu_ecef: UnitQuaternion<f64>,
 }
 
 impl Simulation {
-    /// Crea la simulazione con i modelli di default ([`SimModels::from_config`]).
+    /// Creates the simulation with the default models ([`SimModels::from_config`]).
     ///
-    /// Errori: scenario non valido, veicolo non valido (inclusa inerzia a
-    /// secco non positiva, che renderebbe singolare la dinamica) o una
-    /// frequenza (FSW, telemetria, sensori) che non divide `physics_hz`.
+    /// Errors: invalid scenario, invalid vehicle (including non-positive
+    /// dry inertia, which would make the dynamics singular) or a
+    /// rate (FSW, telemetry, sensors) that does not divide `physics_hz`.
     pub fn new(vehicle: VehicleConfig, scenario: Scenario) -> Result<Self, SimError> {
         scenario.validate().map_err(SimError::InvalidScenario)?;
         vehicle.validate().map_err(SimError::InvalidVehicle)?;
@@ -478,11 +478,11 @@ impl Simulation {
         Self::with_models(vehicle, scenario, models)
     }
 
-    /// Crea la simulazione con modelli scelti dal chiamante. Il veicolo
-    /// fornisce geometria, inerzia a secco e attuatori (gimbal, manetta).
+    /// Creates the simulation with caller-chosen models. The vehicle
+    /// provides geometry, dry inertia and actuators (gimbal, throttle).
     ///
-    /// Errori come [`Simulation::new`], piu' `InvalidModel` per latenze non
-    /// valide o `seed_id` ripetuti tra i sensori.
+    /// Errors as [`Simulation::new`], plus `InvalidModel` for invalid
+    /// latencies or repeated `seed_id` across sensors.
     pub fn with_models(
         vehicle: VehicleConfig,
         scenario: Scenario,
@@ -492,7 +492,7 @@ impl Simulation {
         vehicle.validate().map_err(SimError::InvalidVehicle)?;
         if vehicle.mass.dry_inertia.iter().any(|&i| i <= 0.0) {
             return Err(SimError::InvalidVehicle(ConfigError::Invalid(
-                "mass.dry_inertia: ogni componente deve essere > 0".into(),
+                "mass.dry_inertia: every component must be > 0".into(),
             )));
         }
         let r = &scenario.rates;
@@ -516,7 +516,7 @@ impl Simulation {
             let latency = latency_ticks(p, m.latency_s(), m.name())?;
             if ids.contains(&m.seed_id()) {
                 return Err(SimError::InvalidModel(format!(
-                    "{}: seed_id {:#x} gia' usato da un altro sensore",
+                    "{}: seed_id {:#x} already used by another sensor",
                     m.name(),
                     m.seed_id()
                 )));
@@ -547,12 +547,12 @@ impl Simulation {
         &self.scenario
     }
 
-    /// Stato iniziale in ECI (= ECEF a t = 0).
+    /// Initial state in ECI (= ECEF at t = 0).
     ///
-    /// Assetto: a tilt 0 il corpo ha +x = Up, +y = Est, +z = Nord; il muso e'
-    /// poi inclinato di `tilt_deg` verso l'azimut `tilt_azimuth_deg` (da nord
-    /// verso est). `omega_b` e' preso cosi' com'e' come velocita' angolare
-    /// inerziale.
+    /// Attitude: at tilt 0 the body has +x = Up, +y = East, +z = North; the nose is
+    /// then tilted by `tilt_deg` towards the azimuth `tilt_azimuth_deg` (from north
+    /// towards east). `omega_b` is taken as is, as the inertial
+    /// angular velocity.
     pub fn initial_state(&self) -> RigidBodyState {
         let i = &self.scenario.initial;
         let b = enu_basis(self.pad_lat, self.pad_lon);
@@ -592,8 +592,8 @@ impl Simulation {
             .models
             .atmosphere
             .sample(geometric_to_geopotential(alt));
-        // Base ENU locale espressa in ECI: lat/lon calcolate dalla posizione
-        // inerziale (la rotazione terrestre e' attorno a z).
+        // Local ENU basis expressed in ECI: lat/lon computed from the inertial
+        // position (the Earth's rotation is about z).
         let lat = (s.pos_i.z / r).clamp(-1.0, 1.0).asin();
         let lon = s.pos_i.y.atan2(s.pos_i.x);
         let wind_i = enu_basis(lat, lon) * self.models.wind.wind_enu(alt, t);
@@ -625,7 +625,7 @@ impl Simulation {
         )
     }
 
-    /// Carichi con la manetta reale `throttle` (0 = spento).
+    /// Loads with the actual throttle `throttle` (0 = off).
     fn forces(
         &self,
         s: &RigidBodyState,
@@ -644,7 +644,7 @@ impl Simulation {
         let prop = s.prop_mass.max(0.0);
         let exhausts = mdot > 0.0 && mdot * dt >= prop;
         if exhausts {
-            // Il propellente finisce dentro il tick: impulso e massa scalati.
+            // The propellant runs out within the tick: impulse and mass scaled.
             let k = prop / (mdot * dt);
             thrust *= k;
             mdot *= k;
@@ -687,7 +687,7 @@ impl Simulation {
         }
     }
 
-    /// Posizione e velocita' (relativa al suolo) in ENU del pad.
+    /// Position and velocity (ground-relative) in the pad ENU frame.
     fn enu(&self, t: f64, s: &RigidBodyState) -> (Vector3<f64>, Vector3<f64>) {
         let tr = self.pad_enu.transpose();
         let p = tr * (eci_to_ecef(&s.pos_i, t) - self.pad_origin);
@@ -695,9 +695,9 @@ impl Simulation {
         (p, v)
     }
 
-    /// Stima del FSW (ECEF) nel frame della telemetria: posizione e
-    /// velocita' in ENU del pad, quaternione corpo -> ENU. Il quaternione
-    /// dichiarato non viene normalizzato.
+    /// FSW estimate (ECEF) in the telemetry frame: position and
+    /// velocity in the pad ENU frame, body -> ENU quaternion. The declared
+    /// quaternion is not normalized.
     fn estimate_enu(&self, e: &NavEstimate) -> (Vector3<f64>, Vector3<f64>, Quaternion<f64>) {
         let tr = self.pad_enu.transpose();
         let p = tr * (Vector3::from(e.pos_ecef) - self.pad_origin);
@@ -784,11 +784,11 @@ impl Simulation {
         r
     }
 
-    /// Esegue la simulazione fino al contatto col suolo o a `duration_s`.
+    /// Runs the simulation until ground contact or `duration_s`.
     ///
-    /// Ogni chiamata riparte dallo stato iniziale con generatori freschi e
-    /// sensori riportati all'accensione: due chiamate con lo stesso FSW
-    /// producono risultati identici bit per bit.
+    /// Every call restarts from the initial state with fresh generators and
+    /// sensors brought back to power-on: two calls with the same FSW
+    /// produce bit-for-bit identical results.
     pub fn run(&mut self, fsw: &mut dyn FlightComputer) -> RunResult {
         let sc = self.sched;
         let hz_f = sc.hz as f64;
@@ -857,8 +857,8 @@ impl Simulation {
                 };
             }
 
-            // (1) Sensori: verita' con i carichi degli attuatori in vigore;
-            // misura in coda, consegna al FSW dopo la latenza.
+            // (1) Sensors: truth with the actuator loads in effect;
+            // measurement queued, delivered to the FSW after the latency.
             let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
             let truth = self.truth(t, &st, fz.nongrav_b / mp.mass);
             for (m, run) in self.models.sensors.iter_mut().zip(&mut sensors) {
@@ -877,7 +877,7 @@ impl Simulation {
                 }
             }
 
-            // (2) FSW con zero-order hold.
+            // (2) FSW with zero-order hold.
             if tick.is_multiple_of(sc.fsw) {
                 let raw = fsw.step(ns_at(tick, sc.hz), &pending);
                 pending = SensorFrame::default();
@@ -892,18 +892,18 @@ impl Simulation {
                 }
             }
 
-            // (3) Attuatori e carichi del passo.
+            // (3) Actuators and step loads.
             let cmd = ctx.cmd;
             ctx.gimbal_act = gimbal.update([cmd.gimbal_pitch_rad, cmd.gimbal_yaw_rad], dt);
             ctx.throttle_act = throttle.update(cmd.engine_on, cmd.throttle, dt);
             let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t);
 
-            // (4) Telemetria.
+            // (4) Telemetry.
             if tick.is_multiple_of(sc.telemetry) {
                 rows.push(self.row(t, &st, &ctx, &fz));
             }
 
-            // (5) Passo RK4.
+            // (5) RK4 step.
             let mut next = rk4_step(&st, dt, |s| {
                 let air = self.air(s, t);
                 let a = self.aero_at(s, &air, mp.cg_x);
@@ -985,7 +985,7 @@ impl Simulation {
         }
     }
 
-    /// Minimo `onset_s` tra i guasti che iniziano entro `t_end`.
+    /// Minimum `onset_s` among the faults that start within `t_end`.
     fn fault_onset(&self, t_end: f64) -> Option<f64> {
         self.scenario
             .faults
@@ -1000,7 +1000,7 @@ fn earth_rate() -> Vector3<f64> {
     Vector3::new(0.0, 0.0, OMEGA_EARTH)
 }
 
-/// Interpolazione lineare tra due stati (assetto con nlerp).
+/// Linear interpolation between two states (attitude with nlerp).
 fn lerp_state(a: &RigidBodyState, b: &RigidBodyState, f: f64) -> RigidBodyState {
     RigidBodyState {
         pos_i: a.pos_i + (b.pos_i - a.pos_i) * f,
@@ -1028,13 +1028,13 @@ mod tests {
         let (f, t) = thrust_loads(1000.0, [p, 0.0], 15.0);
         assert!((f.x - 1000.0 * p.cos()).abs() < 1e-9);
         assert!((f.z + 1000.0 * p.sin()).abs() < 1e-9);
-        // r = (-15, 0, 0), Fz < 0: r x F = (0, 15 Fz, 0), coppia di beccheggio negativa.
+        // r = (-15, 0, 0), Fz < 0: r x F = (0, 15 Fz, 0), negative pitch torque.
         let expected = Vector3::new(-15.0, 0.0, 0.0).cross(&f);
         assert_eq!(t, expected);
         assert!(t.y < 0.0 && t.x == 0.0 && t.z == 0.0);
         let (f, t) = thrust_loads(1000.0, [0.0, p], 15.0);
         assert!((f.y - 1000.0 * p.sin()).abs() < 1e-9);
-        // r x F = (0, 0, -15 Fy): coppia di imbardata negativa.
+        // r x F = (0, 0, -15 Fy): negative yaw torque.
         assert!(t.z < 0.0 && (t.z + 15.0 * f.y).abs() < 1e-9);
     }
 

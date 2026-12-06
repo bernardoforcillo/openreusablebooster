@@ -1,7 +1,7 @@
 use crate::state::RigidBodyState;
 use nalgebra::{Matrix3, Quaternion, Vector3};
 
-/// Derivata temporale dello stato.
+/// Time derivative of the state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StateDot {
     pub d_pos: Vector3<f64>,
@@ -11,8 +11,8 @@ pub struct StateDot {
     pub d_prop: f64,
 }
 
-/// Carichi applicati: forza in frame inerziale, momento in frame corpo,
-/// portata di propellente (positiva = consumo).
+/// Applied loads: force in the inertial frame, moment in the body frame,
+/// propellant flow rate (positive = consumption).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Loads {
     pub force_i: Vector3<f64>,
@@ -20,10 +20,10 @@ pub struct Loads {
     pub mdot: f64,
 }
 
-/// Calcola le derivate dello stato.
+/// Computes the state derivatives.
 ///
-/// Rotazione: equazioni di Eulero `I·ω̇ = τ − ω × Iω`. Il termine di variazione
-/// d'inerzia (dI/dt, dovuto al consumo di propellente) e' trascurato per scelta.
+/// Rotation: Euler equations `I·ω̇ = τ − ω × Iω`. The inertia-variation term
+/// (dI/dt, due to propellant consumption) is deliberately neglected.
 pub fn derivatives(
     s: &RigidBodyState,
     mass: f64,
@@ -33,7 +33,7 @@ pub fn derivatives(
     let omega = s.omega_b;
     let h = inertia_b * omega;
     let rhs = loads.torque_b - omega.cross(&h);
-    // Un'inerzia singolare e' un errore di input: fallire in modo esplicito.
+    // A singular inertia is an input error: fail explicitly.
     let d_omega = inertia_b
         .try_inverse()
         .expect("inertia_b must be invertible (positive definite)")
@@ -154,10 +154,10 @@ mod tests {
 
     #[test]
     fn attitude_kinematics_pins_quaternion_product_order() {
-        // Da identita' tutte le rotazioni attorno a un asse commutano, quindi il
-        // test precedente non distingue q*(0,w) da (0,w)*q. Qui l'assetto
-        // iniziale non commuta con la rotazione attorno a z: questo test fissa
-        // l'ordine del prodotto (rate in frame corpo = moltiplicazione a destra).
+        // From identity all rotations about a single axis commute, so the
+        // previous test does not distinguish q*(0,w) from (0,w)*q. Here the initial
+        // attitude does not commute with the rotation about z: this test pins
+        // the product order (body-frame rate = right multiplication).
         let inertia = Matrix3::identity();
         let loads = Loads {
             force_i: Vector3::zeros(),

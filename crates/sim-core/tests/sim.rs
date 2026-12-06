@@ -1,4 +1,4 @@
-//! Test di integrazione del loop di simulazione (Task 6).
+//! Integration tests of the simulation loop (Task 6).
 
 use msgs::{CommandFrame, FlightComputer, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs};
 use nalgebra::Vector3;
@@ -28,7 +28,7 @@ fn run(s: Scenario, fsw: &mut dyn FlightComputer) -> RunResult {
     Simulation::new(vehicle(), s).unwrap().run(fsw)
 }
 
-/// Tutte le colonne finite, tranne il canale di debug (NaN se assente).
+/// All columns finite, except the debug channel (NaN if absent).
 fn finite_except_debug(r: &TelemetryRow) -> bool {
     TelemetryRow::COLUMNS
         .iter()
@@ -96,7 +96,7 @@ fn drag_slows_drop() {
     let v_vac = vac.touchdown.unwrap().vel_enu.norm();
     let v_air = air.touchdown.unwrap().vel_enu.norm();
     assert!(v_air < v_vac, "{v_air} vs {v_vac}");
-    // Caduta di coda (motore avanti): aoa ~180 deg, nessun NaN, Mach > 0.
+    // Tail-first fall (engine forward): aoa ~180 deg, no NaN, Mach > 0.
     assert!(air.telemetry.rows.iter().all(finite_except_debug));
     assert!(air.telemetry.rows.iter().any(|r| r.mach > 0.5));
 }
@@ -181,10 +181,10 @@ fn ground_contact_interpolated() {
     let last = r.telemetry.rows.last().unwrap();
     assert!(last.base_altitude.abs() < 1e-6);
     assert_eq!(last.t, td.t);
-    // Il contatto cade tra due tick consecutivi, nessun rimbalzo.
+    // The contact falls between two consecutive ticks, no bounce.
     let prev = &r.telemetry.rows[r.telemetry.rows.len() - 2];
     assert!(prev.base_altitude > 0.0 && td.t > prev.t && td.t - prev.t <= 0.01 + 1e-12);
-    // Caduta verticale dal pad: offset orizzontale piccolo, assetto verticale.
+    // Vertical drop from the pad: small horizontal offset, vertical attitude.
     assert!(td.horiz_offset_m < 5.0, "{}", td.horiz_offset_m);
     assert!(td.tilt_deg < 0.1, "{}", td.tilt_deg);
     assert_eq!(td.prop_mass, 0.0);
@@ -228,7 +228,7 @@ fn nan_and_infinite_gimbal_and_throttle_are_counted() {
     });
     let r = run(scenario(|s| s.duration_s = 0.1), &mut fsw);
     let last = r.telemetry.rows.last().unwrap();
-    // 10 chiamate FSW, 2 campi invalidi ciascuna.
+    // 10 FSW calls, 2 invalid fields each.
     assert_eq!(last.invalid_cmd_count, 20);
     assert!(!last.engine_on && last.thrust == 0.0);
     assert_eq!(last.gimbal_pitch, 0.0);
@@ -256,7 +256,7 @@ fn out_of_range_commands_are_clamped_not_counted() {
         assert_eq!(row.throttle, 1.0);
         assert!((row.gimbal_pitch - max).abs() < 1e-15);
         assert!((row.gimbal_yaw + max).abs() < 1e-15);
-        // Dopo il ritardo d'accensione (0.2 s) il motore spinge.
+        // After the ignition delay (0.2 s) the engine thrusts.
         if row.t >= 0.2 {
             assert!(row.thrust > 0.0 && row.thrust <= 914e3, "{}", row.t);
         }
@@ -285,18 +285,18 @@ fn full_burn_runs_out_of_propellant() {
     assert_eq!(rows.last().unwrap().prop_mass, 0.0);
     assert!(
         rows.iter().all(|r| r.prop_mass >= 0.0),
-        "massa sotto il secco"
+        "mass below dry mass"
     );
-    // Ritardo d'accensione 0.2 s, poi spinta.
+    // Ignition delay 0.2 s, then thrust.
     assert!(rows.iter().filter(|r| r.t < 0.195).all(|r| r.thrust == 0.0));
     assert!(rows.iter().any(|r| r.thrust > 0.0));
     let first_empty = rows.iter().position(|r| r.prop_mass == 0.0).unwrap();
     assert!(rows[first_empty..].iter().all(|r| r.thrust == 0.0));
-    // 0.2 s di ritardo + ~500 / 299.7 kg/s = 1.67 s di combustione + ~0.06 s
-    // persi nella salita del primo ordine da 0.4 a 1 (0.6 * tau).
+    // 0.2 s delay + ~500 / 299.7 kg/s = 1.67 s of burn + ~0.06 s
+    // lost in the first-order rise from 0.4 to 1 (0.6 * tau).
     let t_empty = rows[first_empty].t;
     assert!((1.85..=2.0).contains(&t_empty), "{t_empty}");
-    // Ha guadagnato quota e velocita' verso l'alto.
+    // Gained altitude and upward velocity.
     assert!(rows[first_empty].vel_u > 30.0);
 }
 
@@ -332,14 +332,14 @@ fn sensors_respect_rates() {
     let r = run(scenario(|s| s.duration_s = 1.0), &mut fsw);
     assert_eq!(r.end, EndReason::Timeout);
     assert_eq!(fsw.calls, 100);
-    // Latenze del booster: IMU 2 ms (il campione del tick 0 arriva alla
-    // chiamata dei 10 ms, quello dei 990 ms dopo la fine), GNSS 50 ms, radar
-    // 10 ms (tutti consegnati entro 1 s).
+    // Booster latencies: IMU 2 ms (the tick 0 sample arrives at the
+    // 10 ms call, the 990 ms one after the end), GNSS 50 ms, radar
+    // 10 ms (all delivered within 1 s).
     assert_eq!((fsw.imu, fsw.gnss, fsw.radar), (99, 10, 20));
-    // Tempi interi in ns, passo esatto di 10 ms.
+    // Integer times in ns, exact 10 ms step.
     assert!(fsw.times.windows(2).all(|w| w[1] - w[0] == 10_000_000));
     assert_eq!(fsw.times[0], 0);
-    // Telemetria a 100 Hz: righe a t = 0, 0.01, ..., 1.0.
+    // Telemetry at 100 Hz: rows at t = 0, 0.01, ..., 1.0.
     assert_eq!(r.telemetry.rows.len(), 101);
 }
 
@@ -361,7 +361,7 @@ fn rates_must_divide_physics_rate() {
     let bad = [
         scenario(|s| s.rates.fsw_hz = 300),
         scenario(|s| s.rates.telemetry_hz = 0),
-        // 1010 Hz: l'IMU a 100 Hz non divide.
+        // 1010 Hz: the 100 Hz IMU does not divide.
         scenario(|s| {
             s.rates.physics_hz = 1010;
             s.rates.fsw_hz = 101;
@@ -392,14 +392,14 @@ fn above_86_km_is_finite() {
 
 #[test]
 fn initial_attitude_from_tilt() {
-    // Tilt 0: asse +x corpo = Up locale.
+    // Tilt 0: body +x axis = local Up.
     let r = run(scenario(|s| s.duration_s = 0.01), &mut NullFsw);
     let q = &r.telemetry.rows[0];
     let x = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
         q.q_w, q.q_x, q.q_y, q.q_z,
     )) * Vector3::x();
     assert!((x - Vector3::z()).norm() < 1e-9, "{x}");
-    // Tilt 90 verso azimut 90 (est): +x corpo = Est.
+    // Tilt 90 towards azimuth 90 (east): body +x = East.
     let r = run(
         scenario(|s| {
             s.duration_s = 0.01;
@@ -413,7 +413,7 @@ fn initial_attitude_from_tilt() {
         q.q_w, q.q_x, q.q_y, q.q_z,
     )) * Vector3::x();
     assert!((x - Vector3::x()).norm() < 1e-9, "{x}");
-    // Posizione iniziale ENU = (0, 0, alt), velocita' relativa al suolo nulla.
+    // Initial ENU position = (0, 0, alt), ground-relative velocity zero.
     assert!(q.pos_e.abs() < 1e-6 && q.pos_n.abs() < 1e-6);
     assert!((q.pos_u - 1000.0).abs() < 1e-6);
     assert!(speed(q) < 1e-9);
@@ -443,7 +443,7 @@ fn scenario_parse_and_load_errors() {
     let s: Scenario = BASE.parse().unwrap();
     assert_eq!(s.seed, 42);
     assert_eq!(s.rates.physics_hz, 1000);
-    // [rates] opzionale, con i default del brief.
+    // Optional [rates], with the brief's defaults.
     let no_rates = BASE.split("[rates]").next().unwrap();
     let s: Scenario = no_rates.parse().unwrap();
     assert_eq!(
@@ -470,7 +470,7 @@ fn aero_zero_at_zero_airspeed() {
 #[test]
 fn aero_engine_first_descent() {
     let a = booster_aero();
-    // Vento relativo dalla coda: velocita' relativa lungo -x corpo.
+    // Wind relative from the tail: relative velocity along body -x.
     let l = aero_loads(
         &a,
         &Vector3::new(-100.0, 0.0, 0.0),
@@ -481,7 +481,7 @@ fn aero_engine_first_descent() {
     );
     assert!((l.aoa - std::f64::consts::PI).abs() < 1e-12);
     let q = 0.5 * 1.225 * 100.0 * 100.0;
-    // ca(180) = -0.30: la forza spinge verso +x, cioe' si oppone al moto.
+    // ca(180) = -0.30: the force pushes towards +x, i.e. opposes the motion.
     assert!(
         (l.force_b.x - 0.30 * q * 10.52).abs() < 1e-6,
         "{}",
@@ -489,7 +489,7 @@ fn aero_engine_first_descent() {
     );
     assert_eq!((l.force_b.y, l.force_b.z), (0.0, 0.0));
     assert!(l.torque_b.norm() < 1e-9);
-    // Muso avanti: resistenza lungo -x.
+    // Nose first: drag along -x.
     let l = aero_loads(
         &a,
         &Vector3::new(100.0, 0.0, 0.0),
@@ -499,8 +499,8 @@ fn aero_engine_first_descent() {
         15.0,
     );
     assert!(l.aoa.abs() < 1e-12 && l.force_b.x < 0.0);
-    // Vento trasversale (aoa 90): forza normale opposta alla velocita'
-    // trasversale, coppia dal braccio xcp - cg.
+    // Transverse wind (aoa 90): normal force opposite to the transverse
+    // velocity, torque from the xcp - cg arm.
     let l = aero_loads(
         &a,
         &Vector3::new(0.0, 0.0, -50.0),
@@ -515,9 +515,9 @@ fn aero_engine_first_descent() {
         "{}",
         l.force_b
     );
-    // xcp(90) = 20.6: braccio +5.6 m, r x F = (5.6,0,0) x (0,0,Fz) = (0, -5.6 Fz, 0).
+    // xcp(90) = 20.6: arm +5.6 m, r x F = (5.6,0,0) x (0,0,Fz) = (0, -5.6 Fz, 0).
     assert!((l.torque_b.y + 5.6 * l.force_b.z).abs() < 1e-6);
-    // Quasi coda-avanti con piccolo disallineamento: tutto finito.
+    // Nearly tail-first with a small misalignment: everything finite.
     let l = aero_loads(
         &a,
         &Vector3::new(-300.0, 1e-9, 0.0),
@@ -535,8 +535,8 @@ fn aero_engine_first_descent() {
     assert!((l.mach - 1.0).abs() < 1e-12);
 }
 
-/// Vento relativo a `aoa` gradi dal muso, con componente trasversale lungo
-/// `dir` (versore nel piano y-z del corpo).
+/// Wind relative at `aoa` degrees from the nose, with the transverse component along
+/// `dir` (unit vector in the body y-z plane).
 fn v_rel_at(aoa_deg: f64, speed: f64, dir: Vector3<f64>) -> Vector3<f64> {
     let a = aoa_deg.to_radians();
     (Vector3::x() * a.cos() + dir * a.sin()) * speed
@@ -544,13 +544,13 @@ fn v_rel_at(aoa_deg: f64, speed: f64, dir: Vector3<f64>) -> Vector3<f64> {
 
 #[test]
 fn aero_normal_force_is_restoring_engine_first() {
-    // Discesa motore-avanti (aoa tra 90 e 180): xcp (20.6-24 m) e' sopra il
-    // cg (15 m), cioe' dietro rispetto al flusso. La forza normale deve
-    // opporsi alla velocita' trasversale e la coppia deve riallineare la
-    // coda al vento (stabilita' passiva richiesta dallo spec prima
-    // dell'accensione).
+    // Engine-forward descent (aoa between 90 and 180): xcp (20.6-24 m) is above the
+    // CG (15 m), i.e. behind with respect to the flow. The normal force must
+    // oppose the transverse velocity and the torque must realign the
+    // tail with the wind (passive stability required by the spec before
+    // ignition).
     let a = booster_aero();
-    // Caso del finding: aoa = 170 gradi, v_rel_b = 300 (-cos 10, sin 10, 0).
+    // The finding's case: aoa = 170 degrees, v_rel_b = 300 (-cos 10, sin 10, 0).
     let v = 300.0
         * Vector3::new(
             -10.0_f64.to_radians().cos(),
@@ -564,10 +564,10 @@ fn aero_normal_force_is_restoring_engine_first() {
         l.aoa.to_degrees()
     );
     assert!(l.force_b.y < 0.0, "Fy = {}", l.force_b.y);
-    // Coppia di imbardata negativa: ruota +x verso -y, quindi la coda (-x)
-    // verso +y, cioe' verso la velocita' relativa.
+    // Negative yaw torque: rotates +x towards -y, so the tail (-x)
+    // towards +y, i.e. towards the relative velocity.
     assert!(l.torque_b.z < 0.0, "Mz = {}", l.torque_b.z);
-    // Su tutta la meta' motore-avanti e in entrambi i piani trasversali.
+    // Over the whole engine-forward half and in both transverse planes.
     for aoa in [91.0, 105.0, 120.0, 135.0, 150.0, 165.0, 170.0, 179.0] {
         for dir in [Vector3::y(), Vector3::z(), -Vector3::y(), -Vector3::z()] {
             let v = v_rel_at(aoa, 250.0, dir);
@@ -578,8 +578,8 @@ fn aero_normal_force_is_restoring_engine_first() {
                 "aoa {aoa}, dir {dir}: F = {}",
                 l.force_b
             );
-            // Coppia restauratrice: fa ruotare -x (coda) verso la velocita'
-            // trasversale, cioe' (omega x (-x)) . cross > 0 per omega = torque.
+            // Restoring torque: rotates -x (tail) towards the transverse velocity,
+            // i.e. (omega x (-x)) . cross > 0 for omega = torque.
             let tail_motion = l.torque_b.cross(&-Vector3::x());
             assert!(
                 tail_motion.dot(&cross) > 0.0,
@@ -590,8 +590,8 @@ fn aero_normal_force_is_restoring_engine_first() {
     }
 }
 
-/// Inclinazione (gradi) dell'asse +x corpo dalla verticale locale e scarto
-/// orizzontale (m) dal pad, al contatto.
+/// Tilt (degrees) of the body +x axis from the local vertical and horizontal
+/// offset (m) from the pad, at contact.
 fn engine_first_drop(f: impl FnOnce(&mut Scenario)) -> (f64, f64) {
     let r = run(
         scenario(|s| {
@@ -610,10 +610,10 @@ fn engine_first_drop(f: impl FnOnce(&mut Scenario)) -> (f64, f64) {
 
 #[test]
 fn engine_first_drop_is_passively_stable() {
-    // Scenario drop_5km: caduta senza spinta, senza vento, con atmosfera.
-    // Con cn < 0 oltre 90 gradi il booster si capovolgeva (tilt 41 gradi,
-    // scarto 324 m); con la convenzione corretta l'assetto resta verticale e
-    // lo scarto e' quello della caduta nel vuoto (~16 m, Coriolis + J2).
+    // Scenario drop_5km: fall without thrust, without wind, with atmosphere.
+    // With cn < 0 beyond 90 degrees the booster used to flip (tilt 41 degrees,
+    // offset 324 m); with the correct convention the attitude stays vertical and
+    // the offset is that of a fall in vacuum (~16 m, Coriolis + J2).
     let v = vehicle();
     let s = Scenario::load(Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -629,8 +629,8 @@ fn engine_first_drop_is_passively_stable() {
 
 #[test]
 fn engine_first_drop_recovers_from_initial_tilt() {
-    // Muso inclinato di 5 gradi: la coppia aerodinamica riallinea la coda
-    // alla velocita' e l'assetto non diverge.
+    // Nose tilted by 5 degrees: the aerodynamic torque realigns the tail
+    // with the velocity and the attitude does not diverge.
     let (tilt, offset) = engine_first_drop(|s| {
         s.initial.tilt_deg = 5.0;
         s.initial.tilt_azimuth_deg = 30.0;
@@ -641,12 +641,12 @@ fn engine_first_drop_recovers_from_initial_tilt() {
 
 #[test]
 fn start_at_or_below_ground_is_rejected() {
-    // Regola: initial.alt_m > 0. Prima alt_m = -1 cadeva attraverso il
-    // terreno fino al Timeout (-122.8 m dopo 5 s) e alt_m = 0 dava contatto
-    // solo per un arrotondamento favorevole.
+    // Rule: initial.alt_m > 0. Previously alt_m = -1 fell through the
+    // ground until Timeout (-122.8 m after 5 s) and alt_m = 0 gave contact
+    // only thanks to a favorable rounding.
     for alt in [0.0, -0.0, -1.0, -1.0e4] {
         let s = scenario(|s| s.initial.alt_m = alt);
-        assert!(s.validate().is_err(), "alt_m = {alt} accettato");
+        assert!(s.validate().is_err(), "alt_m = {alt} accepted");
         assert!(
             matches!(
                 Simulation::new(vehicle(), s),
@@ -661,8 +661,8 @@ fn start_at_or_below_ground_is_rejected() {
 
 #[test]
 fn start_just_above_ground_is_immediate_contact() {
-    // Quota positiva ma sotto la risoluzione di |r| - RE: il loop la tratta
-    // come contatto immediato, mai come volo sotto terra.
+    // Positive altitude but below the resolution of |r| - RE: the loop treats it
+    // as immediate contact, never as flight underground.
     let r = run(
         scenario(|s| {
             s.initial.alt_m = 1e-12;
@@ -676,7 +676,7 @@ fn start_just_above_ground_is_immediate_contact() {
     assert!(r.telemetry.rows.iter().all(|row| row.altitude > -1e-6));
 }
 
-/// FSW che registra, per ogni chiamata, l'eta' (ns) dei campioni ricevuti.
+/// FSW that records, for each call, the age (ns) of the received samples.
 #[derive(Default)]
 struct AgeFsw {
     imu: Vec<u64>,
@@ -709,9 +709,9 @@ impl FlightComputer for AgeFsw {
 fn sensor_latency_delays_delivery() {
     let mut fsw = AgeFsw::default();
     run(scenario(|s| s.duration_s = 1.0), &mut fsw);
-    // GNSS: misura a 100 j ms, consegna a 100 j + 50 ms, che coincide con una
-    // chiamata del FSW. Radar: misura a 50 j, consegna (e chiamata) a 50 j + 10.
-    // IMU: consegna dopo 2 ms, letta alla chiamata successiva (+10 ms).
+    // GNSS: measurement at 100 j ms, delivery at 100 j + 50 ms, which coincides with an
+    // FSW call. Radar: measurement at 50 j, delivery (and call) at 50 j + 10.
+    // IMU: delivery after 2 ms, read at the next call (+10 ms).
     assert!(fsw.gnss.iter().all(|&a| a == 50_000_000), "{:?}", fsw.gnss);
     assert!(
         fsw.radar.iter().all(|&a| a == 10_000_000),
@@ -725,7 +725,7 @@ fn sensor_latency_delays_delivery() {
     );
 }
 
-/// Modelli di default con sensori sostituiti.
+/// Default models with replaced sensors.
 fn models_with(s: &Scenario, imu: ImuConfig, gnss: GnssConfig) -> SimModels {
     let mut m = SimModels::from_config(&vehicle(), s).unwrap();
     m.sensors = vec![
@@ -741,8 +741,8 @@ fn models_with(s: &Scenario, imu: ImuConfig, gnss: GnssConfig) -> SimModels {
 
 #[test]
 fn sensor_models_are_pluggable_and_rate_comes_from_the_model() {
-    // Un IMU a 50 Hz senza latenza, passato con `with_models`: il loop usa la
-    // frequenza e la latenza dichiarate dal modello, non costanti del nucleo.
+    // A 50 Hz IMU with no latency, passed with `with_models`: the loop uses the
+    // rate and latency declared by the model, not core constants.
     let s = scenario(|s| s.duration_s = 1.0);
     let models = models_with(
         &s,
@@ -775,14 +775,14 @@ fn sensor_models_are_pluggable_and_rate_comes_from_the_model() {
 #[test]
 fn invalid_sensor_models_are_rejected() {
     let s = scenario(|_| {});
-    // Due sensori con lo stesso seed_id avrebbero sequenze casuali identiche.
+    // Two sensors with the same seed_id would have identical random sequences.
     let mut m = SimModels::from_config(&vehicle(), &s).unwrap();
     m.sensors.push(Box::new(Gnss::new()));
     assert!(matches!(
         Simulation::with_models(vehicle(), s.clone(), m),
         Err(SimError::InvalidModel(_))
     ));
-    // Frequenza che non divide physics_hz.
+    // Rate that does not divide physics_hz.
     let m = models_with(
         &s,
         ImuConfig {
@@ -795,7 +795,7 @@ fn invalid_sensor_models_are_rejected() {
         Simulation::with_models(vehicle(), s.clone(), m),
         Err(SimError::InvalidRate(_))
     ));
-    // Latenza non finita.
+    // Non-finite latency.
     let m = models_with(
         &s,
         ImuConfig::default(),
@@ -810,8 +810,8 @@ fn invalid_sensor_models_are_rejected() {
     ));
 }
 
-/// FSW che dichiara come stima l'ultimo fix GNSS, con assetto identita'
-/// (corpo = ECEF).
+/// FSW that declares the latest GNSS fix as its estimate, with identity attitude
+/// (body = ECEF).
 #[derive(Default)]
 struct EchoFsw {
     est: Option<NavEstimate>,
@@ -842,9 +842,9 @@ impl FlightComputer for EchoFsw {
 
 #[test]
 fn telemetry_records_sensor_readings_and_fsw_estimate() {
-    // GNSS senza rumore e senza latenza: la stima dichiarata dal FSW e'
-    // esattamente lo stato vero all'istante del fix, e la telemetria la
-    // riporta nello stesso frame (ENU del pad) dello stato vero.
+    // Noise-free, latency-free GNSS: the estimate declared by the FSW is
+    // exactly the true state at the instant of the fix, and the telemetry
+    // reports it in the same frame (pad ENU) as the true state.
     let s = scenario(|s| {
         s.duration_s = 2.0;
         s.initial.vel_enu_mps = [30.0, -20.0, 5.0];
@@ -862,14 +862,14 @@ fn telemetry_records_sensor_readings_and_fsw_estimate() {
     let mut sim = Simulation::with_models(vehicle(), s, models).unwrap();
     let r = sim.run(&mut EchoFsw::default());
     let rows = &r.telemetry.rows;
-    // Riga 0: nessuna IMU ancora consegnata (latenza 2 ms), GNSS e stima si'.
+    // Row 0: no IMU delivered yet (2 ms latency), GNSS and estimate yes.
     assert!(!rows[0].imu_valid && rows[0].gnss_valid && rows[0].est_valid);
     assert!(rows[1].imu_valid && rows[1].radar_valid);
     let mut checked = 0;
     for row in rows {
         assert_eq!(row.est_t, row.gnss_t);
         if (row.t - row.gnss_t).abs() < 1e-12 {
-            // Fix preso in questo tick: stima = verita'.
+            // Fix taken in this tick: estimate = truth.
             let dp = Vector3::new(
                 row.est_pos_e - row.pos_e,
                 row.est_pos_n - row.pos_n,
@@ -887,7 +887,7 @@ fn telemetry_records_sensor_readings_and_fsw_estimate() {
             );
             checked += 1;
         }
-        // Assetto identita' (corpo = ECEF): +x corpo in ENU = colonna x di R^T.
+        // Identity attitude (body = ECEF): +x body in ENU = x column of R^T.
         let q = nalgebra::UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(
             row.est_q_w,
             row.est_q_x,
@@ -897,8 +897,8 @@ fn telemetry_records_sensor_readings_and_fsw_estimate() {
         let b = sim_models::env::earth::enu_basis(28.5_f64.to_radians(), (-80.6_f64).to_radians());
         let expected = b.transpose() * Vector3::x();
         assert!((q * Vector3::x() - expected).norm() < 1e-12);
-        // IMU registrata: forza specifica nulla in caduta nel vuoto (+ bias e
-        // rumore piccoli), giroscopio ~ 0.
+        // Recorded IMU: zero specific force in vacuum free fall (+ bias and
+        // small noise), gyro ~ 0.
         if row.imu_valid {
             assert!(row.imu_t <= row.t && row.t - row.imu_t <= 0.012 + 1e-12);
             assert!(Vector3::new(row.imu_ax, row.imu_ay, row.imu_az).norm() < 0.2);
@@ -913,9 +913,9 @@ fn telemetry_records_sensor_readings_and_fsw_estimate() {
 
 #[test]
 fn throttle_response_follows_ignition_delay_and_first_order_lag() {
-    // booster.toml: ignition_delay 0.2 s, throttle_tau 0.1 s, accensione a
-    // min_throttle 0.4. L'accensione avviene all'aggiornamento del tick 199
-    // (0.2 s di comando), poi level(k) = 1 - 0.6 exp(-(k - 199) dt / tau).
+    // booster.toml: ignition_delay 0.2 s, throttle_tau 0.1 s, ignition at
+    // min_throttle 0.4. Ignition happens at the update of tick 199
+    // (0.2 s of command), then level(k) = 1 - 0.6 exp(-(k - 199) dt / tau).
     let mut fsw = ConstFsw(CommandFrame {
         engine_on: true,
         throttle: 1.0,
@@ -929,8 +929,8 @@ fn throttle_response_follows_ignition_delay_and_first_order_lag() {
         }),
         &mut fsw,
     );
-    // L'ultima riga (t = duration_s, Timeout) registra gli attuatori dopo
-    // l'ultimo aggiornamento, quello del tick 999.
+    // The last row (t = duration_s, Timeout) records the actuators after
+    // the last update, that of tick 999.
     for row in &r.telemetry.rows {
         assert_eq!(row.throttle, 1.0);
         let k = (row.t * 1000.0).round().min(999.0);
@@ -944,15 +944,15 @@ fn throttle_response_follows_ignition_delay_and_first_order_lag() {
                 row.t,
                 row.throttle_act
             );
-            // Nel vuoto spinta = manetta * spinta nel vuoto.
+            // In vacuum thrust = throttle * vacuum thrust.
             assert!((row.thrust - row.throttle_act * 914e3).abs() < 1e-6 * 914e3);
         }
     }
 }
 
-// ---- Task 2 (Piano 2): canale di debug, stato finale, velocita' angolare ----
+// ---- Task 2 (Plan 2): debug channel, final state, angular velocity ----
 
-/// FSW con canale di debug fisso.
+/// FSW with a fixed debug channel.
 struct DebugFsw;
 
 impl FlightComputer for DebugFsw {
@@ -972,7 +972,7 @@ impl FlightComputer for DebugFsw {
     }
 }
 
-/// FSW che dichiara Abort dal primo passo con t >= 1.0 s.
+/// FSW that declares Abort from the first step with t >= 1.0 s.
 struct AbortAtFsw {
     aborted: bool,
 }
@@ -1044,7 +1044,7 @@ fn touchdown_reports_body_rate() {
         scenario(|s| s.initial.omega_b = [0.0, 0.02, 0.0]),
         &mut NullFsw,
     );
-    let td = r.touchdown.expect("contatto");
+    let td = r.touchdown.expect("touchdown");
     assert!((td.omega_b.y - 0.02).abs() < 1e-9, "{}", td.omega_b.y);
 }
 
