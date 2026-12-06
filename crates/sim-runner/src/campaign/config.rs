@@ -219,7 +219,10 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_rejected_in_every_table() {
-        let text = std::fs::read_to_string(m1_path()).unwrap();
+        // Checkout con core.autocrlf=true: normalizza i fine riga.
+        let text = std::fs::read_to_string(m1_path())
+            .unwrap()
+            .replace("\r\n", "\n");
         for (anchor, extra) in [
             ("runs = 1000", "runz = 1\n"),
             ("[envelope]\n", "alt_mm = 1.0\n"),
