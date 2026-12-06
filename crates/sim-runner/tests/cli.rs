@@ -374,7 +374,32 @@ fn cli_summary_reports_mode_and_fault() {
     ]);
     let stdout = text(&o.stdout);
     assert!(o.status.success(), "stderr: {}", text(&o.stderr));
-    assert!(stdout.contains("modalita' finale: Coast"), "{stdout}");
-    assert!(stdout.contains("codice guasto: 0x0000"), "{stdout}");
-    assert!(stdout.contains("primo abort: -"), "{stdout}");
+    assert!(stdout.contains("final mode: Coast"), "{stdout}");
+    assert!(stdout.contains("fault code: 0x0000"), "{stdout}");
+    assert!(stdout.contains("first abort: -"), "{stdout}");
+}
+
+#[test]
+fn cli_runs_gnc() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("gnc.parquet");
+    let vehicle = repo("vehicles/booster.toml");
+    let scenario = repo("scenarios/landing_nominal.toml");
+    let o = run_cli(&[
+        "run",
+        "--vehicle",
+        vehicle.to_str().unwrap(),
+        "--scenario",
+        scenario.to_str().unwrap(),
+        "--fsw",
+        "gnc",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let stdout = text(&o.stdout);
+    assert!(o.status.success(), "stderr: {}", text(&o.stderr));
+    assert!(out.exists());
+    assert!(stdout.contains("fsw: gnc"), "{stdout}");
+    assert!(stdout.contains("GroundContact"), "{stdout}");
+    assert!(stdout.contains("fault code: 0x0000"), "{stdout}");
 }

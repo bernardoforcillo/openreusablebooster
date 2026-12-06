@@ -9,6 +9,10 @@ pub mod config;
 pub mod control;
 pub mod engine;
 pub mod env;
+pub mod gnc;
 pub mod guidance;
 pub mod math;
+pub mod modes;
 pub mod nav;
+
+pub use gnc::GncFsw;
