@@ -2,3 +2,4 @@
 //! scelta del FSW.
 
 pub mod fsw_stubs;
+pub mod wiring;
