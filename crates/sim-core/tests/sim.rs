@@ -9,32 +9,10 @@ use sim_models::sensors::{Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, Rada
 use sim_models::vehicle::{TableAero, VehicleConfig};
 use std::path::Path;
 
+mod common;
+use common::{BASE, ConstFsw, NullFsw, RecordingFsw};
+
 const VEHICLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vehicles/booster.toml");
-
-const BASE: &str = r#"
-name = "test"
-seed = 42
-duration_s = 60.0
-pad_lat_deg = 28.5
-pad_lon_deg = -80.6
-
-[initial]
-alt_m = 1000.0
-vel_enu_mps = [0.0, 0.0, 0.0]
-tilt_deg = 0.0
-tilt_azimuth_deg = 0.0
-prop_mass_kg = 0.0
-omega_b = [0.0, 0.0, 0.0]
-
-[env]
-atmosphere = false
-wind_enu_mps = [0.0, 0.0, 0.0]
-
-[rates]
-physics_hz = 1000
-fsw_hz = 100
-telemetry_hz = 100
-"#;
 
 fn vehicle() -> VehicleConfig {
     VehicleConfig::load(Path::new(VEHICLE)).unwrap()
@@ -56,60 +34,6 @@ fn finite_except_debug(r: &TelemetryRow) -> bool {
         .iter()
         .zip(r.values())
         .all(|(n, x)| n.starts_with("dbg_") || x.is_finite())
-}
-
-/// FSW di test: comanda sempre `CommandFrame::SAFE`.
-struct NullFsw;
-
-impl FlightComputer for NullFsw {
-    fn step(&mut self, _t: TimeNs, _s: &SensorFrame) -> CommandFrame {
-        CommandFrame::SAFE
-    }
-    fn status(&self) -> FswStatus {
-        FswStatus {
-            mode: FswMode::Coast,
-            fault_code: 0,
-        }
-    }
-}
-
-/// FSW che restituisce un comando fisso.
-struct ConstFsw(CommandFrame);
-
-impl FlightComputer for ConstFsw {
-    fn step(&mut self, _t: TimeNs, _s: &SensorFrame) -> CommandFrame {
-        self.0
-    }
-    fn status(&self) -> FswStatus {
-        FswStatus {
-            mode: FswMode::LandingBurn,
-            fault_code: 7,
-        }
-    }
-}
-
-/// FSW che registra i frame ricevuti e produce un comando dipendente dai
-/// sensori, cosi' la telemetria dipende dal rumore.
-#[derive(Default)]
-struct RecordingFsw {
-    frames: Vec<(u64, SensorFrame)>,
-}
-
-impl FlightComputer for RecordingFsw {
-    fn step(&mut self, t: TimeNs, s: &SensorFrame) -> CommandFrame {
-        self.frames.push((t.0, *s));
-        let a = s.imu.map_or(0.0, |i| i.accel_b[1]);
-        CommandFrame {
-            gimbal_pitch_rad: 1e-3 * a,
-            ..CommandFrame::SAFE
-        }
-    }
-    fn status(&self) -> FswStatus {
-        FswStatus {
-            mode: FswMode::Coast,
-            fault_code: 0,
-        }
-    }
 }
 
 fn frame_bits(f: &SensorFrame) -> Vec<u64> {
