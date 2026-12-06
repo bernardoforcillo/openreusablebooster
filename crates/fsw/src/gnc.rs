@@ -11,19 +11,24 @@
 //! 3. propellant and mass estimate from the expected throttle;
 //! 4. drag every cycle, calibrated in flight only while coasting;
 //! 5. the design stop prediction that decides the ignition;
-//! 6. thrust detection from the measured axial specific force minus drag;
-//! 7. the mode update;
-//! 8. the command of the new mode (a mode change acts in the same cycle).
+//! 6. thrust detection from the measured axial specific force minus drag,
+//!    and the filtered measured / expected thrust ratio;
+//! 7. the fault monitors (`fdir`), with the mode in force during the step;
+//! 8. the mode update with the latched fault code;
+//! 9. the command of the new mode (a mode change acts in the same cycle, so
+//!    a fault detected in a step already gets the safe command).
 //!
-//! Navigation keeps running in every mode, Abort included. No allocation.
+//! Navigation and fault monitors keep running in every mode, Abort included.
+//! No allocation.
 
 use crate::config::{FswConfig, LateralLaw, VehicleParams};
 use crate::control::AttitudeController;
 use crate::engine::ThrottleModel;
 use crate::env::atmosphere;
+use crate::fdir::{CycleCheck, FaultMonitor, THRUST_TRANSITION_BLANK_S, ThrustRatioFilter};
 use crate::guidance::drag::{DragCalibrator, drag_accel};
 use crate::guidance::lateral::{CascadeLateral, LateralGuidance, ZemZevLateral, thrust_direction};
-use crate::guidance::predictor::{THROTTLE_DESIGN, ignition_prediction};
+use crate::guidance::predictor::{THROTTLE_DESIGN, ignition_prediction, predict_stop};
 use crate::guidance::vertical::{throttle_for, vertical_accel};
 use crate::math::Vec3;
 use crate::modes::{ModeInputs, ModeManager};
@@ -35,6 +40,10 @@ use msgs::{
 /// Thrust is detected when the measured axial specific force, minus drag,
 /// exceeds this fraction of the minimum-throttle thrust acceleration.
 const THRUST_DETECT_FRACTION: f64 = 0.5;
+
+/// Sigmas of propellant uncertainty added to the estimate in the
+/// full-throttle stop prediction (same as `fdir::PROP_SIGMA_LIMIT`).
+const PROP_MARGIN_SIGMAS: f64 = crate::fdir::PROP_SIGMA_LIMIT;
 
 /// Flight software of the booster landing.
 #[derive(Clone, Debug)]
@@ -48,8 +57,16 @@ pub struct GncFsw {
     modes: ModeManager,
     /// Propellant estimate, kg (may go negative: the mass uses `max(0)`).
     prop_est: f64,
-    /// Fault bitmask (latched). No monitor sets it yet.
-    fault_code: u16,
+    monitor: FaultMonitor,
+    thrust_ratio: ThrustRatioFilter,
+    /// Propellant estimate sigma at handover, kg.
+    sigma_prop: f64,
+    /// Thrust expected at the IMU samples of the previous step.
+    burning_prev: bool,
+    /// Step at which the expected thrust state last changed.
+    burn_change_t: Option<TimeNs>,
+    /// Step of the ignition command (first step in Ignition).
+    ignition_t: Option<TimeNs>,
     /// Command of the previous step.
     cmd_prev: CommandFrame,
     /// Expected throttle at the last step instant.
@@ -70,7 +87,12 @@ impl GncFsw {
             drag_cal: DragCalibrator::new(),
             modes: ModeManager::new(),
             prop_est: cfg.init.prop_mass_kg,
-            fault_code: 0,
+            monitor: FaultMonitor::new(&cfg),
+            thrust_ratio: ThrustRatioFilter::new(),
+            sigma_prop: cfg.init.sigma_prop_kg,
+            burning_prev: false,
+            burn_change_t: None,
+            ignition_t: None,
             cmd_prev: CommandFrame::SAFE,
             level: 0.0,
             last_t: None,
@@ -132,15 +154,34 @@ impl FlightComputer for GncFsw {
         self.level = self
             .engine
             .update(self.cmd_prev.engine_on, self.cmd_prev.throttle, dt);
-        self.nav.set_burning(level_prev > 0.0);
+        // The IMU samples of this step are one cycle old: thrust is expected
+        // at them with `level_prev`. Its transitions (ignition at minimum
+        // throttle, shutdown) blank the IMU noise test.
+        let burning = level_prev > 0.0;
+        if burning != self.burning_prev {
+            self.burning_prev = burning;
+            self.burn_change_t = Some(t);
+        }
+        let blank = self
+            .burn_change_t
+            .is_some_and(|tc| t.secs_since(tc) < THRUST_TRANSITION_BLANK_S);
+        self.nav.set_burning(burning);
 
-        // 2. Navigation, then the state at the step instant.
-        let imu_used = sensors.imu.is_some_and(|s| self.nav.on_imu(&s).used);
+        // 2. Navigation (every sample also goes to the monitors), then the
+        //    state at the step instant.
+        let mut imu_used = false;
+        if let Some(s) = &sensors.imu {
+            let r = self.nav.on_imu(s);
+            self.monitor.on_imu(s, &r, blank, burning);
+            imu_used = r.used;
+        }
         if let Some(g) = &sensors.gnss {
-            self.nav.on_gnss(g);
+            let r = self.nav.on_gnss(g);
+            self.monitor.on_gnss(g, &r);
         }
         if let Some(r) = &sensors.radar {
-            self.nav.on_radar(r);
+            let rep = self.nav.on_radar(r);
+            self.monitor.on_radar(r, &rep);
         }
         let s = self.nav.state_at(t);
         let (h, v_d) = (s.altitude, -s.vel.z);
@@ -169,18 +210,59 @@ impl FlightComputer for GncFsw {
         let thrust_acc = s.f_body.x - drag;
         let min_thrust = p.thrust(p.min_throttle, p_a);
         let thrust_detected = thrust_acc > THRUST_DETECT_FRACTION * min_thrust / mass;
+        let expected = p.thrust(level_prev, p_a);
+        let thrust_ratio = self.thrust_ratio.update(thrust_acc * mass, expected, dt);
 
-        // 7. Modes.
+        // 7. Fault monitors, with the mode in force during this step.
+        let mode_now = self.modes.mode();
+        let burn_mode = matches!(mode_now, FswMode::Ignition | FswMode::LandingBurn);
+        // Full-throttle stop prediction, only where it is checked. The
+        // propellant is the estimate plus its 3σ uncertainty: an estimate at
+        // zero alone must not abort (the propellant monitor covers it).
+        let h_stop_full = if burn_mode {
+            let prop_hi = prop + PROP_MARGIN_SIGMAS * self.sigma_prop;
+            predict_stop(
+                &p,
+                h,
+                v_d,
+                mass,
+                prop_hi,
+                p.max_throttle,
+                self.drag_cal.k_cal,
+                false,
+            )
+            .h_stop
+        } else {
+            f64::NAN
+        };
+        let nav_healthy = self.nav.healthy();
+        self.monitor.on_cycle(&CycleCheck {
+            now: t,
+            mode: mode_now,
+            since_ignition_s: self.ignition_t.map(|ti| t.secs_since(ti)),
+            thrust_ratio,
+            thrust_detected,
+            h_stop_full,
+            prop_est: self.prop_est,
+            nav_healthy,
+            altitude: h,
+        });
+
+        // 8. Modes.
         let mode = self.modes.update(&ModeInputs {
-            nav_healthy: self.nav.healthy(),
-            fault_code: self.fault_code,
+            nav_healthy,
+            fault_code: self.monitor.code(),
             h,
             v_d,
             h_stop_design: h_stop,
             thrust_detected,
         });
 
-        // 8. Command.
+        if mode == FswMode::Ignition && self.ignition_t.is_none() {
+            self.ignition_t = Some(t);
+        }
+
+        // 9. Command.
         let cmd = match mode {
             FswMode::Coast | FswMode::Touchdown | FswMode::Abort => CommandFrame::SAFE,
             FswMode::Ignition => CommandFrame {
@@ -193,7 +275,6 @@ impl FlightComputer for GncFsw {
         };
         self.cmd_prev = cmd;
 
-        let expected = p.thrust(level_prev, p_a);
         self.est = Some(self.nav.estimate_at(t));
         self.debug = FswDebug {
             pos_sigma_m: s.pos_sigma,
@@ -201,11 +282,7 @@ impl FlightComputer for GncFsw {
             att_sigma_rad: s.att_sigma,
             h_stop_m: h_stop,
             k_cal: self.drag_cal.k_cal,
-            thrust_ratio: if expected > 0.0 {
-                thrust_acc * mass / expected
-            } else {
-                f64::NAN
-            },
+            thrust_ratio,
             nav_rejects: self.nav.rejects(),
         };
         cmd
@@ -214,7 +291,7 @@ impl FlightComputer for GncFsw {
     fn status(&self) -> FswStatus {
         FswStatus {
             mode: self.modes.mode(),
-            fault_code: self.fault_code,
+            fault_code: self.monitor.code(),
         }
     }
 

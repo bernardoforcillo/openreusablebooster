@@ -481,6 +481,9 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "msgs",
+ "rand",
+ "rand_chacha",
+ "rand_distr",
 ]
 
 [[package]]
