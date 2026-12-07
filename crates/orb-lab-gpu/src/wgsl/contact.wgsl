@@ -112,7 +112,10 @@ fn gear_contact(b: BodyArgs, gear_pos: f32, failed: u32) -> ContactOut {
         let r = foot - vec3<f32>(b.cg_x, 0.0, 0.0);
         out.f_enu += ff.xyz;
         out.t_b += cross(r, q_rot_inv(b.q, ff.xyz));
-        out.leg_n[k] = ff.w;
+        // Lane write without a dynamically indexed l-value: DX12's FXC must
+        // unroll a loop holding one, and cannot unroll naga's guarded loops
+        // once this function is inlined into the step kernel.
+        out.leg_n = select(out.leg_n, vec4<f32>(ff.w), vec4<u32>(0u, 1u, 2u, 3u) == vec4<u32>(k));
         out.n_contact += 1u;
     }
     return out;
