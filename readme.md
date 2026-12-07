@@ -69,12 +69,10 @@ cargo run --release -p sim-runner -- run \
   --out out/full_burn.parquet
 ```
 
-Each run prints a summary (end reason, final mode and fault code, first-contact time, touchdown speed, tilt, horizontal offset, propellant left, and the end state on the legs: tilt, foot offset, failed legs, peak leg load) and writes the full telemetry to Parquet, ready for Python, Polars or DuckDB:
+Each run prints a summary (end reason, final mode and fault code, first-contact time, touchdown speed, tilt, horizontal offset, propellant left, and the end state on the legs: tilt, foot offset, failed legs, peak leg load) and writes the full telemetry to Parquet, ready for Polars, DuckDB or any Parquet reader:
 
-```python
-import polars as pl
-df = pl.read_parquet("out/drop.parquet")
-print(df.select("t", "altitude", "mach", "thrust", "prop_mass").tail())
+```sh
+duckdb -c "SELECT t, altitude, mach, thrust, prop_mass FROM 'out/drop.parquet' ORDER BY t DESC LIMIT 5"
 ```
 
 After an abort the end reason carries a note, for example `end reason: Settled (after abort)`, so it does not read as a nominal landing.
@@ -116,7 +114,7 @@ bash scripts/m1-campaign.sh   # writes out/m1/, exits 3 if the targets are not m
 
 ## ORB Lab GPU core
 
-`crates/orb-lab-gpu` steps N independent boosters in parallel, either with WGSL compute kernels on the GPU (`wgpu`, f32) or with a rayon CPU backend (f64) behind the same Rust batch API. It is the simulation core of ORB Lab; the task API and Python bindings come next.
+`crates/orb-lab-gpu` steps N independent boosters in parallel, either with WGSL compute kernels on the GPU (`wgpu`, f32) or with a rayon CPU backend (f64) behind the same Rust batch API. It is the simulation core of ORB Lab; the task API (`orb-lab`, Rust) comes next.
 
 ```rust
 let config = BatchConfig::booster_default()?;
@@ -204,7 +202,7 @@ This runs formatting, clippy (`-D warnings`), the full test suite, the `no_std` 
 2. **Flight software for milestone M1**: an EKF navigation filter, landing-burn guidance, gimbal attitude control, a mode state machine, fault detection with safe abort, sensor and thrust fault injection, and a Monte Carlo campaign that measures landing rate, fault detection and false aborts. *(done, M1 passed)*
 3. **3D viewer**: a native renderer written from scratch on `wgpu`. *(done)*
 4. **Contact physics**: deployable landing gear, spring-damper legs with friction, structural impacts, end reasons after contact, and the M1 verdict judged on the settled vehicle. *(done, M1 passed)*
-5. **ORB Lab**: GPU-parallel booster simulation for reinforcement learning, with thousands of boosters stepped in parallel on `wgpu` compute shaders, a task API with Python bindings, training examples, and export of a trained policy back into the `no_std` flight software, where it flies the M1 campaign next to the classical GNC. *(next)*
+5. **ORB Lab**: GPU-parallel booster simulation for reinforcement learning, with thousands of boosters stepped in parallel on `wgpu` compute shaders, a Rust task API, training examples, and export of a trained policy back into the `no_std` flight software, where it flies the M1 campaign next to the classical GNC. *(next)*
 6. **Milestone M2**: the full return, from liftoff through boostback to a return to the launch site (RTLS) or a landing on a moving drone ship.
 
 Later: convex-optimization landing guidance (G-FOLD style), active grid fins, ascent and staging, and hardware-in-the-loop.

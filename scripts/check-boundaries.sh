@@ -6,6 +6,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# No Python anywhere in ORB (user decision). This script is excluded because it
+# names the patterns it bans.
+if git ls-files | grep -E '\.py$|(^|/)pyproject\.toml$|(^|/)setup\.py$|(^|/)requirements[^/]*\.txt$'; then
+    echo "ERROR: Python files in the repository"
+    exit 1
+fi
+if git ls-files -z -- ':(exclude)scripts/check-boundaries.sh' |
+    xargs -0 grep -nI -i -E 'python|pyo3|maturin|numpy' --; then
+    echo "ERROR: Python code, bindings or references in tracked files"
+    exit 1
+fi
+
 # Normal (non-dev) dependencies of a package, one name per line.
 deps() {
     cargo tree -p "$1" -e normal --prefix none --format '{p}' | cut -d' ' -f1 | sort -u
@@ -61,5 +73,12 @@ if [ -d crates/orb-lab-gpu ]; then
     [ -d crates/viewer ] && forbid viewer orb-lab-gpu
 fi
 forbid sim-models wgpu rayon
+
+# ORB Lab task API: over the GPU core, never the FSW, I/O/graphics stacks or a trainer.
+if [ -d crates/orb-lab ]; then
+    forbid orb-lab fsw sim-runner arrow parquet winit egui burn cubecl
+    for p in msgs fsw sim-models sim-core telemetry orb-lab-gpu; do forbid "$p" orb-lab; done
+    [ -d crates/viewer ] && forbid viewer orb-lab
+fi
 
 echo "OK: boundaries respected"

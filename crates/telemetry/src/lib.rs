@@ -1,7 +1,7 @@
 //! Telemetry schema of a run and Parquet I/O.
 //!
 //! This crate is the single definition of the schema: the simulator writes
-//! it, the viewer and Python bindings read it without depending on the
+//! it, the viewer reads it without depending on the
 //! simulator. It depends only on arrow/parquet, and only with the `parquet`
 //! feature (on by default): the simulator core uses the types without the
 //! feature.

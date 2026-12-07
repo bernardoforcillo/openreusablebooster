@@ -1,0 +1,91 @@
+[task]
+name = "Landing-v0"
+vehicle = "booster"
+
+[sim]
+physics_hz = 1000
+decimation = 20
+
+[observations]
+mode = "sensors"
+history = 1
+latency_max_steps = 0
+clip = 10.0
+terms = [
+  { name = "pos", scale = 1.0e-3 }, { name = "vel", scale = 1.0e-2 }, { name = "quat", scale = 1.0 },
+  { name = "omega", scale = 1.0 }, { name = "spec_force", scale = 0.1 }, { name = "prop", scale = 2.0e-4 },
+  { name = "throttle", scale = 1.0 }, { name = "gimbal", scale = 10.0 }, { name = "gear_pos", scale = 1.0 },
+  { name = "foot_alt", scale = 1.0e-3 }, { name = "tilt", scale = 1.0 }, { name = "leg_load", scale = 3.0e-6 },
+  { name = "time_since_contact", scale = 0.0667 }, { name = "prev_action", scale = 1.0 },
+]
+
+[actions]
+engine_cutoff = 0.05
+gimbal_scale = 1.0
+
+[rewards]
+gamma = 0.99
+# Progress reference descent: vz_ref(h) = min(v_max, v_td + sqrt(2 a_ref h)), with
+# a_ref = a_ref_frac (thrust_vac / (dry + prop) - g0), the braking law of the scripted
+# baseline (a_design_frac 0.7). Booster: 914 kN / 22.2-28 t gives a_max 23-31 m/s^2,
+# so a_ref is 16-22 m/s^2: a late burn of about 3300 kg from the envelope midpoint.
+# A constant 6 m/s^2 would brake from the top for about 39 s, about 5500 kg, above the
+# 3610 kg minimum load. Checked by reference_profile_is_flyable (Task 6).
+terms = [
+  { term = "progress", weight = 1.0, offset_scale_m = 100.0, vel_scale_mps = 50.0, a_ref_frac = 0.7, v_td_mps = 1.5, v_max_mps = 350.0 },
+  { term = "fuel", weight = 0.3 }, { term = "attitude", weight = 0.5 }, { term = "ang_rate", weight = 0.1 },
+  { term = "action_rate", weight = 0.01 }, { term = "invalid", weight = 0.1 },
+  { term = "touchdown", weight = 10.0, vz_mps = 3.0, vh_mps = 1.5, tilt_deg = 5.0, rate_deg_s = 5.0, offset_m = 10.0 },
+  { term = "landed", weight = 50.0, prop_bonus = 0.5, prop_ref_kg = 3000.0 },
+  { term = "crash", weight = 50.0, speed_coeff = 0.05 }, { term = "settle_timeout", weight = 10.0 },
+]
+
+[terminations]
+episode_s = 120.0
+oob_offset_m = 3000.0
+oob_alt_margin_m = 1000.0
+oob_climb_mps = 50.0
+landed_max_tilt_deg = 10.0
+landed_max_offset_m = 10.0
+
+# The M1 campaign envelope (scenarios/m1_campaign.toml), sampled the M1 way (Decision 12).
+[events.envelope]
+alt_m = [3000.0, 6000.0]
+descent_mps = [200.0, 350.0]
+horiz_speed_max_mps = 0.0
+offset_radius_m = 500.0
+iip_error_radius_m = 50.0
+tilt_max_deg = 10.0
+tilt_jitter_deg = 5.0
+omega_max_deg_s = 0.5
+prop_kg = [3610.0, 5830.0]
+gear_pos = 0.0
+
+[events.randomization]
+dry_mass_frac = 0.02
+inertia_frac = 0.05
+thrust_frac = 0.02
+isp_frac = 0.01
+aero_frac = 0.1
+wind_max_mps = 10.0
+throttle_tau_frac = 0.1
+cmd_delay_max_s = 0.01
+
+[curriculum]
+enabled = true
+start_level = 0.0
+step = 0.1
+success_threshold = 0.8
+window = 4096
+
+[curriculum.easy]
+alt_m = [500.0, 800.0]
+descent_mps = [60.0, 90.0]
+horiz_speed_max_mps = 0.0
+offset_radius_m = 20.0
+iip_error_radius_m = 5.0
+tilt_max_deg = 2.0
+tilt_jitter_deg = 1.0
+omega_max_deg_s = 0.1
+prop_kg = [3610.0, 5830.0]
+gear_pos = 0.0
