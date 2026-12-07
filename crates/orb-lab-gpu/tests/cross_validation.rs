@@ -2,23 +2,36 @@
 //! decision 1): the f64 CPU twin and the f32 GPU simulator fly the same
 //! sampled initial conditions and wind as `sim_core::Simulation` with the
 //! same open-loop schedule. Compared: the state at the end of the burn
-//! (t = 6 s) and Piano 4's first-contact state (`TouchdownState`).
+//! (t = 6 s), Piano 4's first-contact state (`TouchdownState`) and the end
+//! reason. A second set of gear-down drops compares the episode monitor,
+//! the leg loads and the end-tick state with `sim-core` (Piano 5b Task 3c).
 
 mod common;
 
-use common::{ReplayFsw, xval_action};
+use common::{ReplayFsw, gear_down_action, xval_action};
 use nalgebra::{UnitQuaternion, Vector3};
 use orb_lab_gpu::cpu::actuators::mass_props;
 use orb_lab_gpu::cpu::contact::{BodyState, lowest_point_alt};
 use orb_lab_gpu::cpu::dynamics::{CpuEnv, CpuModel, apply_actions, substep};
 use orb_lab_gpu::cpu::env::earth_rate_body;
+use orb_lab_gpu::cpu::obs::signals;
 use orb_lab_gpu::cpu::reset::sample_init;
 use orb_lab_gpu::gpu::backend::GpuBackend;
-use orb_lab_gpu::layout::FLAG_GROUND;
-use orb_lab_gpu::rng::key_from_seed;
-use orb_lab_gpu::{BatchConfig, EnvInit, EnvParams, EnvState, Randomization};
+use orb_lab_gpu::layout::{
+    FLAG_GROUND, OBS_DIM, OBS_LEG_LOAD, PURPOSE_RESET, SIG_DIM, SIG_END_REASON, SIG_END_T,
+    SIG_FIRST_CONTACT_T, SIG_FOOT_OFFSET, SIG_TILT,
+};
+use orb_lab_gpu::rng::{counter, key_from_seed, uniforms4};
+use orb_lab_gpu::{
+    Backend, BatchConfig, BatchSim, EnvInit, EnvParams, EnvState, InitialCondition, Randomization,
+};
 use rayon::prelude::*;
-use sim_core::{EndReason, Simulation, TouchdownState};
+use sim_core::{EndReason, EndState, Simulation, TouchdownState};
+
+const OD: usize = OBS_DIM as usize;
+const SD: usize = SIG_DIM as usize;
+/// The end reason of every `xval_action` run, as the reference ends.
+const STRUCTURAL_IMPACT: f32 = EndReason::StructuralImpact.code() as f32;
 
 /// End of the burn of `xval_action`, ticks at 1 kHz.
 const HORIZON_TICK: u32 = 6000;
@@ -219,12 +232,21 @@ fn reference(cfg: &BatchConfig, i: u32) -> Run {
     }
 }
 
-/// The CPU twin of one run: `(state at the horizon, first contact)`.
-fn cpu_twin(m: &CpuModel, run: &Run) -> (EnvState, Touch) {
+/// One side of a run: the state at the horizon, the first contact and the
+/// latched `SIG_END_REASON`.
+struct SideRun {
+    horizon: EnvState,
+    touch: Touch,
+    end_reason: f32,
+}
+
+/// The CPU twin of one run, flown until its monitor latches an end reason.
+fn cpu_twin(m: &CpuModel, run: &Run) -> SideRun {
     let mut env = CpuEnv::from_init(m, &run.init, 1);
     let mut at_horizon = None;
-    loop {
-        assert!(env.tick < MAX_TICKS, "CPU twin: no ground contact");
+    let mut first = None;
+    while env.mon.end_reason == 0 {
+        assert!(env.tick < MAX_TICKS, "CPU twin: no end reason");
         if env.tick == HORIZON_TICK {
             at_horizon = Some(env.to_state());
         }
@@ -234,21 +256,27 @@ fn cpu_twin(m: &CpuModel, run: &Run) -> (EnvState, Touch) {
         }
         let before = env.to_state();
         substep(m, &mut env);
-        if env.ev.flags & FLAG_GROUND != 0 {
-            let at = env.to_state();
-            let h = at_horizon.expect("ground contact before the horizon");
-            return (h, touch(m, &run.params, &before, &at));
+        if first.is_none() && env.ev.flags & FLAG_GROUND != 0 {
+            assert!(at_horizon.is_some(), "ground contact before the horizon");
+            first = Some(touch(m, &run.params, &before, &env.to_state()));
         }
+    }
+    let mut sig = [0.0f32; SD];
+    signals(m, &env, &mut sig);
+    SideRun {
+        horizon: at_horizon.expect("CPU horizon state"),
+        touch: first.expect("CPU twin: end reason before the first contact"),
+        end_reason: sig[SIG_END_REASON as usize],
     }
 }
 
-/// The GPU side: one env per run. Returns, per run, the state at the
-/// horizon and the first contact.
+/// The GPU side: one env per run, flown until every env has latched an end
+/// reason.
 fn gpu_runs(
     m: &CpuModel,
     ctx: orb_lab_gpu::gpu::context::GpuContext,
     runs: &[Run],
-) -> Vec<(EnvState, Touch)> {
+) -> Vec<SideRun> {
     let n = runs.len();
     let mut g = GpuBackend::with_context(ctx, &m.cfg, n as u32).expect("gpu backend");
     let inits: Vec<EnvInit> = runs.iter().map(|r| r.init.clone()).collect();
@@ -258,8 +286,8 @@ fn gpu_runs(
     let mut first: Vec<Option<(EnvState, EnvState)>> = vec![None; n];
     let mut horizon: Option<Vec<EnvState>> = None;
     let mut k = 0u32;
-    while first.iter().any(Option::is_none) {
-        assert!(k < MAX_TICKS, "GPU: not every env reached the ground");
+    while prev.iter().any(|s| s.end_reason == 0) || first.iter().any(Option::is_none) {
+        assert!(k < MAX_TICKS, "GPU: not every env reached an end reason");
         if k.is_multiple_of(10) {
             let row = xval_action(f64::from(k / 10) * 0.01);
             let a: Vec<f32> = (0..n).flat_map(|_| row).collect();
@@ -284,16 +312,39 @@ fn gpu_runs(
         }
         prev = s;
     }
+    let mut obs = vec![0.0f32; n * OD];
+    let mut sig = vec![0.0f32; n * SD];
+    g.read_outputs(&mut obs, &mut sig).expect("read_outputs");
     let horizon = horizon.expect("GPU horizon state");
     first
         .into_iter()
         .zip(horizon)
         .zip(runs)
-        .map(|((f, h), r)| {
+        .enumerate()
+        .map(|(i, ((f, h), r))| {
             let (before, at) = f.expect("first contact");
-            (h, touch(m, &r.params, &before, &at))
+            SideRun {
+                horizon: h,
+                touch: touch(m, &r.params, &before, &at),
+                end_reason: sig[i * SD + SIG_END_REASON as usize],
+            }
         })
         .collect()
+}
+
+/// Every run of `side` ends with `StructuralImpact`, as its reference does.
+fn assert_structural_impact(side: &str, runs: &[SideRun]) {
+    for (i, s) in runs.iter().enumerate() {
+        assert_eq!(
+            s.end_reason, STRUCTURAL_IMPACT,
+            "{side} run {i}: SIG_END_REASON {}",
+            s.end_reason
+        );
+    }
+    println!(
+        "{side}: all {} runs end with SIG_END_REASON {STRUCTURAL_IMPACT}",
+        runs.len()
+    );
 }
 
 fn cross_validate(n_runs: u32) {
@@ -308,25 +359,26 @@ fn cross_validate(n_runs: u32) {
     println!("{n_runs} reference runs: first contact at t in [{t_min:.3}, {t_max:.3}] s");
 
     // CPU twin.
-    let twins: Vec<(EnvState, Touch)> = runs.par_iter().map(|r| cpu_twin(&m, r)).collect();
+    let twins: Vec<SideRun> = runs.par_iter().map(|r| cpu_twin(&m, r)).collect();
     let mut wc = Worst::default();
-    for (r, (h, t)) in runs.iter().zip(&twins) {
-        wc.horizon(&r.horizon, h);
-        wc.touchdown(&r.touchdown, t);
+    for (r, s) in runs.iter().zip(&twins) {
+        wc.horizon(&r.horizon, &s.horizon);
+        wc.touchdown(&r.touchdown, &s.touch);
     }
     wc.check(
         "CPU twin",
         [0.1, 0.01, 2e-4, 1e-5, 0.01],
         [1e-3, 0.05, 0.01, 0.1, 0.01],
     );
+    assert_structural_impact("CPU twin", &twins);
 
     // GPU.
     let Some(ctx) = common::gpu() else { return };
     let gpu = gpu_runs(&m, ctx, &runs);
     let mut wg = Worst::default();
-    for (r, (h, t)) in runs.iter().zip(&gpu) {
-        wg.horizon(&r.horizon, h);
-        wg.touchdown(&r.touchdown, t);
+    for (r, s) in runs.iter().zip(&gpu) {
+        wg.horizon(&r.horizon, &s.horizon);
+        wg.touchdown(&r.touchdown, &s.touch);
     }
     wg.check(
         "GPU",
@@ -342,6 +394,7 @@ fn cross_validate(n_runs: u32) {
         [5.0e-2, 1.5e-2, 7.0e-4, 3.5e-4, 3.3e-3],
         [1.0e-3, 2.0e-2, 1.5e-2, 0.2, 3.3e-3],
     );
+    assert_structural_impact("GPU", &gpu);
 }
 
 #[test]
@@ -353,4 +406,191 @@ fn cross_validation_randomized_vs_sim_core() {
 #[ignore = "1000 runs; run explicitly in release"]
 fn cross_validation_randomized_vs_sim_core_1000() {
     cross_validate(1000);
+}
+
+// ---- Gear-down drops (Piano 5b Task 3c) ----
+
+/// Gear-down runs compared with `sim-core`.
+const GEAR_DOWN_RUNS: u32 = 64;
+/// Reference duration, s, and the matching tick bound of a batch run.
+const GEAR_DOWN_S: f64 = 30.0;
+const GEAR_DOWN_TICKS: u32 = 30_000;
+
+/// Lowest-point clearance of a gear-down drop, m: `U(0.1, 0.35)`. With a
+/// sink rate up to 3 m/s the touchdown speed stays below 4.0 m/s, inside the
+/// gear envelope at these masses. The brief's foot-plane clearance
+/// `U(0.5, 3)` gives touchdown speeds up to 7.8 m/s: 56 of 64 references
+/// end with `LegFailure` (from 4.48 m/s up), not `Settled`.
+const DROP_CLEARANCE_M: [f64; 2] = [0.1, 0.35];
+
+/// Drop `i`: gear down and locked, the lowest foot `DROP_CLEARANCE_M` above
+/// the ground, sinking at `U(1, 3)` m/s, tilted by `U(0, 3)` deg, holding
+/// `U(3610, 5830)` kg of propellant, no wind. Drawn from
+/// `key_from_seed(4040 + i)`.
+fn gear_down_init(m: &CpuModel, i: u32) -> EnvInit {
+    let cfg = &m.cfg;
+    let seed = 4040 + u64::from(i);
+    let u = uniforms4(key_from_seed(seed), counter(i, 0, 0, PURPOSE_RESET, 0)).map(f64::from);
+    let params = cfg.nominal.clone();
+    let prop = 3610.0 + (5830.0 - 3610.0) * u[3];
+    let cg_x = mass_props(&cfg.vehicle, &params, prop).cg_x;
+    let below = cfg.vehicle.landing_gear.foot_below_nozzle_m;
+    let [c0, c1] = DROP_CLEARANCE_M;
+    let clearance = c0 + (c1 - c0) * u[0];
+    let mut init = EnvInit {
+        ic: InitialCondition {
+            alt_m: cg_x + below + clearance,
+            offset_en_m: [0.0, 0.0],
+            vel_enu_mps: [0.0, 0.0, -(1.0 + 2.0 * u[1])],
+            tilt_deg: 3.0 * u[2],
+            tilt_azimuth_deg: 90.0,
+            omega_b: [0.0; 3],
+            prop_mass_kg: prop,
+            gear_pos: 1.0,
+        },
+        params,
+        seed,
+    };
+    // A tilted foot plane sits lower on one side: shift the drop so that the
+    // lowest point has the drawn clearance.
+    let s = CpuEnv::from_init(m, &init, 1).to_state();
+    init.ic.alt_m += clearance - low_alt(m, &s, &init.params);
+    init
+}
+
+/// The `sim-core` reference of a gear-down drop: `(end state, first-contact
+/// time)`. It must settle.
+fn gear_down_reference(cfg: &BatchConfig, i: u32, init: &EnvInit) -> (EndState, f64) {
+    let mut base = common::scenario_10s();
+    base.duration_s = GEAR_DOWN_S;
+    let sc = init.ic.to_scenario(&base, [0.0; 3]);
+    let res = Simulation::new(cfg.vehicle.clone(), sc)
+        .expect("simulation")
+        .run(&mut ReplayFsw(gear_down_action));
+    assert_eq!(res.end, EndReason::Settled, "gear-down run {i}");
+    let td = res
+        .touchdown
+        .unwrap_or_else(|| panic!("gear-down run {i}: no touchdown"));
+    (res.end_state, td.t)
+}
+
+/// The batch end of one drop, from its frozen end-tick outputs.
+#[derive(Debug, Clone, Copy)]
+struct BatchEnd {
+    reason: f32,
+    end_t: f64,
+    first_contact_t: f64,
+    peak_leg_load_n: f64,
+    tilt_deg: f64,
+    foot_offset_m: f64,
+}
+
+/// A `tick / 1000` signal time back on the tick grid in f64: removes the f32
+/// rounding (up to 5e-8 s) of the signal, never a tick.
+fn on_grid(t: f64) -> f64 {
+    (t * 1000.0).round() / 1000.0
+}
+
+/// Flies `inits` on `backend` with `freeze_on_end`, one tick per step, and
+/// tracks the peak observed leg load of every env up to its end tick.
+fn gear_down_batch(cfg: &BatchConfig, backend: Backend, inits: &[EnvInit]) -> Vec<BatchEnd> {
+    let n = inits.len();
+    let mut cfg = cfg.clone();
+    cfg.freeze_on_end = true;
+    let mut b = BatchSim::new(&cfg, n as u32, backend).expect("batch");
+    b.reset_explicit(&vec![1; n], inits)
+        .expect("reset_explicit");
+    let a: Vec<f32> = (0..n).flat_map(|_| gear_down_action(0.0)).collect();
+    b.set_actions(&a).expect("set_actions");
+    let mut obs = vec![0.0f32; n * OD];
+    let mut sig = vec![0.0f32; n * SD];
+    let mut peak = vec![0.0f64; n];
+    let mut ended = vec![false; n];
+    for _ in 0..GEAR_DOWN_TICKS {
+        b.step(1).expect("step");
+        b.read_outputs(&mut obs, &mut sig).expect("read_outputs");
+        for (i, (p, e)) in peak.iter_mut().zip(ended.iter_mut()).enumerate() {
+            if *e {
+                continue;
+            }
+            let legs = &obs[i * OD + OBS_LEG_LOAD as usize..][..4];
+            let max = legs.iter().copied().fold(0.0f32, f32::max);
+            *p = p.max(f64::from(max));
+            *e = sig[i * SD + SIG_END_REASON as usize] != 0.0;
+        }
+        if ended.iter().all(|&e| e) {
+            break;
+        }
+    }
+    (0..n)
+        .map(|i| {
+            let s = |k: u32| f64::from(sig[i * SD + k as usize]);
+            BatchEnd {
+                reason: sig[i * SD + SIG_END_REASON as usize],
+                end_t: on_grid(s(SIG_END_T)),
+                first_contact_t: on_grid(s(SIG_FIRST_CONTACT_T)),
+                peak_leg_load_n: peak[i],
+                tilt_deg: s(SIG_TILT).to_degrees(),
+                foot_offset_m: s(SIG_FOOT_OFFSET),
+            }
+        })
+        .collect()
+}
+
+/// Compares one backend's drops with their references and prints the worst
+/// error of each quantity.
+fn check_gear_down(side: &str, refs: &[(EndState, f64)], got: &[BatchEnd]) {
+    let settled = EndReason::Settled.code() as f32;
+    let mut worst = [0.0f64; 5];
+    for (i, ((r, td_t), g)) in refs.iter().zip(got).enumerate() {
+        assert_eq!(g.reason, settled, "{side} run {i}: end reason {g:?}");
+        let e = [
+            (g.end_t - r.t).abs(),
+            (g.first_contact_t - td_t).abs(),
+            (g.peak_leg_load_n - r.peak_leg_load_n).abs() / r.peak_leg_load_n,
+            (g.tilt_deg - r.tilt_deg).abs(),
+            (g.foot_offset_m - r.foot_offset_m).abs(),
+        ];
+        let bounds = [0.02, 1.0e-3, 0.02, 0.05, 0.01];
+        let names = [
+            "end_t",
+            "first_contact_t",
+            "peak_rel",
+            "tilt_deg",
+            "foot_offset",
+        ];
+        for ((n, e), b) in names.iter().zip(e).zip(bounds) {
+            assert!(
+                e <= b,
+                "{side} run {i}: {n} error {e} > {b} ({g:?}, ref {r:?})"
+            );
+        }
+        for (w, e) in worst.iter_mut().zip(e) {
+            *w = w.max(e);
+        }
+    }
+    let [end_t, first_t, peak, tilt, offset] = worst;
+    println!(
+        "{side} gear-down worst over {} runs: |d end_t| {end_t:.3e} s, |d first_contact_t| {first_t:.3e} s, peak leg load rel {peak:.3e}, tilt {tilt:.3e} deg, foot offset {offset:.3e} m",
+        got.len()
+    );
+}
+
+#[test]
+fn cross_validation_gear_down_vs_sim_core() {
+    let cfg = common::booster();
+    let m = CpuModel::new(&cfg).expect("model");
+    let inits: Vec<EnvInit> = (0..GEAR_DOWN_RUNS).map(|i| gear_down_init(&m, i)).collect();
+    let refs: Vec<(EndState, f64)> = inits
+        .par_iter()
+        .enumerate()
+        .map(|(i, init)| gear_down_reference(&cfg, i as u32, init))
+        .collect();
+    let cpu = gear_down_batch(&cfg, Backend::Cpu, &inits);
+    check_gear_down("CPU", &refs, &cpu);
+    if common::gpu().is_none() {
+        return;
+    }
+    let gpu = gear_down_batch(&cfg, Backend::Gpu, &inits);
+    check_gear_down("GPU", &refs, &gpu);
 }
