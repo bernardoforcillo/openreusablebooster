@@ -16,4 +16,5 @@ pub mod tables;
 pub use backend::BatchBackend;
 pub use config::*;
 pub use error::BatchError;
+pub use sim::{Backend, BatchSim};
 pub use state::{BatchState, EnvState};
