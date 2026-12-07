@@ -1,10 +1,15 @@
 //! WGSL assembly: the layout prelude, the table constants, the physical
-//! constants and every model file, in one module.
+//! constants, the episode-monitor constants and every model file, in one
+//! module.
 
 use super::context::GpuContext;
 use crate::error::BatchError;
 use crate::layout;
 use crate::tables::TableLayout;
+use sim_core::EndReason;
+use sim_core::contact::{
+    SETTLE_HOLD_S, SETTLE_RATE_DEG_S, SETTLE_SPEED_MPS, SETTLE_TIMEOUT_S, TIP_OVER_DEG,
+};
 use std::borrow::Cow;
 
 /// Physical constants shared by every kernel (f32).
@@ -19,14 +24,35 @@ const ATMO_H_MAX: f32 = 84852.0;
 const MIN_AIRSPEED: f32 = 1.0e-3;
 ";
 
+/// The episode-monitor constants of `monitor.wgsl`, from `sim_core`: the
+/// settle thresholds and times (f32) and the end-reason codes.
+pub fn monitor_consts() -> String {
+    let f = |name: &str, v: f64| format!("const {name}: f32 = {:?};\n", v as f32);
+    let u = |name: &str, r: EndReason| format!("const {name}: u32 = {}u;\n", r.code());
+    [
+        f("SETTLE_SPEED_MPS", SETTLE_SPEED_MPS),
+        f("SETTLE_RATE_RAD_S", SETTLE_RATE_DEG_S.to_radians()),
+        f("SETTLE_HOLD_S", SETTLE_HOLD_S),
+        f("SETTLE_TIMEOUT_S", SETTLE_TIMEOUT_S),
+        f("TIP_OVER_RAD", TIP_OVER_DEG.to_radians()),
+        u("END_SETTLED", EndReason::Settled),
+        u("END_TIPPED_OVER", EndReason::TippedOver),
+        u("END_LEG_FAILURE", EndReason::LegFailure),
+        u("END_STRUCTURAL_IMPACT", EndReason::StructuralImpact),
+        u("END_SETTLE_TIMEOUT", EndReason::SettleTimeout),
+    ]
+    .concat()
+}
+
 /// The model files, in assembly order.
-const FILES: [(&str, &str); 9] = [
+const FILES: [(&str, &str); 10] = [
     ("common", include_str!("../wgsl/common.wgsl")),
     ("philox", include_str!("../wgsl/philox.wgsl")),
     ("env", include_str!("../wgsl/env.wgsl")),
     ("aero", include_str!("../wgsl/aero.wgsl")),
     ("actuators", include_str!("../wgsl/actuators.wgsl")),
     ("contact", include_str!("../wgsl/contact.wgsl")),
+    ("monitor", include_str!("../wgsl/monitor.wgsl")),
     ("dynamics", include_str!("../wgsl/dynamics.wgsl")),
     ("reset", include_str!("../wgsl/reset.wgsl")),
     ("obs", include_str!("../wgsl/obs.wgsl")),
@@ -37,6 +63,7 @@ pub fn module_source(t: &TableLayout) -> String {
     let mut s = layout::wgsl_prelude();
     s.push_str(&t.wgsl_consts());
     s.push_str(PHYSICAL_CONSTS);
+    s.push_str(&monitor_consts());
     for (name, src) in FILES {
         s.push_str(&format!("\n// ---- {name}.wgsl ----\n"));
         s.push_str(src);
@@ -57,4 +84,20 @@ pub fn create_module(ctx: &GpuContext, t: &TableLayout) -> Result<wgpu::ShaderMo
         return Err(BatchError::Device(format!("shader module: {e}")));
     }
     Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_consts_are_wgsl_floats() {
+        let s = monitor_consts();
+        assert!(s.contains("const SETTLE_SPEED_MPS: f32 = 0.05;"), "{s}");
+        assert!(s.contains("const SETTLE_HOLD_S: f32 = 1.0;"), "{s}");
+        assert!(s.contains("const SETTLE_TIMEOUT_S: f32 = 15.0;"), "{s}");
+        assert!(s.contains("const END_SETTLED: u32 = 2u;"), "{s}");
+        assert!(s.contains("const END_SETTLE_TIMEOUT: u32 = 6u;"), "{s}");
+        assert_eq!(s.lines().count(), 10);
+    }
 }

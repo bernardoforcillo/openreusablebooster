@@ -342,6 +342,7 @@ fn contact_substeps_match_piano4() {
             mdot: 0.0,
             gear_pos: 1.0,
             gear_aero: m.contact.gear.aero(1.0),
+            locked: true,
             flags: 0,
         };
         let mut s = RigidBodyState {

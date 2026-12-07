@@ -1,5 +1,5 @@
 // dynamics: the step kernel. One invocation per env runs U.n_substeps ticks
-// of the 10-point algorithm of `cpu::dynamics::substep` (Task 8), holding the
+// of the 11-point algorithm of `cpu::dynamics::substep` (Task 8), holding the
 // sanitized command across them (Decision 11). Each tick integrates
 // tick-local f32 increments with RK4 (n_sub sub-steps in contact ticks,
 // Decision 17) and adds them to the state once, with compensated (TwoSum)
@@ -34,6 +34,8 @@ struct StageConst {
     thrust_t_b: vec3<f32>,
     mdot: f32,
     gear_pos: f32,
+    // The gear is locked after this tick's actuator update.
+    locked: bool,
     flags: u32,
     wind: vec3<f32>,
     ca_scale: f32,
@@ -62,7 +64,7 @@ fn deriv(s: Body, k: StageConst) -> StageEval {
     let v_rel_b = q_rot_inv(s.q, s.v - k.wind);
     let aero = aero_loads(AeroArgs(v_rel_b, air.x, air.w, k.cg_x, k.ca_scale, k.cn_scale, k.gear_pos));
     let w_rel = s.w - earth_rate_body(s.q);
-    let c = gear_contact(BodyArgs(s.p, s.v, s.q, w_rel, k.cg_x), k.gear_pos, k.flags);
+    let c = gear_contact_locked(BodyArgs(s.p, s.v, s.q, w_rel, k.cg_x), k.locked, k.flags);
     let f_b = k.thrust_f_b + aero.f_b;
     let force = q_rot(s.q, f_b) + c.f_enu;
     let torque = k.thrust_t_b + aero.t_b + c.t_b;
@@ -194,6 +196,15 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let delay = su[dyn_ix(SU_DELAY_TICKS, e)];
     let loss_onset_tick = su[dyn_ix(SU_LOSS_ONSET_TICK, e)];
     var probe_since = su[dyn_ix(SU_PROBE_SINCE, e)];
+    let lock_fails = su[dyn_ix(SU_GEAR_LOCK_FAILS, e)] != 0u;
+    var mon = Monitor(
+        su[dyn_ix(SU_FIRST_CONTACT, e)],
+        su[dyn_ix(SU_STILL_SINCE, e)],
+        su[dyn_ix(SU_END_REASON, e)],
+        su[dyn_ix(SU_END_TICK, e)],
+    );
+    var td = Touchdown(dyn_ld3(SF_TD, e), dyn_ld3(SF_TD + 3u, e));
+    var mdot_last = sf[dyn_ix(SF_MDOT_LAST, e)];
 
     let dry_mass = dyn_pf(PF_DRY_MASS, e);
     let dry_cg_x = dyn_pf(PF_DRY_CG_X, e);
@@ -232,8 +243,9 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     for (var it = 0u; it < U.n_substeps; it++) {
-        // (1) A non-finite env only advances its tick (Decision 15).
-        if ((flags & FLAG_NONFINITE) != 0u) {
+        // (1) A frozen env (non-finite, Decision 15, or ended with
+        // freeze_on_end, Piano 5b Decision 11) only advances its tick.
+        if ((flags & FLAG_NONFINITE) != 0u || (U.freeze_on_end != 0u && mon.reason != 0u)) {
             tick += 1u;
             continue;
         }
@@ -264,7 +276,7 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         on_ticks = ts.on_ticks;
         lit = ts.lit;
         gear_pos = gear_update(gear_pos, (eff_bits & CMD_BIT_GEAR) != 0u, dt);
-        let locked = gear_pos == 1.0;
+        let locked = gear_pos == 1.0 && !lock_fails;
 
         // (5) Engine at the tick-start ambient pressure, with the thrust loss
         // from loss_onset_tick on; thrust loads.
@@ -283,6 +295,7 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
             tl.t_b,
             et.y,
             gear_pos,
+            locked,
             flags,
             wind,
             ca_scale,
@@ -333,10 +346,10 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         // and latched events of tick + 1.
         let cg1 = mass_props(prop, dry_mass, dry_cg_x, inertia_scale).cg_x;
         let b1 = BodyArgs(p, v, q, w - earth_rate_body(q), cg1);
-        let c1 = gear_contact(b1, gear_pos, flags);
+        let c1 = gear_contact_locked(b1, locked, flags);
         leg = c1.leg_n;
         contact_count = c1.n_contact;
-        let ev = contact_events(b1, gear_pos, c1, tick + 1u, flags, probe_since);
+        let ev = contact_events_locked(b1, gear_pos, locked, c1, tick + 1u, flags, probe_since);
         flags = ev.flags;
         probe_since = ev.probe_since;
 
@@ -345,8 +358,21 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!(finite3(p) && finite3(v) && qf && finite3(w) && finite_f32(prop))) {
             flags |= FLAG_NONFINITE;
         }
+        mdot_last = et.y;
 
-        // (10)
+        // (10) Episode monitor of tick + 1, unless the state is non-finite;
+        // the touchdown snapshot on the first-contact tick.
+        if ((flags & FLAG_NONFINITE) == 0u) {
+            let first = mon.first;
+            let pt = p + p_lo;
+            let vt = v + v_lo;
+            mon = monitor_update(mon, MonitorIn(tick + 1u, flags, tilt_of(pt, q), length(vt), length(b1.w_rel_b), et.x <= 0.0));
+            if (first == TICK_NONE && mon.first != TICK_NONE) {
+                td = touchdown_of(pt, vt, q, b1.w_rel_b, cg1, prop + prop_lo);
+            }
+        }
+
+        // (11)
         tick += 1u;
     }
 
@@ -385,4 +411,11 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     su[dyn_ix(SU_PREV_CMD_BITS, e)] = prev_bits;
     su[dyn_ix(SU_SINCE_ACTION, e)] = since;
     su[dyn_ix(SU_PROBE_SINCE, e)] = probe_since;
+    su[dyn_ix(SU_FIRST_CONTACT, e)] = mon.first;
+    su[dyn_ix(SU_STILL_SINCE, e)] = mon.still_since;
+    su[dyn_ix(SU_END_REASON, e)] = mon.reason;
+    su[dyn_ix(SU_END_TICK, e)] = mon.end_tick;
+    dyn_st3(SF_TD, e, td.a);
+    dyn_st3(SF_TD + 3u, e, td.b);
+    sf[dyn_ix(SF_MDOT_LAST, e)] = mdot_last;
 }

@@ -20,4 +20,8 @@ pub trait BatchBackend {
     fn sync(&mut self) -> Result<(), BatchError>;
     fn read_state(&mut self) -> Result<BatchState, BatchError>;
     fn read_obs(&mut self) -> Result<Vec<f32>, BatchError>;
+    /// Reads the observations (`obs`, `[N][OBS_DIM]`) and the noise-free
+    /// signals (`sig`, `[N][SIG_DIM]`) of every env in one readback.
+    /// `LengthMismatch { what: "obs" | "sig" }` on a wrong slice length.
+    fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError>;
 }

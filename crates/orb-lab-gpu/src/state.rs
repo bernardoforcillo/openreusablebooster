@@ -17,6 +17,22 @@ pub struct EnvState {
     pub flags: u32,
     pub contact_count: u32,
     pub invalid_cmd_count: u32,
+    /// Episode monitor (`TICK_NONE` = none): first `FLAG_GROUND` tick, start
+    /// of the current still run, latched end reason (0 = running) and its
+    /// tick.
+    pub first_contact_tick: u32,
+    pub still_since_tick: u32,
+    pub end_reason: u32,
+    pub end_tick: u32,
+    /// Touchdown snapshot (`SF_TD`, `SIG_TD_*` order), 0 before the first
+    /// contact.
+    pub touchdown: [f64; 6],
+    /// Propellant flow of the last integrated tick, kg/s.
+    pub mdot_last: f64,
+    /// First tick of the thrust loss (`SU_LOSS_ONSET_TICK`).
+    pub loss_onset_tick: u32,
+    /// The gear lock fails (`SU_GEAR_LOCK_FAILS`).
+    pub gear_lock_fails: bool,
 }
 
 /// State of every env. The GPU backend widens f32 to f64 exactly (a

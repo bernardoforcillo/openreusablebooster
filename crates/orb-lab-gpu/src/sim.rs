@@ -107,4 +107,10 @@ impl BatchSim {
     pub fn read_obs(&mut self) -> Result<Vec<f32>, BatchError> {
         self.inner.read_obs()
     }
+
+    /// The observations (`[N][OBS_DIM]`) and the noise-free signals
+    /// (`[N][SIG_DIM]`) of every env, in one readback.
+    pub fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError> {
+        self.inner.read_outputs(obs, sig)
+    }
 }

@@ -5,7 +5,7 @@ mod common;
 
 use common::open_loop_action;
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
-use orb_lab_gpu::layout::{ACT_DIM, MAX_ENVS};
+use orb_lab_gpu::layout::{ACT_DIM, MAX_ENVS, OBS_DIM, OBS_T, SIG_DIM, SIG_T};
 use orb_lab_gpu::{Backend, BatchError, BatchSim, EnvState};
 
 fn quat(q: [f64; 4]) -> UnitQuaternion<f64> {
@@ -164,5 +164,58 @@ fn step_zero_is_a_noop_on_both_backends() {
             s2.envs.iter().all(|e| e.invalid_cmd_count > 0),
             "{backend:?}: the pending actions were lost"
         );
+    }
+}
+
+fn batch_backends() -> Vec<Backend> {
+    let mut b = vec![Backend::Cpu];
+    if common::gpu().is_some() {
+        b.push(Backend::Gpu);
+    }
+    b
+}
+
+#[test]
+fn read_outputs_matches_read_obs() {
+    let cfg = common::booster();
+    let n = 64u32;
+    for backend in batch_backends() {
+        let mut b = BatchSim::new(&cfg, n, backend).expect("batch");
+        let a: Vec<f32> = (0..n).flat_map(|_| open_loop_action(1.5)).collect();
+        b.set_actions(&a).expect("set_actions");
+        b.step(40).expect("step");
+        let o = b.read_obs().expect("read_obs");
+        let mut obs = vec![f32::NAN; (n * OBS_DIM) as usize];
+        let mut sig = vec![f32::NAN; (n * SIG_DIM) as usize];
+        assert_eq!(sig.len(), n as usize * 24);
+        b.read_outputs(&mut obs, &mut sig).expect("read_outputs");
+        let bits = |o: &[f32]| o.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&o), bits(&obs), "{backend:?}: obs columns");
+        assert!(sig.iter().all(|x| x.is_finite()), "{backend:?}: signals");
+        for i in 0..n as usize {
+            let t = sig[i * SIG_DIM as usize + SIG_T as usize];
+            assert_eq!(t, obs[i * OBS_DIM as usize + OBS_T as usize], "{backend:?}");
+        }
+    }
+}
+
+#[test]
+fn read_outputs_rejects_wrong_lengths() {
+    let cfg = common::booster();
+    let n = 8u32;
+    for backend in batch_backends() {
+        let mut b = BatchSim::new(&cfg, n, backend).expect("batch");
+        let mut obs = vec![0.0; (n * OBS_DIM) as usize];
+        let mut sig = vec![0.0; (n * SIG_DIM) as usize - 1];
+        assert!(matches!(
+            b.read_outputs(&mut obs, &mut sig),
+            Err(BatchError::LengthMismatch { what: "sig", .. })
+        ));
+        let mut obs = vec![0.0; (n * OBS_DIM) as usize + 1];
+        let mut sig = vec![0.0; (n * SIG_DIM) as usize];
+        assert!(matches!(
+            b.read_outputs(&mut obs, &mut sig),
+            Err(BatchError::LengthMismatch { what: "obs", .. })
+        ));
     }
 }

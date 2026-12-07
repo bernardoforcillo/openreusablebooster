@@ -335,7 +335,18 @@ fn gpu_obs_matches_cpu_noise_free() {
     obs_parity(NoiseSigmas::ZERO, "noise-free obs");
 }
 
+/// Every channel with its own non-zero sigma (the default `att_rad` is 0), so
+/// the GPU follows the channel-to-normal mapping that `cpu_backend.rs`
+/// `obs_noise_channels_match_their_sigmas` pins.
 #[test]
 fn gpu_obs_matches_cpu_with_noise() {
-    obs_parity(NoiseSigmas::default(), "noisy obs");
+    let noise = NoiseSigmas {
+        pos_m: 2.0,
+        vel_mps: 0.1,
+        att_rad: 1e-3,
+        gyro_rps: 1e-4,
+        accel_mps2: 0.01,
+        alt_m: 0.5,
+    };
+    obs_parity(noise, "noisy obs");
 }

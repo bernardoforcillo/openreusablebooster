@@ -1,12 +1,15 @@
 //! CPU twin of the observation kernel (`obs.wgsl`): the fixed 32-float
-//! observation block of one env, with Philox measurement noise.
+//! observation block of one env, with Philox measurement noise, and the
+//! 24-float noise-free signal row written next to it.
 
-use crate::cpu::contact::foot_altitudes;
-use crate::cpu::dynamics::{CpuEnv, CpuModel, body_state};
+use crate::cpu::contact::{foot_altitudes, lowest_intact_foot_alt};
+use crate::cpu::dynamics::{CpuEnv, CpuModel, body_state, foot_plane_offset, rel_roll_rate, tilt};
 use crate::layout::{
     OBS_ALT, OBS_CONTACT_COUNT, OBS_DIM, OBS_FLAGS, OBS_FOOT_ALT, OBS_GEAR_POS, OBS_GIMBAL,
     OBS_INVALID, OBS_LEG_LOAD, OBS_OMEGA, OBS_POS, OBS_PROP, OBS_Q, OBS_SPEC_FORCE, OBS_T,
-    OBS_THROTTLE, OBS_TILT, OBS_VEL, PURPOSE_OBS,
+    OBS_THROTTLE, OBS_TILT, OBS_VEL, PURPOSE_OBS, SIG_ALT, SIG_DIM, SIG_END_REASON, SIG_END_T,
+    SIG_FIRST_CONTACT_T, SIG_FOOT_ALT, SIG_FOOT_OFFSET, SIG_MDOT, SIG_POS, SIG_PROP, SIG_RATE,
+    SIG_RATE_T, SIG_T, SIG_TD_VZ, SIG_TILT, SIG_VEL, TICK_NONE,
 };
 use crate::rng::{counter, normals4};
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
@@ -86,4 +89,52 @@ pub fn observe(m: &CpuModel, env: &CpuEnv, env_id: u32, out: &mut [f32]) {
         &[f64::from(env.tick) / f64::from(m.cfg.physics_hz)],
     );
     put(out, OBS_INVALID, &[f64::from(env.invalid_cmd_count)]);
+}
+
+/// `tick / hz`, or −1 for `TICK_NONE`.
+fn tick_time(tick: u32, hz: u32) -> f64 {
+    if tick == TICK_NONE {
+        -1.0
+    } else {
+        f64::from(tick) / f64::from(hz)
+    }
+}
+
+/// Writes the noise-free signal row of `env` into `out`
+/// (`out.len() == SIG_DIM`), following the `SIG_*` layout:
+/// - truth position and Earth-relative velocity; the tilt as `OBS_TILT`;
+///   the norm and the transverse part `hypot(y, z)` of the Earth-relative
+///   body rate; the CG altitude above the sphere;
+/// - the lowest intact foot at the current `gear_pos` (`NO_FOOT_ALT` when
+///   every leg failed) and the horizontal distance of the foot-plane centre;
+/// - propellant, the mass flow of the last tick, the end reason, the end and
+///   first-contact times (−1 for none), the touchdown snapshot and
+///   `tick / hz`.
+///
+/// Everything is computed in f64 and rounded to f32 once.
+pub fn signals(m: &CpuModel, env: &CpuEnv, out: &mut [f32]) {
+    assert_eq!(out.len(), SIG_DIM as usize, "signal row length");
+    let k = &env.kin;
+    let hz = m.cfg.physics_hz;
+    let w = rel_roll_rate(m, env);
+    put(out, SIG_POS, k.pos.as_slice());
+    put(out, SIG_VEL, k.vel.as_slice());
+    put(out, SIG_TILT, &[tilt(m, k)]);
+    put(out, SIG_RATE, &[w.norm()]);
+    put(out, SIG_RATE_T, &[w.y.hypot(w.z)]);
+    put(out, SIG_ALT, &[m.pad.alt_sphere(&k.pos)]);
+    let foot = lowest_intact_foot_alt(&m.contact, &body_state(m, env), k.gear_pos, env.ev.flags);
+    put(out, SIG_FOOT_ALT, &[foot]);
+    put(out, SIG_FOOT_OFFSET, &[foot_plane_offset(m, env)]);
+    put(out, SIG_PROP, &[k.prop_mass]);
+    put(out, SIG_MDOT, &[env.mdot_last]);
+    put(out, SIG_END_REASON, &[f64::from(env.mon.end_reason)]);
+    put(out, SIG_END_T, &[tick_time(env.mon.end_tick, hz)]);
+    put(
+        out,
+        SIG_FIRST_CONTACT_T,
+        &[tick_time(env.mon.first_contact_tick, hz)],
+    );
+    put(out, SIG_TD_VZ, &env.td);
+    put(out, SIG_T, &[f64::from(env.tick) / f64::from(hz)]);
 }

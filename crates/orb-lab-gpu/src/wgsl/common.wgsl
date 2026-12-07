@@ -5,7 +5,7 @@ struct SimUniforms {
     n_envs: u32,
     n_substeps: u32,
     new_actions: u32,
-    pad0: u32,
+    freeze_on_end: u32,
     dt: f32,
     hz: f32,
     pad1: f32,
@@ -27,6 +27,7 @@ struct ProbeUniforms {
 @group(0) @binding(3) var<storage, read_write> pf: array<f32>;
 @group(0) @binding(4) var<storage, read> act: array<u32>;
 @group(0) @binding(5) var<storage, read> tab: array<f32>;
+// Observation and signal rows, `obs[env * OUT_DIM + k]`.
 @group(0) @binding(6) var<storage, read_write> obs: array<f32>;
 @group(0) @binding(7) var<storage, read> rin_u: array<u32>;
 @group(0) @binding(8) var<storage, read> rin_f: array<f32>;

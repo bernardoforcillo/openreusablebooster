@@ -3,9 +3,10 @@
 //
 // - `reset_explicit_kernel`: the host fills the field-major `rin_f` (initial
 //   state and params) and `rin_u` (mask, key, ignition, delay and
-//   thrust-loss onset ticks, gear bit).
+//   thrust-loss onset ticks, gear bit, gear lock failure).
 // - `reset_sample_kernel`: the default event sampler (Decision 16). The host
-//   fills only the mask, the key, `RIN_IGN_TICKS` and `RIN_LOSS_ONSET_TICK`
+//   fills only the mask, the key, `RIN_IGN_TICKS`, `RIN_LOSS_ONSET_TICK` and
+//   `RIN_GEAR_LOCK_FAILS` (all three from the nominal params)
 //   of `rin_u`; the envelope, the randomization and the nominal params come
 //   from the `RS` uniform, and every draw from Philox blocks
 //   `(env, episode, 0, PURPOSE_RESET << 24 | b)` as in `cpu::reset`.
@@ -38,7 +39,8 @@ fn rs_masked(e: u32) -> bool {
     return e < U.n_envs && rin_u[rs_ix(RIN_MASK, e)] != 0u;
 }
 
-// The PF_* rows and the integer timing parameters of env `e`.
+// The PF_* rows, the integer timing parameters and the gear lock failure of
+// env `e`.
 fn rs_write_params(e: u32) {
     for (var k = 0u; k < PF_COUNT; k++) {
         pf[rs_ix(k, e)] = rin_f[rs_ix(RIN_PARAMS + k, e)];
@@ -46,6 +48,7 @@ fn rs_write_params(e: u32) {
     su[rs_ix(SU_IGN_TICKS, e)] = rin_u[rs_ix(RIN_IGN_TICKS, e)];
     su[rs_ix(SU_DELAY_TICKS, e)] = rin_u[rs_ix(RIN_DELAY_TICKS, e)];
     su[rs_ix(SU_LOSS_ONSET_TICK, e)] = rin_u[rs_ix(RIN_LOSS_ONSET_TICK, e)];
+    su[rs_ix(SU_GEAR_LOCK_FAILS, e)] = rin_u[rs_ix(RIN_GEAR_LOCK_FAILS, e)];
 }
 
 // Initial kinematics of one reset.
@@ -61,7 +64,8 @@ struct ResetKin {
 // Decision 12: the given kinematics; tick 0, episode + 1; flags, counts, leg
 // loads, specific force and the compensation residuals cleared; gimbal 0,
 // throttle off; cmd = prev_cmd = SAFE with the gear bit, held from the first
-// tick (since_action = delay_ticks); no probe contact. The params are written
+// tick (since_action = delay_ticks); no probe contact; the episode monitor,
+// the touchdown snapshot and the last mass flow cleared. The params are written
 // by the caller.
 fn rs_apply(e: u32, k: ResetKin, key: vec2<u32>, delay: u32, gear_deploy: bool) {
     for (var c = 0u; c < 3u; c++) {
@@ -103,6 +107,14 @@ fn rs_apply(e: u32, k: ResetKin, key: vec2<u32>, delay: u32, gear_deploy: bool) 
     su[rs_ix(SU_PREV_CMD_BITS, e)] = gear_bit;
     su[rs_ix(SU_SINCE_ACTION, e)] = delay;
     su[rs_ix(SU_PROBE_SINCE, e)] = PROBE_NONE;
+    su[rs_ix(SU_FIRST_CONTACT, e)] = TICK_NONE;
+    su[rs_ix(SU_STILL_SINCE, e)] = TICK_NONE;
+    su[rs_ix(SU_END_REASON, e)] = 0u;
+    su[rs_ix(SU_END_TICK, e)] = TICK_NONE;
+    for (var c = 0u; c < 6u; c++) {
+        sf[rs_ix(SF_TD + c, e)] = 0.0;
+    }
+    sf[rs_ix(SF_MDOT_LAST, e)] = 0.0;
 }
 
 fn rs_key(e: u32) -> vec2<u32> {
@@ -139,7 +151,7 @@ fn reset_explicit_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Masked parameter write, effective at once: the PF_* rows, SU_IGN_TICKS,
-// SU_DELAY_TICKS and SU_LOSS_ONSET_TICK only.
+// SU_DELAY_TICKS, SU_LOSS_ONSET_TICK and SU_GEAR_LOCK_FAILS only.
 @compute @workgroup_size(64)
 fn write_params_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let e = gid.x;
@@ -270,6 +282,7 @@ fn reset_sample_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     su[rs_ix(SU_IGN_TICKS, e)] = rin_u[rs_ix(RIN_IGN_TICKS, e)];
     su[rs_ix(SU_DELAY_TICKS, e)] = delay;
     su[rs_ix(SU_LOSS_ONSET_TICK, e)] = rin_u[rs_ix(RIN_LOSS_ONSET_TICK, e)];
+    su[rs_ix(SU_GEAR_LOCK_FAILS, e)] = rin_u[rs_ix(RIN_GEAR_LOCK_FAILS, e)];
 
     rs_apply(e, k, key, delay, k.gear_pos >= 0.5);
 }

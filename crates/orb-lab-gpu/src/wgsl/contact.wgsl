@@ -95,8 +95,14 @@ fn gear_leg_failed(failed: u32, leg: u32) -> bool {
 // Loads of the locked (`gear_pos == 1`), intact legs; `failed` holds
 // FLAG_LEG_FAILED_0 << k. t_b = sum r_b x (q^-1 F).
 fn gear_contact(b: BodyArgs, gear_pos: f32, failed: u32) -> ContactOut {
+    return gear_contact_locked(b, gear_pos == 1.0, failed);
+}
+
+// `gear_contact` with the lock state given explicitly: a gear at position 1
+// whose lock failed (SU_GEAR_LOCK_FAILS) does not push.
+fn gear_contact_locked(b: BodyArgs, locked: bool, failed: u32) -> ContactOut {
     var out = ContactOut(vec3<f32>(0.0), vec3<f32>(0.0), vec4<f32>(0.0), 0u);
-    if (gear_pos != 1.0) {
+    if (!locked) {
         return out;
     }
     for (var k = 0u; k < 4u; k++) {
@@ -164,6 +170,21 @@ fn contact_events(
     flags: u32,
     probe_since: u32,
 ) -> EventOut {
+    return contact_events_locked(b, gear_pos, !(gear_pos < 1.0), c, tick_next, flags, probe_since);
+}
+
+// `contact_events` with the lock state given explicitly: an unlocked gear
+// (including one at position 1 whose lock failed) with a foot at or below the
+// ground sets FLAG_UNLOCKED_TOUCH | FLAG_STRUCTURAL.
+fn contact_events_locked(
+    b: BodyArgs,
+    gear_pos: f32,
+    locked: bool,
+    c: ContactOut,
+    tick_next: u32,
+    flags: u32,
+    probe_since: u32,
+) -> EventOut {
     var f = flags;
     if (c.n_contact > 0u) {
         f |= FLAG_CONTACT;
@@ -178,7 +199,7 @@ fn contact_events(
             foot_touch = true;
         }
     }
-    if (gear_pos < 1.0 && foot_touch) {
+    if (!locked && foot_touch) {
         f |= FLAG_UNLOCKED_TOUCH | FLAG_STRUCTURAL;
     }
 
