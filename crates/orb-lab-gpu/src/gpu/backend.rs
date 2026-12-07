@@ -1,17 +1,18 @@
 //! GPU batch backend (Tasks 10 and 11): structure-of-arrays storage buffers,
-//! the step kernel, the masked sampled and explicit resets, parameter
-//! writes, the observation kernel and state readback.
+//! the step kernel, the masked sampled and explicit resets, the indexed
+//! reset, parameter writes, the observation kernel, state readback and the
+//! output readback of every env or of selected rows.
 //!
 //! Every state buffer is field-major (`buf[field * N + env]`); the
 //! observation and signal rows are row-major (`obs[env * OUT_DIM + k]`, the
 //! observation in `0..OBS_DIM`, the signals after it). One `step(n)` is
 //! split into dispatches of at most `MAX_SUBSTEPS_PER_DISPATCH` ticks, all in
-//! one submit (Decision 2). `step`, `reset` and `reset_explicit` end with the
-//! observation kernel in the same submit.
+//! one submit (Decision 2). `step`, `reset`, `reset_explicit` and
+//! `reset_indexed` end with the observation kernel in the same submit.
 
 use super::context::GpuContext;
 use super::shader::create_module;
-use crate::backend::BatchBackend;
+use crate::backend::{BatchBackend, check_indexed_ids, check_row_ids};
 use crate::config::{BatchConfig, EnvInit, EnvParams, InitialCondition};
 use crate::cpu::actuators::{delay_ticks, ignition_ticks, loss_onset_tick};
 use crate::error::BatchError;
@@ -21,10 +22,10 @@ use crate::layout::{
     PF_COUNT, PF_DRY_CG_X, PF_DRY_MASS, PF_GIMBAL_TAU, PF_INERTIA_SCALE, PF_ISP_VAC,
     PF_LOSS_FACTOR, PF_LOSS_ONSET, PF_SIGMA_ACCEL, PF_SIGMA_ALT, PF_SIGMA_ATT, PF_SIGMA_GYRO,
     PF_SIGMA_POS, PF_SIGMA_VEL, PF_THROTTLE_TAU, PF_THRUST_VAC, PF_WIND, RIN_DELAY_TICKS,
-    RIN_F_COUNT, RIN_GEAR_DEPLOY, RIN_GEAR_LOCK_FAILS, RIN_GEAR_POS, RIN_IGN_TICKS, RIN_KEY0,
-    RIN_KEY1, RIN_LOSS_ONSET_TICK, RIN_MASK, RIN_OMEGA, RIN_PARAMS, RIN_POS, RIN_PROP, RIN_Q,
-    RIN_U_COUNT, RIN_VEL, SF_COUNT, SF_GEAR_POS, SF_GIMBAL, SF_LEG_LOAD, SF_MDOT_LAST, SF_OMEGA,
-    SF_POS, SF_POS_LO, SF_PROP, SF_PROP_LO, SF_Q, SF_SPEC_FORCE, SF_TD, SF_THR_LEVEL,
+    RIN_ENV_ID, RIN_F_COUNT, RIN_GEAR_DEPLOY, RIN_GEAR_LOCK_FAILS, RIN_GEAR_POS, RIN_IGN_TICKS,
+    RIN_KEY0, RIN_KEY1, RIN_LOSS_ONSET_TICK, RIN_MASK, RIN_OMEGA, RIN_PARAMS, RIN_POS, RIN_PROP,
+    RIN_Q, RIN_U_COUNT, RIN_VEL, SF_COUNT, SF_GEAR_POS, SF_GIMBAL, SF_LEG_LOAD, SF_MDOT_LAST,
+    SF_OMEGA, SF_POS, SF_POS_LO, SF_PROP, SF_PROP_LO, SF_Q, SF_SPEC_FORCE, SF_TD, SF_THR_LEVEL,
     SF_THR_LEVEL_LO, SF_VEL, SF_VEL_LO, SIG_DIM, SU_CONTACT_COUNT, SU_COUNT, SU_END_REASON,
     SU_END_TICK, SU_EPISODE, SU_FIRST_CONTACT, SU_FLAGS, SU_GEAR_LOCK_FAILS, SU_INVALID,
     SU_LOSS_ONSET_TICK, SU_STILL_SINCE, SU_TICK, WORKGROUP_SIZE,
@@ -45,7 +46,8 @@ struct SimUniforms {
     freeze_on_end: u32,
     dt: f32,
     hz: f32,
-    pad1: f32,
+    /// Compact rows of an indexed reset (0 otherwise).
+    n_rows: u32,
     pad2: f32,
 }
 
@@ -228,6 +230,55 @@ impl ResetInput {
         );
         self.put_u(RIN_GEAR_LOCK_FAILS, env, u32::from(p.gear_lock_fails));
     }
+
+    /// Row `row` of an explicit reset to `init` (validated first): the
+    /// initial state from `pad`, the gear position snapped by the gear
+    /// actuator of `cfg`, the params, the mask bit, the key and the gear bit.
+    fn put_init(
+        &mut self,
+        row: usize,
+        init: &EnvInit,
+        pad: &PadFrame,
+        cfg: &BatchConfig,
+    ) -> Result<(), BatchError> {
+        init.ic.validate()?;
+        init.params.validate()?;
+        let g = &cfg.vehicle.landing_gear;
+        let k = pad.initial_state(&init.ic);
+        let gear_pos = GearActuator::new(g.deploy_s, g.stow_s, init.ic.gear_pos)
+            .state()
+            .pos;
+        let q = k.q_eb.into_inner();
+        for c in 0..3 {
+            self.put_f(RIN_POS + c, row, k.pos[c as usize]);
+            self.put_f(RIN_VEL + c, row, k.vel[c as usize]);
+            self.put_f(RIN_OMEGA + c, row, k.omega_b[c as usize]);
+        }
+        for (c, v) in [q.w, q.i, q.j, q.k].into_iter().enumerate() {
+            self.put_f(RIN_Q + c as u32, row, v);
+        }
+        self.put_f(RIN_PROP, row, k.prop_mass);
+        self.put_f(RIN_GEAR_POS, row, gear_pos);
+        self.put_params(row, &init.params, cfg.physics_hz);
+        let key = key_from_seed(init.seed);
+        self.put_u(RIN_MASK, row, 1);
+        self.put_u(RIN_KEY0, row, key[0]);
+        self.put_u(RIN_KEY1, row, key[1]);
+        self.put_u(RIN_GEAR_DEPLOY, row, u32::from(gear_pos >= 0.5));
+        Ok(())
+    }
+}
+
+/// Copies one output row (`OUT_DIM` little-endian f32 words) into its
+/// observation and signal slices.
+fn split_row(row: &[[u8; 4]], obs: &mut [f32], sig: &mut [f32]) {
+    let (od, value) = (OBS_DIM as usize, |c: &[u8; 4]| f32::from_le_bytes(*c));
+    for (x, c) in obs.iter_mut().zip(&row[..od]) {
+        *x = value(c);
+    }
+    for (x, c) in sig.iter_mut().zip(&row[od..]) {
+        *x = value(c);
+    }
 }
 
 fn check_len(what: &'static str, expected: usize, got: usize) -> Result<(), BatchError> {
@@ -284,6 +335,8 @@ pub struct GpuBackend {
     params_pipeline: wgpu::ComputePipeline,
     obs_pipeline: wgpu::ComputePipeline,
     obs_masked_pipeline: wgpu::ComputePipeline,
+    reset_indexed_pipeline: wgpu::ComputePipeline,
+    obs_indexed_pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     actions_pending: bool,
 }
@@ -466,6 +519,8 @@ impl GpuBackend {
         let params_pipeline = pipeline("write_params_kernel")?;
         let obs_pipeline = pipeline("obs_kernel")?;
         let obs_masked_pipeline = pipeline("obs_masked_kernel")?;
+        let reset_indexed_pipeline = pipeline("reset_indexed_kernel")?;
+        let obs_indexed_pipeline = pipeline("obs_indexed_kernel")?;
         if let Some(e) = ctx.take_error() {
             return Err(BatchError::Device(e));
         }
@@ -494,10 +549,12 @@ impl GpuBackend {
             params_pipeline,
             obs_pipeline,
             obs_masked_pipeline,
+            reset_indexed_pipeline,
+            obs_indexed_pipeline,
             bind_group,
             actions_pending: false,
         };
-        b.write_uniforms(&[(0, 0); UNIFORM_SLOTS as usize]);
+        b.write_uniforms(&[(0, 0); UNIFORM_SLOTS as usize], 0);
         let seeds: Vec<u64> = (0..n_envs)
             .map(|i| cfg.seed.wrapping_add(u64::from(i)))
             .collect();
@@ -519,8 +576,9 @@ impl GpuBackend {
         &self.ctx
     }
 
-    /// Writes the uniform slots, `(n_substeps, new_actions)` each.
-    fn write_uniforms(&self, slots: &[(u32, u32); UNIFORM_SLOTS as usize]) {
+    /// Writes the uniform slots, `(n_substeps, new_actions)` each, with
+    /// `n_rows` compact rows (indexed reset only).
+    fn write_uniforms(&self, slots: &[(u32, u32); UNIFORM_SLOTS as usize], n_rows: u32) {
         let stride = self.uniform_stride as usize;
         let mut bytes = vec![0u8; stride * slots.len()];
         let hz = self.cfg.physics_hz;
@@ -532,7 +590,7 @@ impl GpuBackend {
                 freeze_on_end: u32::from(self.cfg.freeze_on_end),
                 dt: (1.0 / f64::from(hz)) as f32,
                 hz: hz as f32,
-                pad1: 0.0,
+                n_rows,
                 pad2: 0.0,
             };
             let b = bytemuck::bytes_of(&u);
@@ -552,6 +610,17 @@ impl GpuBackend {
         pipelines: &[&wgpu::ComputePipeline],
         label: &str,
     ) -> Result<(), BatchError> {
+        self.dispatch_groups(pipelines, self.groups(), label)
+    }
+
+    /// Dispatches each of `pipelines` once with `groups` workgroups, in
+    /// order, with uniform slot 0, in one compute pass and one submit.
+    fn dispatch_groups(
+        &self,
+        pipelines: &[&wgpu::ComputePipeline],
+        groups: u32,
+        label: &str,
+    ) -> Result<(), BatchError> {
         let mut enc = self
             .ctx
             .device
@@ -564,7 +633,7 @@ impl GpuBackend {
             pass.set_bind_group(0, &self.bind_group, &[0]);
             for p in pipelines {
                 pass.set_pipeline(p);
-                pass.dispatch_workgroups(self.groups(), 1, 1);
+                pass.dispatch_workgroups(groups, 1, 1);
             }
         }
         self.ctx.queue.submit([enc.finish()]);
@@ -629,41 +698,42 @@ impl GpuBackend {
         let n = self.n as usize;
         check_len("mask", n, mask.len())?;
         check_len("inits", n, inits.len())?;
-        let hz = self.cfg.physics_hz;
-        let g = &self.cfg.vehicle.landing_gear;
         let mut r = ResetInput::new(n);
         for (i, (&m, init)) in mask.iter().zip(inits).enumerate() {
-            if m == 0 {
-                continue;
+            if m != 0 {
+                r.put_init(i, init, &self.pad, &self.cfg)?;
             }
-            init.ic.validate()?;
-            init.params.validate()?;
-            let k = self.pad.initial_state(&init.ic);
-            let gear_pos = GearActuator::new(g.deploy_s, g.stow_s, init.ic.gear_pos)
-                .state()
-                .pos;
-            let q = k.q_eb.into_inner();
-            for c in 0..3 {
-                r.put_f(RIN_POS + c, i, k.pos[c as usize]);
-                r.put_f(RIN_VEL + c, i, k.vel[c as usize]);
-                r.put_f(RIN_OMEGA + c, i, k.omega_b[c as usize]);
-            }
-            for (c, v) in [q.w, q.i, q.j, q.k].into_iter().enumerate() {
-                r.put_f(RIN_Q + c as u32, i, v);
-            }
-            r.put_f(RIN_PROP, i, k.prop_mass);
-            r.put_f(RIN_GEAR_POS, i, gear_pos);
-            r.put_params(i, &init.params, hz);
-            let key = key_from_seed(init.seed);
-            r.put_u(RIN_MASK, i, 1);
-            r.put_u(RIN_KEY0, i, key[0]);
-            r.put_u(RIN_KEY1, i, key[1]);
-            r.put_u(RIN_GEAR_DEPLOY, i, u32::from(gear_pos >= 0.5));
         }
         self.upload_reset_input(&r);
         self.dispatch_once(
             &[&self.reset_pipeline, &self.obs_masked_pipeline],
             "reset_explicit_kernel",
+        )
+    }
+
+    /// `reset_explicit` for the envs of `ids` only (strictly increasing,
+    /// each `< N`): uploads `ids.len()` compact rows, field-major with
+    /// stride `n_rows` (`RIN_ENV_ID` names each row's env), and dispatches
+    /// `reset_indexed_kernel` and `obs_indexed_kernel` over the rows, in one
+    /// submit. Every init is validated before anything is uploaded.
+    pub fn reset_indexed(&mut self, ids: &[u32], inits: &[EnvInit]) -> Result<(), BatchError> {
+        check_indexed_ids(ids, self.n)?;
+        check_len("inits", ids.len(), inits.len())?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut r = ResetInput::new(ids.len());
+        for (row, (&id, init)) in ids.iter().zip(inits).enumerate() {
+            r.put_init(row, init, &self.pad, &self.cfg)?;
+            r.put_u(RIN_ENV_ID, row, id);
+        }
+        let n_rows = ids.len() as u32;
+        self.write_uniforms(&[(0, 0); UNIFORM_SLOTS as usize], n_rows);
+        self.upload_reset_input(&r);
+        self.dispatch_groups(
+            &[&self.reset_indexed_pipeline, &self.obs_indexed_pipeline],
+            n_rows.div_ceil(WORKGROUP_SIZE),
+            "reset_indexed_kernel",
         )
     }
 
@@ -711,11 +781,14 @@ impl GpuBackend {
         let chunks = n_substeps.div_ceil(max);
         let first = n_substeps.min(max);
         let last = n_substeps - max * (chunks - 1);
-        self.write_uniforms(&[
-            (first, u32::from(self.actions_pending)),
-            (max, 0),
-            (last, 0),
-        ]);
+        self.write_uniforms(
+            &[
+                (first, u32::from(self.actions_pending)),
+                (max, 0),
+                (last, 0),
+            ],
+            0,
+        );
         let stride = self.uniform_stride as u32;
         let mut enc = self
             .ctx
@@ -817,16 +890,32 @@ impl GpuBackend {
     /// little-endian f32 words, row-major `[N][OUT_DIM]`, to `f`.
     fn with_output_rows(&self, f: impl FnOnce(&[[u8; 4]])) -> Result<(), BatchError> {
         let bytes = self.staging.size();
+        self.with_staged(
+            |enc| enc.copy_buffer_to_buffer(&self.obs, 0, &self.staging, 0, bytes),
+            bytes,
+            f,
+        )
+    }
+
+    /// Records `copy` (copies into the staging buffer) and submits it, maps
+    /// the first `bytes` bytes of the staging buffer and hands their
+    /// little-endian f32 words to `f`.
+    fn with_staged(
+        &self,
+        copy: impl FnOnce(&mut wgpu::CommandEncoder),
+        bytes: u64,
+        f: impl FnOnce(&[[u8; 4]]),
+    ) -> Result<(), BatchError> {
         let mut enc = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("outputs readback"),
             });
-        enc.copy_buffer_to_buffer(&self.obs, 0, &self.staging, 0, bytes);
+        copy(&mut enc);
         self.ctx.queue.submit([enc.finish()]);
 
-        let slice = self.staging.slice(..);
+        let slice = self.staging.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -869,20 +958,65 @@ impl GpuBackend {
         check_len("obs", n * od, obs.len())?;
         check_len("sig", n * sd, sig.len())?;
         self.with_output_rows(|words| {
-            let value = |c: &[u8; 4]| f32::from_le_bytes(*c);
             for ((row, o), s) in words
                 .chunks(out)
                 .zip(obs.chunks_mut(od))
                 .zip(sig.chunks_mut(sd))
             {
-                for (x, c) in o.iter_mut().zip(&row[..od]) {
-                    *x = value(c);
-                }
-                for (x, c) in s.iter_mut().zip(&row[od..]) {
-                    *x = value(c);
-                }
+                split_row(row, o, s);
             }
         })
+    }
+
+    /// Reads the output rows of the envs in `ids`, in that order. With
+    /// `8·ids.len() <= N` every row is copied on its own into the staging
+    /// buffer (one `copy_buffer_to_buffer` per row, packed in `ids` order);
+    /// otherwise the whole output buffer is copied once and the rows are
+    /// picked on the host.
+    pub fn read_rows(
+        &mut self,
+        ids: &[u32],
+        obs: &mut [f32],
+        sig: &mut [f32],
+    ) -> Result<(), BatchError> {
+        let (od, sd, out) = (OBS_DIM as usize, SIG_DIM as usize, OUT_DIM as usize);
+        check_len("obs", ids.len() * od, obs.len())?;
+        check_len("sig", ids.len() * sd, sig.len())?;
+        check_row_ids(ids, self.n)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut rows = |words: &[[u8; 4]], at: &dyn Fn(usize, u32) -> usize| {
+            for (r, ((&id, o), s)) in ids
+                .iter()
+                .zip(obs.chunks_mut(od))
+                .zip(sig.chunks_mut(sd))
+                .enumerate()
+            {
+                let k = at(r, id);
+                split_row(&words[k * out..(k + 1) * out], o, s);
+            }
+        };
+        if 8 * ids.len() <= self.n as usize {
+            let row_bytes = 4 * u64::from(OUT_DIM);
+            self.with_staged(
+                |enc| {
+                    for (r, &id) in ids.iter().enumerate() {
+                        enc.copy_buffer_to_buffer(
+                            &self.obs,
+                            u64::from(id) * row_bytes,
+                            &self.staging,
+                            r as u64 * row_bytes,
+                            row_bytes,
+                        );
+                    }
+                },
+                ids.len() as u64 * row_bytes,
+                |words| rows(words, &|r, _| r),
+            )
+        } else {
+            self.with_output_rows(|words| rows(words, &|_, id| id as usize))
+        }
     }
 }
 
@@ -933,5 +1067,18 @@ impl BatchBackend for GpuBackend {
 
     fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError> {
         GpuBackend::read_outputs(self, obs, sig)
+    }
+
+    fn reset_indexed(&mut self, ids: &[u32], inits: &[EnvInit]) -> Result<(), BatchError> {
+        GpuBackend::reset_indexed(self, ids, inits)
+    }
+
+    fn read_rows(
+        &mut self,
+        ids: &[u32],
+        obs: &mut [f32],
+        sig: &mut [f32],
+    ) -> Result<(), BatchError> {
+        GpuBackend::read_rows(self, ids, obs, sig)
     }
 }

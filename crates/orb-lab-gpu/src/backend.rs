@@ -24,4 +24,49 @@ pub trait BatchBackend {
     /// signals (`sig`, `[N][SIG_DIM]`) of every env in one readback.
     /// `LengthMismatch { what: "obs" | "sig" }` on a wrong slice length.
     fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError>;
+    /// Starts a new episode of each env in `ids` from the matching entry of
+    /// `inits`, with the semantics of `reset_explicit` for those envs
+    /// (`episode_id + 1`, every `EnvParams` field written, the episode
+    /// monitor cleared, observations and signals recomputed).
+    ///
+    /// `ids` must be strictly increasing and below `n_envs`, otherwise
+    /// `InvalidConfig("reset_indexed: ids must be strictly increasing and <
+    /// n_envs")`; `LengthMismatch { what: "inits" }` when
+    /// `inits.len() != ids.len()`. Every init is validated first, so an
+    /// error changes nothing. Empty `ids` is a no-op.
+    fn reset_indexed(&mut self, ids: &[u32], inits: &[EnvInit]) -> Result<(), BatchError>;
+    /// Reads the observation and signal rows of the envs in `ids`, in the
+    /// order of `ids` (`obs`: `[ids.len()][OBS_DIM]`, `sig`:
+    /// `[ids.len()][SIG_DIM]`). `LengthMismatch { what: "obs" | "sig" }` on a
+    /// wrong slice length; `InvalidConfig` for an id `>= n_envs`. Ids may
+    /// repeat and come in any order.
+    fn read_rows(
+        &mut self,
+        ids: &[u32],
+        obs: &mut [f32],
+        sig: &mut [f32],
+    ) -> Result<(), BatchError>;
+}
+
+/// The error of `reset_indexed` for ids that are not strictly increasing or
+/// not below `n_envs`.
+pub(crate) fn check_indexed_ids(ids: &[u32], n_envs: u32) -> Result<(), BatchError> {
+    let increasing = ids.windows(2).all(|w| w[0] < w[1]);
+    if increasing && ids.last().is_none_or(|&id| id < n_envs) {
+        Ok(())
+    } else {
+        Err(BatchError::InvalidConfig(
+            "reset_indexed: ids must be strictly increasing and < n_envs".into(),
+        ))
+    }
+}
+
+/// The error of `read_rows` for an id not below `n_envs`.
+pub(crate) fn check_row_ids(ids: &[u32], n_envs: u32) -> Result<(), BatchError> {
+    match ids.iter().find(|&&id| id >= n_envs) {
+        None => Ok(()),
+        Some(id) => Err(BatchError::InvalidConfig(format!(
+            "read_rows: id {id} must be < n_envs ({n_envs})"
+        ))),
+    }
 }

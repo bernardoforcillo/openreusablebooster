@@ -1,8 +1,9 @@
 //! Throughput benchmark of the ORB Lab batch simulator (env-steps per second).
 
 use clap::{Parser, ValueEnum};
+use orb_lab_gpu::cpu::actuators::mass_props;
 use orb_lab_gpu::layout::ACT_DIM;
-use orb_lab_gpu::{Backend, BatchConfig, BatchError, BatchSim};
+use orb_lab_gpu::{Backend, BatchConfig, BatchError, BatchSim, EnvInit, InitialCondition};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -11,6 +12,25 @@ enum BackendArg {
     Gpu,
     Cpu,
     Auto,
+}
+
+/// What every env flies during the measurement.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Scenario {
+    /// The default sampled reset (free flight at 3-6 km) with a 0.7 burn.
+    Free,
+    /// Gear locked, feet 0.3 m above the ground, sinking at 1 m/s, engine
+    /// off and gear down: every tick runs the contact sub-steps.
+    Contact,
+}
+
+impl Scenario {
+    fn name(self) -> &'static str {
+        match self {
+            Scenario::Free => "free",
+            Scenario::Contact => "contact",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -42,6 +62,9 @@ struct Args {
     /// What is read back to the host after every policy step.
     #[arg(long, value_enum, default_value = "obs")]
     readback: Readback,
+    /// The flight phase measured.
+    #[arg(long, value_enum, default_value = "free")]
+    scenario: Scenario,
 }
 
 fn actions(n: u32) -> Vec<f32> {
@@ -51,6 +74,55 @@ fn actions(n: u32) -> Vec<f32> {
         a.extend_from_slice(&[1.0, 0.7, pitch, 0.0, 0.0]);
     }
     a
+}
+
+/// Engine off, gear down, for every env.
+fn gear_down_actions(n: u32) -> Vec<f32> {
+    (0..n).flat_map(|_| [0.0, 0.0, 0.0, 0.0, 1.0]).collect()
+}
+
+/// Propellant of the contact scenario, kg.
+const CONTACT_PROP_KG: f64 = 1500.0;
+
+/// The contact-scenario init of env `i`: gear locked, the feet 0.3 m above
+/// the ground (`alt_m = cg_x + foot_below_nozzle + 0.3`), sinking at 1 m/s,
+/// tilted `2·(i % 5)/4` deg towards the East, nominal params.
+fn contact_init(config: &BatchConfig, i: u32) -> EnvInit {
+    let params = config.nominal.clone();
+    let cg_x = mass_props(&config.vehicle, &params, CONTACT_PROP_KG).cg_x;
+    let below = config.vehicle.landing_gear.foot_below_nozzle_m;
+    EnvInit {
+        ic: InitialCondition {
+            alt_m: cg_x + below + 0.3,
+            offset_en_m: [0.0, 0.0],
+            vel_enu_mps: [0.0, 0.0, -1.0],
+            tilt_deg: 2.0 * f64::from(i % 5) / 4.0,
+            tilt_azimuth_deg: 90.0,
+            omega_b: [0.0; 3],
+            prop_mass_kg: CONTACT_PROP_KG,
+            gear_pos: 1.0,
+        },
+        params,
+        seed: config.seed.wrapping_add(u64::from(i)),
+    }
+}
+
+/// A batch of `n` envs on `backend` set up for `scenario`, with its actions.
+fn setup(
+    config: &BatchConfig,
+    n: u32,
+    backend: Backend,
+    scenario: Scenario,
+) -> Result<(BatchSim, Vec<f32>), BatchError> {
+    let mut sim = BatchSim::new(config, n, backend)?;
+    match scenario {
+        Scenario::Free => Ok((sim, actions(n))),
+        Scenario::Contact => {
+            let inits: Vec<EnvInit> = (0..n).map(|i| contact_init(config, i)).collect();
+            sim.reset_explicit(&vec![1; n as usize], &inits)?;
+            Ok((sim, gear_down_actions(n)))
+        }
+    }
 }
 
 /// One RL-style policy step: upload the actions, advance, then read back.
@@ -83,18 +155,17 @@ fn run(args: &Args) -> Result<(), BatchError> {
     };
     let mut header_done = false;
     for &n in &args.n {
-        let mut sim = BatchSim::new(&config, n, backend)?;
+        let (mut sim, acts) = setup(&config, n, backend, args.scenario)?;
         if !header_done {
             match sim.adapter_name() {
                 Some(name) => println!("adapter: {name}"),
                 None => println!("adapter: cpu ({} threads)", rayon::current_num_threads()),
             }
             println!(
-                "backend,n_envs,substeps,policy_steps,seconds,env_steps_per_s,physics_steps_per_s"
+                "backend,n_envs,substeps,policy_steps,seconds,env_steps_per_s,physics_steps_per_s,scenario"
             );
             header_done = true;
         }
-        let acts = actions(n);
         for _ in 0..args.warmup {
             policy_step(&mut sim, &acts, args.substeps, args.readback)?;
         }
@@ -107,14 +178,15 @@ fn run(args: &Args) -> Result<(), BatchError> {
         let seconds = t0.elapsed().as_secs_f64();
         let env_rate = f64::from(n) * f64::from(args.steps) / seconds;
         println!(
-            "{},{},{},{},{:.6},{:.1},{:.1}",
+            "{},{},{},{},{:.6},{:.1},{:.1},{}",
             sim.backend_name(),
             n,
             args.substeps,
             args.steps,
             seconds,
             env_rate,
-            env_rate * f64::from(args.substeps)
+            env_rate * f64::from(args.substeps),
+            args.scenario.name()
         );
     }
     Ok(())
@@ -138,6 +210,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orb_lab_gpu::layout::{OBS_DIM, SIG_DIM, SIG_FOOT_ALT, TICK_NONE};
 
     fn sim(n: u32) -> BatchSim {
         let config = BatchConfig::booster_default().unwrap();
@@ -164,5 +237,37 @@ mod tests {
         let o1 = s1.read_obs().unwrap();
         assert_eq!(o1, s2.read_obs().unwrap());
         assert_ne!(o1, s3.read_obs().unwrap());
+    }
+
+    /// The contact scenario starts every env gear-locked with its feet
+    /// 0.3 m above the ground, and its batch reaches ground contact.
+    #[test]
+    fn contact_scenario_touches_down() {
+        let config = BatchConfig::booster_default().unwrap();
+        let n = 10;
+        let (mut s, a) = setup(&config, n, Backend::Cpu, Scenario::Contact).unwrap();
+        let (od, sd) = (OBS_DIM as usize, SIG_DIM as usize);
+        let mut obs = vec![0.0; n as usize * od];
+        let mut sig = vec![0.0; n as usize * sd];
+        s.read_outputs(&mut obs, &mut sig).unwrap();
+        let st = s.read_state().unwrap();
+        for i in 0..n as usize {
+            assert_eq!(st.envs[i].gear_pos, 1.0);
+            // The lowest foot: 0.3 m upright, a little lower when tilted.
+            let foot = f64::from(sig[i * sd + SIG_FOOT_ALT as usize]);
+            if i % 5 == 0 {
+                assert!((foot - 0.3).abs() < 1e-3, "env {i}: foot {foot}");
+            } else {
+                assert!(foot > 0.0 && foot < 0.3, "env {i}: foot {foot}");
+            }
+        }
+        for _ in 0..50 {
+            policy_step(&mut s, &a, 20, Readback::None).unwrap();
+        }
+        let st = s.read_state().unwrap();
+        assert!(
+            st.envs.iter().all(|e| e.first_contact_tick != TICK_NONE),
+            "every env touches down within 1 s"
+        );
     }
 }

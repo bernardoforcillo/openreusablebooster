@@ -58,6 +58,19 @@ const FILES: [(&str, &str); 10] = [
     ("obs", include_str!("../wgsl/obs.wgsl")),
 ];
 
+/// The compute entry points `GpuBackend` builds a pipeline for. The indexed
+/// pair runs over the `SimUniforms.n_rows` compact rows of an indexed reset.
+pub const ENTRY_POINTS: [&str; 8] = [
+    "step_kernel",
+    "reset_explicit_kernel",
+    "reset_sample_kernel",
+    "write_params_kernel",
+    "obs_kernel",
+    "obs_masked_kernel",
+    "reset_indexed_kernel",
+    "obs_indexed_kernel",
+];
+
 /// The complete WGSL source for the table layout `t`.
 pub fn module_source(t: &TableLayout) -> String {
     let mut s = layout::wgsl_prelude();
@@ -99,5 +112,25 @@ mod tests {
         assert!(s.contains("const END_SETTLED: u32 = 2u;"), "{s}");
         assert!(s.contains("const END_SETTLE_TIMEOUT: u32 = 6u;"), "{s}");
         assert_eq!(s.lines().count(), 10);
+    }
+
+    #[test]
+    fn every_entry_point_is_a_compute_fn() {
+        let cfg = crate::BatchConfig::booster_default().expect("booster");
+        let (_, t) = crate::tables::pack_tables(&cfg).expect("tables");
+        let src = module_source(&t);
+        let compute: Vec<&str> = src
+            .split("@compute @workgroup_size(64)")
+            .skip(1)
+            .filter_map(|rest| rest.trim_start().strip_prefix("fn "))
+            .filter_map(|rest| rest.split('(').next())
+            .collect();
+        for name in ENTRY_POINTS {
+            assert_eq!(
+                compute.iter().filter(|&&c| c == name).count(),
+                1,
+                "{name}: {compute:?}"
+            );
+        }
     }
 }

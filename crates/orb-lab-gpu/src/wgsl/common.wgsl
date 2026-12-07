@@ -8,7 +8,9 @@ struct SimUniforms {
     freeze_on_end: u32,
     dt: f32,
     hz: f32,
-    pad1: f32,
+    // Compact rows of an indexed reset (`reset_indexed_kernel`,
+    // `obs_indexed_kernel`); unused by the other kernels.
+    n_rows: u32,
     pad2: f32,
 }
 
