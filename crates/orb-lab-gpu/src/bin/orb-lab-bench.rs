@@ -53,7 +53,14 @@ fn actions(n: u32) -> Vec<f32> {
     a
 }
 
-fn policy_step(sim: &mut BatchSim, substeps: u32, rb: Readback) -> Result<(), BatchError> {
+/// One RL-style policy step: upload the actions, advance, then read back.
+fn policy_step(
+    sim: &mut BatchSim,
+    acts: &[f32],
+    substeps: u32,
+    rb: Readback,
+) -> Result<(), BatchError> {
+    sim.set_actions(acts)?;
     sim.step(substeps)?;
     match rb {
         Readback::Obs => {
@@ -87,14 +94,14 @@ fn run(args: &Args) -> Result<(), BatchError> {
             );
             header_done = true;
         }
-        sim.set_actions(&actions(n))?;
+        let acts = actions(n);
         for _ in 0..args.warmup {
-            policy_step(&mut sim, args.substeps, args.readback)?;
+            policy_step(&mut sim, &acts, args.substeps, args.readback)?;
         }
         sim.sync()?;
         let t0 = Instant::now();
         for _ in 0..args.steps {
-            policy_step(&mut sim, args.substeps, args.readback)?;
+            policy_step(&mut sim, &acts, args.substeps, args.readback)?;
         }
         sim.sync()?;
         let seconds = t0.elapsed().as_secs_f64();
@@ -125,5 +132,37 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sim(n: u32) -> BatchSim {
+        let config = BatchConfig::booster_default().unwrap();
+        BatchSim::new(&config, n, Backend::Cpu).unwrap()
+    }
+
+    /// Every policy step must apply the actions it is given (set_actions inside the timed step).
+    #[test]
+    fn policy_step_sets_actions_every_step() {
+        let n = 4;
+        let a = actions(n);
+        let b: Vec<f32> = a.iter().map(|_| 0.0).collect();
+        let mut s1 = sim(n);
+        policy_step(&mut s1, &a, 20, Readback::None).unwrap();
+        policy_step(&mut s1, &b, 20, Readback::None).unwrap();
+        let mut s2 = sim(n);
+        s2.set_actions(&a).unwrap();
+        s2.step(20).unwrap();
+        s2.set_actions(&b).unwrap();
+        s2.step(20).unwrap();
+        let mut s3 = sim(n);
+        policy_step(&mut s3, &a, 20, Readback::None).unwrap();
+        policy_step(&mut s3, &a, 20, Readback::None).unwrap();
+        let o1 = s1.read_obs().unwrap();
+        assert_eq!(o1, s2.read_obs().unwrap());
+        assert_ne!(o1, s3.read_obs().unwrap());
     }
 }

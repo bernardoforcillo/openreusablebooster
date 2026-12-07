@@ -139,18 +139,18 @@ cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend gpu
 cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend cpu --n 1024,4096 --steps 20
 ```
 
-Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 20 physics ticks per policy step, 200 steps, free flight (no contact sub-steps):
+Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 20 physics ticks per policy step, 200 steps, actions uploaded (`set_actions`) in every policy step, free flight (no contact sub-steps):
 
 | Backend | Readback | N | env-steps/s | physics steps/s |
 |---|---|---|---|---|
-| gpu | obs | 1024 | 3.15 M | 63 M |
-| gpu | obs | 4096 | 7.27 M | 145 M |
-| gpu | obs | 16384 | 4.78 M | 96 M |
-| gpu | obs | 65536 | 6.96 M | 139 M |
-| gpu | none | 65536 | 19.9 M | 399 M |
-| gpu | state | 65536 | 2.94 M | 59 M |
-| cpu | obs | 1024 | 0.23 M | 4.5 M |
-| cpu | obs | 4096 | 0.25 M | 5.1 M |
+| gpu | obs | 1024 | 2.09 M | 42 M |
+| gpu | obs | 4096 | 5.09 M | 102 M |
+| gpu | obs | 16384 | 5.47 M | 109 M |
+| gpu | obs | 65536 | 6.28 M | 126 M |
+| gpu | none | 65536 | 19.6 M | 392 M |
+| gpu | state | 65536 | 3.04 M | 61 M |
+| cpu | obs | 1024 | 0.22 M | 4.4 M |
+| cpu | obs | 4096 | 0.24 M | 4.8 M |
 
 ## 3D viewer
 
