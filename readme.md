@@ -2,7 +2,7 @@
 
 **ORB is a source-available Rust platform for developing the flight software of reusable rocket boosters.** It pairs a deterministic 6-DOF flight simulator with a flight-software (GNC) stack, so landing algorithms can be written, stressed and validated on a virtual booster before they ever touch hardware.
 
-> **Status: milestone M1 passed.** The 6-DOF simulator, the flight software (EKF navigation, landing-burn guidance, gimbal attitude control, a mode state machine, and fault detection with safe abort), sensor and thrust fault injection, the Monte Carlo campaign and the 3D viewer are in place. The M1 campaign meets all its targets (see [M1 results](#m1-results)). See the [roadmap](#roadmap) for what comes next.
+> **Status: milestone M1 passed, with contact physics.** The 6-DOF simulator, the flight software (EKF navigation, landing-burn guidance, gimbal attitude control, a mode state machine, landing-gear deployment, and fault detection with safe abort), sensor and thrust fault injection, ground contact on spring-damper landing legs, the Monte Carlo campaign and the 3D viewer are in place. A landing is judged on the booster standing on its legs after the contact phase, and the M1 campaign meets all its targets (see [M1 results](#m1-results)). Next is ORB Lab, GPU-parallel simulation for reinforcement learning (see the [roadmap](#roadmap)).
 
 ## Why
 
@@ -26,9 +26,11 @@ The hard part of a reusable booster is not the rocket. It is the software that b
 | Propulsion | Throttleable engine with back-pressure losses, minimum throttle, ignition delay and first-order throttle lag; gimbal with angle and rate limits and first-order lag |
 | Aerodynamics | Mach × angle-of-attack coefficient tables (0–180°, including engine-first descent, which is passively stable) |
 | Sensors | IMU (noise, turn-on bias, random-walk bias drift), GNSS, radar altimeter (range-limited); configurable rate and delivery latency, each with its own seeded RNG stream |
-| Loop | Multi-rate scheduler on integer ticks (physics 1 kHz, flight software 100 Hz), zero-order-hold commands, guards against invalid commands; ground contact is interpolated and detected when the nozzle exit plane (the vehicle base), not the CG, reaches the ground, including at tilt |
+| Landing gear | Four deployable and stowable legs with deploy and stow times, a gear position and lock report to the flight software, and extra drag and centre-of-pressure shift while deployed |
+| Ground contact | The ground reference is the foot plane, below the nozzle exit. Each foot is a spring-damper with regularized Coulomb friction, and the run keeps going after the first contact until an end reason: `Settled` (at rest on the legs), `TippedOver` (tilt above 30°), `LegFailure` (a leg load above its limit), `StructuralImpact` (the body or an unlocked foot hits the ground) or `SettleTimeout` (not settled 15 s after the first contact); `Timeout` if the scenario duration runs out. Physics is sub-stepped during contact for stability |
+| Loop | Multi-rate scheduler on integer ticks (physics 1 kHz, flight software 100 Hz), zero-order-hold commands, guards against invalid commands |
 | Faults | Seeded fault injection: stuck and noisy sensors (IMU accelerometer and gyro, GNSS, radar altimeter) and thrust loss |
-| Output | Columnar telemetry in Parquet (truth, commands, actuator response, sensor readings, flight-software status and estimate), versioned schema (v4; `altitude` is the CG, `base_altitude` the nozzle exit plane). The viewer reads older files by column name and warns about an unrecognised schema version |
+| Output | Columnar telemetry in Parquet (truth, commands, actuator response, sensor readings, flight-software status and estimate), versioned schema v5: `altitude` is the CG and `base_altitude` the foot plane; the gear and contact columns are `gear_cmd`, `gear_pos`, `gear_locked`, `leg_load_n_1..4`, `leg_stroke_m_1..4`, `leg_failed_1..4`, `contact_count`, `foot_altitude` and `end_reason` (set on the last row). The viewer reads older files by column name and warns about an unrecognised schema version |
 
 ## Flight software
 
@@ -37,9 +39,10 @@ The `fsw` crate is `#![no_std]`, allocates nothing and depends only on `msgs` an
 | Area | Implementation |
 |---|---|
 | Navigation | Error-state extended Kalman filter fusing IMU, GNSS and radar altimeter, with latency compensation and innovation gating |
-| Guidance | Landing-burn ignition and vertical guidance; lateral law selectable between a cascade law (default) and ZEM/ZEV |
+| Guidance | Landing-burn ignition and vertical guidance that bring the foot plane to the pad; lateral law selectable between a cascade law (default) and ZEM/ZEV; drag model with in-flight calibration, including the deployed gear |
 | Control | Gimbal attitude control and throttle commands |
-| Modes | Mode state machine: coast, ignition, landing burn, touchdown, abort |
+| Modes | Mode state machine: coast, ignition, landing burn, touchdown, abort; touchdown detected from the leg loads in the measured acceleration, engine cut on contact |
+| Landing gear | Latched deploy command during the landing burn (below 300 m or 8 s to go); legs already out are never stowed close to the ground |
 | FDIR | Fault detection (stuck and noisy sensors, thrust deficit, infeasible guidance, navigation divergence, sensor timeout) with safe abort |
 
 The reference vehicle (`vehicles/booster.toml`) is a generic single-engine first stage, sized from public data for a Falcon 9–class booster. It is approximate and is not a replica of any real vehicle.
@@ -66,13 +69,15 @@ cargo run --release -p sim-runner -- run \
   --out out/full_burn.parquet
 ```
 
-Each run prints a summary (end reason, time, touchdown speed, tilt, horizontal offset, propellant left) and writes the full telemetry to Parquet, ready for Python, Polars or DuckDB:
+Each run prints a summary (end reason, final mode and fault code, first-contact time, touchdown speed, tilt, horizontal offset, propellant left, and the end state on the legs: tilt, foot offset, failed legs, peak leg load) and writes the full telemetry to Parquet, ready for Python, Polars or DuckDB:
 
 ```python
 import polars as pl
 df = pl.read_parquet("out/drop.parquet")
 print(df.select("t", "altitude", "mach", "thrust", "prop_mass").tail())
 ```
+
+After an abort the end reason carries a note, for example `end reason: Settled (after abort)`, so it does not read as a nominal landing.
 
 Options: `--seed <u64>` overrides the scenario seed, and `--fsw null|const:<throttle>|gnc|gnc:zem_zev` picks the flight computer: `null` and `const` are stand-ins, `gnc` is the real flight software with the cascade lateral law and `gnc:zem_zev` the same with the ZEM/ZEV lateral law.
 
@@ -91,16 +96,17 @@ The `campaign` subcommand runs the dispersed runs in parallel and writes `summar
 
 ## M1 results
 
-Campaign `scenarios/m1_campaign.toml`: 1000 runs, seed 2026, cascade lateral law.
+Campaign `scenarios/m1_campaign.toml`: 1000 runs, seed 2026, cascade lateral law (693 nominal runs, 307 with an injected fault).
 
 | Metric | Result | Target |
 |---|---|---|
-| Landing rate (nominal runs) | 97.40 % (675/693) | ≥ 95 % |
+| Landing rate (nominal runs) | 98.70 % (684/693) | ≥ 95 % |
 | Fault detection (fault runs) | 100 % (307/307) | ≥ 95 % |
-| False aborts (nominal runs) | 0 % | ≤ 1 % |
+| False aborts (nominal runs) | 0 % (0/693) | ≤ 1 % |
 | Aborts on the wrong fault | 0 | |
+| *Reported only:* first contact within the first-contact thresholds | 97.98 % (679/693) | |
 
-Verdict: **passed**. A landing counts as successful when, at touchdown, vertical speed ≤ 3 m/s, horizontal speed ≤ 1.5 m/s, tilt ≤ 5°, angular rate ≤ 5°/s and offset from the pad ≤ 10 m (the `[success]` section of the campaign file).
+Verdict: **passed**. A nominal run counts as landed when it ends `Settled` (at rest on its legs with the engine off), upright (end tilt < 10°), with all four legs intact, with the foot-plane centre ≤ 10 m from the pad, and with propellant left at first contact. The first-contact thresholds of the `[success]` section of the campaign file (vertical speed ≤ 3 m/s, horizontal speed ≤ 1.5 m/s, tilt ≤ 5°, angular rate ≤ 5°/s, offset ≤ 10 m) are still computed and reported, but no longer decide the verdict. End reasons of the nominal runs: 692 `Settled`, 1 `LegFailure`; the 9 nominal runs that did not land are 8 that settled upright more than 10 m from the pad and the leg failure.
 
 To reproduce:
 
@@ -127,7 +133,7 @@ cargo run --release -p viewer -- out/drop.parquet   --screenshot out/drop.png --
 | `h` | hide or show the panels |
 | Left drag / wheel | rotate / zoom the camera |
 
-Legend: true trajectory yellow, estimated trajectory magenta, velocity cyan, thrust red. The engine plume is drawn only while thrust is above zero (even with `engine_on`); velocity and thrust vectors start at the center of mass and are drawn on top of the scene.
+Legend: true trajectory yellow, estimated trajectory magenta, velocity cyan, thrust red. The engine plume is drawn only while thrust is above zero (even with `engine_on`); velocity and thrust vectors start at the center of mass and are drawn on top of the scene. The landing legs open and close with `gear_pos` and are coloured by load (warning from 50 % of the failure load, overload from 90 %, failed), and the panel shows the run's end reason.
 
 ## Repository layout
 
@@ -158,9 +164,11 @@ This runs formatting, clippy (`-D warnings`), the full test suite, the `no_std` 
 1. **Simulator foundation**: monorepo, 6-DOF simulator, telemetry, CLI. *(done)*
 2. **Flight software for milestone M1**: an EKF navigation filter, landing-burn guidance, gimbal attitude control, a mode state machine, fault detection with safe abort, sensor and thrust fault injection, and a Monte Carlo campaign that measures landing rate, fault detection and false aborts. *(done, M1 passed)*
 3. **3D viewer**: a native renderer written from scratch on `wgpu`. *(done)*
-4. **Python bindings** for scenarios and analysis. *(next)*
+4. **Contact physics**: deployable landing gear, spring-damper legs with friction, structural impacts, end reasons after contact, and the M1 verdict judged on the settled vehicle. *(done, M1 passed)*
+5. **ORB Lab**: GPU-parallel booster simulation for reinforcement learning, with thousands of boosters stepped in parallel on `wgpu` compute shaders, a task API with Python bindings, training examples, and export of a trained policy back into the `no_std` flight software, where it flies the M1 campaign next to the classical GNC. *(next)*
+6. **Milestone M2**: the full return, from liftoff through boostback to a return to the launch site (RTLS) or a landing on a moving drone ship.
 
-Later milestones: convex-optimization landing guidance (G-FOLD style), active grid fins, a moving drone-ship target, ascent and staging, and hardware-in-the-loop.
+Later: convex-optimization landing guidance (G-FOLD style), active grid fins, ascent and staging, and hardware-in-the-loop.
 
 ## Contributing
 
