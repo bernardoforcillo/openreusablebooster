@@ -1,0 +1,19 @@
+//! The batch backend interface shared by the GPU and CPU implementations.
+
+use crate::config::{EnvInit, EnvParams};
+use crate::error::BatchError;
+use crate::state::BatchState;
+
+pub trait BatchBackend {
+    fn n_envs(&self) -> u32;
+    fn name(&self) -> &'static str; // "gpu" | "cpu"
+    fn reset(&mut self, mask: &[u32], seeds: &[u64]) -> Result<(), BatchError>;
+    fn reset_explicit(&mut self, mask: &[u32], inits: &[EnvInit]) -> Result<(), BatchError>;
+    fn write_params(&mut self, mask: &[u32], params: &[EnvParams]) -> Result<(), BatchError>;
+    fn set_actions(&mut self, actions: &[f32]) -> Result<(), BatchError>;
+    fn step(&mut self, n_substeps: u32) -> Result<(), BatchError>;
+    /// Waits until all submitted work has finished (GPU: device poll; CPU: no-op).
+    fn sync(&mut self) -> Result<(), BatchError>;
+    fn read_state(&mut self) -> Result<BatchState, BatchError>;
+    fn read_obs(&mut self) -> Result<Vec<f32>, BatchError>;
+}

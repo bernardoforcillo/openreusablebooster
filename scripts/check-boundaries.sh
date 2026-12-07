@@ -54,4 +54,12 @@ if [ -d crates/viewer ]; then
     forbid viewer sim-core sim-models fsw
 fi
 
+# ORB Lab GPU core: may use the simulator models, never the FSW or I/O/graphics stacks.
+if [ -d crates/orb-lab-gpu ]; then
+    forbid orb-lab-gpu fsw arrow parquet winit egui
+    for p in msgs fsw sim-models sim-core telemetry; do forbid "$p" orb-lab-gpu; done
+    [ -d crates/viewer ] && forbid viewer orb-lab-gpu
+fi
+forbid sim-models wgpu rayon
+
 echo "OK: boundaries respected"
