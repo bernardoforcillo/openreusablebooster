@@ -67,6 +67,11 @@ impl BatchSim {
         self.inner.name()
     }
 
+    /// The GPU adapter name, or `None` on the CPU backend.
+    pub fn adapter_name(&self) -> Option<String> {
+        self.inner.adapter_name()
+    }
+
     pub fn n_envs(&self) -> u32 {
         self.inner.n_envs()
     }

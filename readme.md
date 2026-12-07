@@ -114,6 +114,44 @@ To reproduce:
 bash scripts/m1-campaign.sh   # writes out/m1/, exits 3 if the targets are not met
 ```
 
+## ORB Lab GPU core
+
+`crates/orb-lab-gpu` steps N independent boosters in parallel, either with WGSL compute kernels on the GPU (`wgpu`, f32) or with a rayon CPU backend (f64) behind the same Rust batch API. It is the simulation core of ORB Lab; the task API and Python bindings come next.
+
+```rust
+let config = BatchConfig::booster_default()?;
+let mut sim = BatchSim::new(&config, 65536, Backend::Auto)?; // Gpu | Cpu | Auto
+sim.set_actions(&actions)?;                                  // [n][ACT_DIM], row-major
+sim.step(20)?;                                               // 20 physics ticks at 1 kHz
+let obs = sim.read_obs()?;                                   // 32 floats per env
+```
+
+`Backend::Auto` uses the GPU and falls back to the CPU backend when no usable adapter exists. Software adapters (WARP, lavapipe) are rejected unless `ORB_ALLOW_SOFTWARE_GPU=1`.
+
+- **Frame and precision.** The frame is the pad-centred ENU frame (x East, y North, z Up, rotating with the Earth). The GPU computes in f32 with compensated (TwoSum) sums for position, velocity and propellant; the CPU backend and the reference simulator use f64.
+- **Guarantees.** Every physics model has a GPU-vs-CPU parity test, and the rollouts are cross-validated against `sim-core` on randomized scenarios. The same machine, build, config, seeds and actions give bit-identical buffers, and the CPU backend gives the same results whatever the rayon thread count. The tolerances are pinned in the tests.
+- **Landing gear.** The gear and contact model mirrors Piano 4 (S1-S9).
+
+Benchmark (`--readback none` still waits for the GPU to finish, so it is synchronized GPU-bound throughput without readback; the `obs` rows include the observation readback):
+
+```
+cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend gpu
+cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend cpu --n 1024,4096 --steps 20
+```
+
+Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 20 physics ticks per policy step, 200 steps, free flight (no contact sub-steps):
+
+| Backend | Readback | N | env-steps/s | physics steps/s |
+|---|---|---|---|---|
+| gpu | obs | 1024 | 3.15 M | 63 M |
+| gpu | obs | 4096 | 7.27 M | 145 M |
+| gpu | obs | 16384 | 4.78 M | 96 M |
+| gpu | obs | 65536 | 6.96 M | 139 M |
+| gpu | none | 65536 | 19.9 M | 399 M |
+| gpu | state | 65536 | 2.94 M | 59 M |
+| cpu | obs | 1024 | 0.23 M | 4.5 M |
+| cpu | obs | 4096 | 0.25 M | 5.1 M |
+
 ## 3D viewer
 
 ```bash
@@ -146,6 +184,7 @@ crates/
   telemetry/   # telemetry schema and Parquet I/O (no simulator dependency)
   sim-runner/  # command-line runner
   viewer/      # 3D flight viewer (wgpu, egui), reads telemetry only
+  orb-lab-gpu/ # ORB Lab batch simulator (wgpu compute and rayon), throughput benchmark
 vehicles/      # vehicle definitions (TOML)
 scenarios/     # simulation scenarios and the M1 campaign (TOML)
 scripts/       # quality gate, M1 campaign

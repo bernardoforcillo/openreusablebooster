@@ -491,10 +491,6 @@ impl GpuBackend {
         self.n
     }
 
-    pub fn adapter_name(&self) -> String {
-        self.ctx.adapter_info.name.clone()
-    }
-
     /// `device_max_envs` of this backend's device.
     pub fn max_envs(&self) -> u32 {
         self.max_envs
@@ -799,6 +795,10 @@ impl GpuBackend {
 impl BatchBackend for GpuBackend {
     fn n_envs(&self) -> u32 {
         self.n
+    }
+
+    fn adapter_name(&self) -> Option<String> {
+        Some(self.ctx.adapter_info.name.clone())
     }
 
     fn name(&self) -> &'static str {
