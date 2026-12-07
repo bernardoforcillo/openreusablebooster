@@ -7,6 +7,10 @@ use crate::state::BatchState;
 pub trait BatchBackend {
     fn n_envs(&self) -> u32;
     fn name(&self) -> &'static str; // "gpu" | "cpu"
+    /// The GPU adapter name; `None` on the CPU backend.
+    fn adapter_name(&self) -> Option<String> {
+        None
+    }
     fn reset(&mut self, mask: &[u32], seeds: &[u64]) -> Result<(), BatchError>;
     fn reset_explicit(&mut self, mask: &[u32], inits: &[EnvInit]) -> Result<(), BatchError>;
     fn write_params(&mut self, mask: &[u32], params: &[EnvParams]) -> Result<(), BatchError>;
