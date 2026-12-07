@@ -151,3 +151,18 @@ fn initial_condition_to_scenario_round_trips() {
     assert_eq!(InitialCondition::from_scenario(&s), ic);
     assert_eq!(s.env.wind_enu_mps, wind);
 }
+
+#[test]
+fn negative_descent_is_rejected() {
+    let mut c = BatchConfig::booster_default().unwrap();
+    c.envelope.descent_mps = [-1.0, 10.0];
+    let e = c.validate().unwrap_err().to_string();
+    assert!(e.contains("descent_mps"), "{e}");
+}
+
+#[test]
+fn new_flags_default_off() {
+    let c = BatchConfig::booster_default().unwrap();
+    assert!(!EnvParams::nominal(&c.vehicle).gear_lock_fails);
+    assert!(!c.freeze_on_end);
+}

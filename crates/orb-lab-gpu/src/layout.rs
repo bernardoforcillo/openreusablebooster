@@ -36,7 +36,10 @@ consts! {
     SF_PROP_LO = 37;
     // Compensation residual of SF_THR_LEVEL (the level is hi + lo).
     SF_THR_LEVEL_LO = 38;
-    SF_COUNT = 39;
+    // Touchdown snapshot (6 consecutive floats) and the last tick mass flow.
+    SF_TD = 39;
+    SF_MDOT_LAST = 45;
+    SF_COUNT = 46;
     // State u32.
     SU_TICK = 0;
     SU_EPISODE = 1;
@@ -54,7 +57,12 @@ consts! {
     SU_DELAY_TICKS = 13;
     SU_PROBE_SINCE = 14;
     SU_LOSS_ONSET_TICK = 15;
-    SU_COUNT = 16;
+    SU_FIRST_CONTACT = 16;
+    SU_STILL_SINCE = 17;
+    SU_END_REASON = 18;
+    SU_END_TICK = 19;
+    SU_GEAR_LOCK_FAILS = 20;
+    SU_COUNT = 21;
     CMD_BIT_ENGINE = 1;
     CMD_BIT_GEAR = 2;
     PROBE_NONE = 0xFFFF_FFFF;
@@ -105,6 +113,30 @@ consts! {
     OBS_T = 30;
     OBS_INVALID = 31;
     OBS_DIM = 32;
+    // Signals, row-major [N][SIG_DIM], noise-free, written after the obs row.
+    SIG_POS = 0;
+    SIG_VEL = 3;
+    SIG_TILT = 6;
+    SIG_RATE = 7;
+    SIG_RATE_T = 8;
+    SIG_ALT = 9;
+    SIG_FOOT_ALT = 10;
+    SIG_FOOT_OFFSET = 11;
+    SIG_PROP = 12;
+    SIG_MDOT = 13;
+    SIG_END_REASON = 14;
+    SIG_END_T = 15;
+    SIG_FIRST_CONTACT_T = 16;
+    SIG_TD_VZ = 17;
+    SIG_TD_VH = 18;
+    SIG_TD_TILT = 19;
+    SIG_TD_RATE_T = 20;
+    SIG_TD_OFFSET = 21;
+    SIG_TD_PROP = 22;
+    SIG_T = 23;
+    SIG_DIM = 24;
+    OUT_DIM = 56;
+    TICK_NONE = 0xFFFF_FFFF;
     // Flags.
     FLAG_CONTACT = 1;
     FLAG_STRUCTURAL = 2;
@@ -122,7 +154,8 @@ consts! {
     RIN_DELAY_TICKS = 4;
     RIN_GEAR_DEPLOY = 5;
     RIN_LOSS_ONSET_TICK = 6;
-    RIN_U_COUNT = 7;
+    RIN_GEAR_LOCK_FAILS = 7;
+    RIN_U_COUNT = 8;
     // Reset input f32, field-major.
     RIN_POS = 0;
     RIN_VEL = 3;
@@ -134,6 +167,9 @@ consts! {
     RIN_F_COUNT = 35;
     PURPOSE_RESET = 1;
     PURPOSE_OBS = 2;
+    PURPOSE_EVENT = 3;
+    PURPOSE_FAULT = 4;
+    PURPOSE_POLICY = 5;
 }
 
 /// WGSL declarations of every constant: one `const NAME: u32 = Vu;` per entry.
@@ -186,6 +222,8 @@ mod tests {
                 (SF_VEL_LO, 3),
                 (SF_PROP_LO, 1),
                 (SF_THR_LEVEL_LO, 1),
+                (SF_TD, 6),
+                (SF_MDOT_LAST, 1),
             ],
             SF_COUNT,
         );
@@ -206,6 +244,11 @@ mod tests {
             SU_DELAY_TICKS,
             SU_PROBE_SINCE,
             SU_LOSS_ONSET_TICK,
+            SU_FIRST_CONTACT,
+            SU_STILL_SINCE,
+            SU_END_REASON,
+            SU_END_TICK,
+            SU_GEAR_LOCK_FAILS,
         ];
         tiles(
             "SU",
@@ -267,6 +310,7 @@ mod tests {
             RIN_DELAY_TICKS,
             RIN_GEAR_DEPLOY,
             RIN_LOSS_ONSET_TICK,
+            RIN_GEAR_LOCK_FAILS,
         ];
         tiles(
             "RIN_U",
@@ -289,10 +333,57 @@ mod tests {
     }
 
     #[test]
+    fn signal_columns_tile_the_row() {
+        tiles(
+            "SIG",
+            &[
+                (SIG_POS, 3),
+                (SIG_VEL, 3),
+                (SIG_TILT, 1),
+                (SIG_RATE, 1),
+                (SIG_RATE_T, 1),
+                (SIG_ALT, 1),
+                (SIG_FOOT_ALT, 1),
+                (SIG_FOOT_OFFSET, 1),
+                (SIG_PROP, 1),
+                (SIG_MDOT, 1),
+                (SIG_END_REASON, 1),
+                (SIG_END_T, 1),
+                (SIG_FIRST_CONTACT_T, 1),
+                (SIG_TD_VZ, 1),
+                (SIG_TD_VH, 1),
+                (SIG_TD_TILT, 1),
+                (SIG_TD_RATE_T, 1),
+                (SIG_TD_OFFSET, 1),
+                (SIG_TD_PROP, 1),
+                (SIG_T, 1),
+            ],
+            SIG_DIM,
+        );
+        assert_eq!(OUT_DIM, OBS_DIM + SIG_DIM);
+        let p = [
+            PURPOSE_EVENT,
+            PURPOSE_FAULT,
+            PURPOSE_POLICY,
+            PURPOSE_RESET,
+            PURPOSE_OBS,
+        ];
+        for (i, a) in p.iter().enumerate() {
+            assert!(*a < 256);
+            for b in &p[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        let s = wgsl_prelude();
+        assert!(s.contains("const SIG_DIM: u32 = 24u;"));
+        assert!(s.contains("const TICK_NONE: u32 = 4294967295u;"));
+    }
+
+    #[test]
     fn wgsl_prelude_declares_every_constant() {
         let p = wgsl_prelude();
-        assert!(p.contains("const SF_COUNT: u32 = 39u;"));
-        assert!(p.contains("const SU_COUNT: u32 = 16u;"));
+        assert!(p.contains("const SF_COUNT: u32 = 46u;"));
+        assert!(p.contains("const SU_COUNT: u32 = 21u;"));
         assert!(p.contains("const OBS_DIM: u32 = 32u;"));
         assert_eq!(p.lines().count(), CONSTS.len());
         for (name, v) in CONSTS {
