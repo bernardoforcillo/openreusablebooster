@@ -34,7 +34,9 @@ consts! {
     SF_POS_LO = 31;
     SF_VEL_LO = 34;
     SF_PROP_LO = 37;
-    SF_COUNT = 38;
+    // Compensation residual of SF_THR_LEVEL (the level is hi + lo).
+    SF_THR_LEVEL_LO = 38;
+    SF_COUNT = 39;
     // State u32.
     SU_TICK = 0;
     SU_EPISODE = 1;
@@ -51,7 +53,8 @@ consts! {
     SU_IGN_TICKS = 12;
     SU_DELAY_TICKS = 13;
     SU_PROBE_SINCE = 14;
-    SU_COUNT = 15;
+    SU_LOSS_ONSET_TICK = 15;
+    SU_COUNT = 16;
     CMD_BIT_ENGINE = 1;
     CMD_BIT_GEAR = 2;
     PROBE_NONE = 0xFFFF_FFFF;
@@ -67,6 +70,7 @@ consts! {
     PF_THROTTLE_TAU = 10;
     PF_GIMBAL_TAU = 11;
     PF_LOSS_FACTOR = 12;
+    // Kept for readers of the params; the engine uses SU_LOSS_ONSET_TICK.
     PF_LOSS_ONSET = 13;
     PF_SIGMA_POS = 14;
     PF_SIGMA_VEL = 15;
@@ -117,7 +121,8 @@ consts! {
     RIN_IGN_TICKS = 3;
     RIN_DELAY_TICKS = 4;
     RIN_GEAR_DEPLOY = 5;
-    RIN_U_COUNT = 6;
+    RIN_LOSS_ONSET_TICK = 6;
+    RIN_U_COUNT = 7;
     // Reset input f32, field-major.
     RIN_POS = 0;
     RIN_VEL = 3;
@@ -180,6 +185,7 @@ mod tests {
                 (SF_POS_LO, 3),
                 (SF_VEL_LO, 3),
                 (SF_PROP_LO, 1),
+                (SF_THR_LEVEL_LO, 1),
             ],
             SF_COUNT,
         );
@@ -199,6 +205,7 @@ mod tests {
             SU_IGN_TICKS,
             SU_DELAY_TICKS,
             SU_PROBE_SINCE,
+            SU_LOSS_ONSET_TICK,
         ];
         tiles(
             "SU",
@@ -259,6 +266,7 @@ mod tests {
             RIN_IGN_TICKS,
             RIN_DELAY_TICKS,
             RIN_GEAR_DEPLOY,
+            RIN_LOSS_ONSET_TICK,
         ];
         tiles(
             "RIN_U",
@@ -283,8 +291,8 @@ mod tests {
     #[test]
     fn wgsl_prelude_declares_every_constant() {
         let p = wgsl_prelude();
-        assert!(p.contains("const SF_COUNT: u32 = 38u;"));
-        assert!(p.contains("const SU_COUNT: u32 = 15u;"));
+        assert!(p.contains("const SF_COUNT: u32 = 39u;"));
+        assert!(p.contains("const SU_COUNT: u32 = 16u;"));
         assert!(p.contains("const OBS_DIM: u32 = 32u;"));
         assert_eq!(p.lines().count(), CONSTS.len());
         for (name, v) in CONSTS {

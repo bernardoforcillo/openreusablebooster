@@ -129,3 +129,40 @@ fn batch_sim_rejects_bad_env_count() {
         other => panic!("expected EnvCount, got {other:?}"),
     }
 }
+
+#[test]
+fn step_zero_is_a_noop_on_both_backends() {
+    let cfg = common::booster();
+    let n = 8u32;
+    let mut backends = vec![Backend::Cpu];
+    if common::gpu().is_some() {
+        backends.push(Backend::Gpu);
+    }
+    for backend in backends {
+        let mut b = BatchSim::new(&cfg, n, backend).expect("batch");
+        let nan: Vec<f32> = vec![f32::NAN; (n * ACT_DIM) as usize];
+        b.set_actions(&nan).expect("set_actions");
+        b.sync().expect("sync");
+        let (s0, o0) = (b.read_state().expect("state"), b.read_obs().expect("obs"));
+        b.step(0).expect("step(0)");
+        b.sync().expect("sync");
+        let (s1, o1) = (b.read_state().expect("state"), b.read_obs().expect("obs"));
+        // Debug prints every f64 exactly (and -0.0 apart from 0.0).
+        assert!(
+            format!("{s0:?}") == format!("{s1:?}"),
+            "{backend:?}: step(0) changed the state"
+        );
+        let bits = |o: &[f32]| o.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&o0), bits(&o1), "{backend:?}: step(0) changed the obs");
+        assert!(
+            s1.envs.iter().all(|e| e.invalid_cmd_count == 0),
+            "{backend:?}: step(0) applied the actions"
+        );
+        b.step(1).expect("step(1)");
+        let s2 = b.read_state().expect("state");
+        assert!(
+            s2.envs.iter().all(|e| e.invalid_cmd_count > 0),
+            "{backend:?}: the pending actions were lost"
+        );
+    }
+}
