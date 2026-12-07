@@ -55,6 +55,9 @@ pub struct VehicleParams {
     /// nozzle exit plane, m. The FSW ground reference (`base_altitude`) is
     /// the foot plane, `cg_x + foot_offset_m` behind the CG.
     pub foot_offset_m: f64,
+    /// Axial drag area of the fully deployed landing gear, m^2: the gear
+    /// adds `gear_pos·gear_drag_area_m2·q` to the drag (engine-first descent).
+    pub gear_drag_area_m2: f64,
 }
 
 /// Mass, center of gravity and transverse inertia with a given propellant load.
@@ -192,6 +195,7 @@ impl VehicleParams {
             }
         }
         non_negative("vehicle.foot_offset_m", self.foot_offset_m)?;
+        non_negative("vehicle.gear_drag_area_m2", self.gear_drag_area_m2)?;
         Ok(())
     }
 }
@@ -278,6 +282,7 @@ pub(crate) fn booster() -> VehicleParams {
         ca0,
         ca0_len: 12,
         foot_offset_m: 0.5,
+        gear_drag_area_m2: 6.0,
     }
 }
 
@@ -436,7 +441,7 @@ mod tests {
     #[test]
     fn invalid_configs_are_rejected_with_the_field() {
         type Breaker = fn(&mut FswConfig);
-        let cases: [(Breaker, &str); 20] = [
+        let cases: [(Breaker, &str); 21] = [
             (|c| c.vehicle.min_throttle = 1.1, "vehicle.min_throttle"),
             (|c| c.vehicle.max_throttle = 0.3, "vehicle.min_throttle"),
             (
@@ -473,6 +478,10 @@ mod tests {
             (
                 |c| c.vehicle.foot_offset_m = f64::NAN,
                 "vehicle.foot_offset_m",
+            ),
+            (
+                |c| c.vehicle.gear_drag_area_m2 = -1.0,
+                "vehicle.gear_drag_area_m2",
             ),
             (|c| c.pad_lat_rad = 2.0, "pad_lat_rad"),
             (|c| c.init.q_ecef_b = [0.0; 4], "init.q_ecef_b"),

@@ -9,7 +9,8 @@
 //! 2. navigation (IMU, GNSS, radar), then the state extrapolated to the step
 //!    instant (Decision 14), used by everything that follows;
 //! 3. propellant and mass estimate from the expected throttle;
-//! 4. drag every cycle, calibrated in flight only while coasting;
+//! 4. drag every cycle (body, calibrated in flight only while coasting,
+//!    plus the landing gear at the position of the last gear report);
 //! 5. the design stop prediction that decides the ignition;
 //! 6. thrust detection from the measured axial specific force minus drag,
 //!    the filtered measured / expected thrust ratio and, in `LandingBurn`
@@ -42,7 +43,7 @@ use crate::engine::ThrottleModel;
 use crate::env::atmosphere;
 use crate::fdir::{CycleCheck, FaultMonitor, THRUST_TRANSITION_BLANK_S, ThrustRatioFilter};
 use crate::gear::GearLogic;
-use crate::guidance::drag::{DragCalibrator, drag_accel};
+use crate::guidance::drag::{DragCalibrator, drag_accel, gear_drag_accel};
 use crate::guidance::lateral::{CascadeLateral, LateralGuidance, ZemZevLateral, thrust_direction};
 use crate::guidance::predictor::{THROTTLE_DESIGN, ignition_prediction, predict_stop};
 use crate::guidance::vertical::{throttle_for, vertical_accel};
@@ -230,13 +231,19 @@ impl FlightComputer for GncFsw {
         let prop = self.prop_est.max(0.0);
         let mass = p.mass_props(prop).mass;
 
-        // 4. Drag. The calibrator compares the measurement with the model at
-        //    k_cal = 1, and only learns from a fresh IMU sample while coasting.
+        // 4. Drag: body (calibrated) plus the landing gear at the reported
+        //    position, so the thrust estimate stays unbiased while the legs
+        //    deploy. The calibrator compares the measurement, minus the gear
+        //    drag, with the body model at k_cal = 1, and only learns from a
+        //    fresh IMU sample while coasting.
         let speed = s.vel.norm();
-        let drag = drag_accel(&p, &atmo, speed, mass, self.drag_cal.k_cal);
+        let gear_pos = self.gear_report.map_or(0.0, |g| g.position);
+        let drag_gear = gear_drag_accel(&p, &atmo, speed, mass, gear_pos);
+        let drag = drag_accel(&p, &atmo, speed, mass, self.drag_cal.k_cal) + drag_gear;
         if self.modes.mode() == FswMode::Coast && imu_used {
             let drag_model = drag_accel(&p, &atmo, speed, mass, 1.0);
-            self.drag_cal.update(s.f_body.x, drag_model);
+            self.drag_cal
+                .update(libm::fabs(s.f_body.x) - drag_gear, drag_model);
         }
 
         // 5. Ignition prediction.

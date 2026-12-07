@@ -231,3 +231,37 @@ fn gnc_is_deterministic() {
     assert_eq!(a.touchdown, b.touchdown);
     assert_eq!(a.final_status, b.final_status);
 }
+
+#[test]
+fn thrust_ratio_stays_nominal_during_gear_deployment() {
+    // The FSW drag model includes the deployed-gear drag (gear_pos from the
+    // last gear report): the measured / expected thrust ratio must not drift
+    // while the legs swing out.
+    let r = run("scenarios/landing_nominal.toml", LateralLaw::Cascade);
+    let why = report("landing_nominal", &r);
+    let rows = &r.telemetry.rows;
+    let t_cmd = rows
+        .iter()
+        .find(|row| row.gear_cmd == 1)
+        .expect("gear deploy command")
+        .t;
+    let t_lock = rows
+        .iter()
+        .find(|row| row.gear_locked)
+        .expect("gear locked")
+        .t;
+    assert!(t_lock > t_cmd, "{why}");
+    let mut checked = 0;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for row in rows.iter().filter(|row| row.t >= t_cmd && row.t <= t_lock) {
+        lo = lo.min(row.dbg_thrust_ratio);
+        hi = hi.max(row.dbg_thrust_ratio);
+        checked += 1;
+    }
+    assert!(checked > 10, "only {checked} rows");
+    assert!(
+        lo >= 0.98 && hi <= 1.02,
+        "thrust ratio in [{lo:.4}, {hi:.4}] between gear command ({t_cmd:.2} s) \
+         and lock ({t_lock:.2} s)\n{why}"
+    );
+}

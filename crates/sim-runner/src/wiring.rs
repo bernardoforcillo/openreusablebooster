@@ -67,6 +67,7 @@ pub fn vehicle_params(v: &VehicleConfig) -> Result<VehicleParams, String> {
         ca0,
         ca0_len: mach.len(),
         foot_offset_m: v.landing_gear.foot_below_nozzle_m,
+        gear_drag_area_m2: v.landing_gear.aero_drag_area_m2,
     })
 }
 

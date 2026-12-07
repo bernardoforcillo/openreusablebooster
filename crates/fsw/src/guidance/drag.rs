@@ -59,6 +59,26 @@ pub fn drag_accel(p: &VehicleParams, atmo: &Atmo, speed: f64, mass: f64, k_cal: 
     k_cal * p.ca0_at(mach) * 0.5 * atmo.density * v * v * p.ref_area / mass
 }
 
+/// Drag deceleration (magnitude, m/s^2) of the landing gear at position
+/// `gear_pos` (0 stowed, 1 down; clamped to [0, 1], non-finite counts as
+/// stowed): `gear_pos·gear_drag_area_m2·½ρv²/m`. Not scaled by `k_cal`,
+/// which corrects the body aero only.
+pub fn gear_drag_accel(
+    p: &VehicleParams,
+    atmo: &Atmo,
+    speed: f64,
+    mass: f64,
+    gear_pos: f64,
+) -> f64 {
+    let pos = if gear_pos.is_finite() {
+        gear_pos.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let v = libm::fabs(speed);
+    pos * p.gear_drag_area_m2 * 0.5 * atmo.density * v * v / mass
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +128,19 @@ mod tests {
             drag_accel(&p, &a, -v, 27000.0, 1.1),
             drag_accel(&p, &a, v, 27000.0, 1.1)
         );
+    }
+
+    #[test]
+    fn gear_drag_accel_formula() {
+        let p = booster();
+        let a = atmosphere(500.0);
+        let v = 80.0;
+        let q = 0.5 * a.density * v * v;
+        let full = p.gear_drag_area_m2 * q / 25000.0;
+        assert!((gear_drag_accel(&p, &a, v, 25000.0, 1.0) - full).abs() < 1e-12);
+        assert!((gear_drag_accel(&p, &a, -v, 25000.0, 0.5) - 0.5 * full).abs() < 1e-12);
+        assert_eq!(gear_drag_accel(&p, &a, v, 25000.0, 0.0), 0.0);
+        assert_eq!(gear_drag_accel(&p, &a, v, 25000.0, f64::NAN), 0.0);
+        assert_eq!(gear_drag_accel(&p, &a, v, 25000.0, 2.0), full);
     }
 }
