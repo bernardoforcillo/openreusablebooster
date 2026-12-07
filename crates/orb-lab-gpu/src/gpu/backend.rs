@@ -1,13 +1,16 @@
 //! GPU batch backend (Tasks 10 and 11): structure-of-arrays storage buffers,
-//! the step kernel, the masked explicit reset, parameter writes and state
-//! readback.
+//! the step kernel, the masked sampled and explicit resets, parameter
+//! writes, the observation kernel and state readback.
 //!
-//! Every buffer is field-major (`buf[field * N + env]`). One `step(n)` is
+//! Every state buffer is field-major (`buf[field * N + env]`); the
+//! observations are row-major (`obs[env * OBS_DIM + k]`). One `step(n)` is
 //! split into dispatches of at most `MAX_SUBSTEPS_PER_DISPATCH` ticks, all in
-//! one submit (Decision 2).
+//! one submit (Decision 2). `step`, `reset` and `reset_explicit` end with the
+//! observation kernel in the same submit.
 
 use super::context::GpuContext;
 use super::shader::create_module;
+use crate::backend::BatchBackend;
 use crate::config::{BatchConfig, EnvInit, EnvParams, InitialCondition};
 use crate::cpu::actuators::{delay_ticks, ignition_ticks};
 use crate::error::BatchError;
@@ -41,6 +44,80 @@ struct SimUniforms {
     hz: f32,
     pad1: f32,
     pad2: f32,
+}
+
+/// `ResetSampler` of `reset.wgsl` (binding 12): the constants of the
+/// sampled reset, f64 values rounded to f32 once.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ResetSampler {
+    /// alt min, alt span, descent min, descent span.
+    a: [f32; 4],
+    /// offset radius, tilt max [rad], omega max [rad/s], horizontal speed max.
+    b: [f32; 4],
+    /// prop min, prop span, gear position (actuator-snapped), cmd delay max.
+    c: [f32; 4],
+    /// dry mass, thrust, isp and aero fractions.
+    d: [f32; 4],
+    /// wind max, throttle tau fraction, unused, unused.
+    e: [f32; 4],
+    /// Untilted attitude `(w, x, y, z)`.
+    q0: [f32; 4],
+    /// Nominal `PF_*` rows.
+    nominal: [[f32; 4]; 5],
+}
+
+const _: () = assert!(PF_COUNT == 20, "ResetSampler.nominal holds 20 rows");
+
+impl ResetSampler {
+    /// The sampler of `cfg` (Task 9 table): envelope, randomization,
+    /// nominal params and the untilted attitude of `pad`.
+    fn new(cfg: &BatchConfig, pad: &PadFrame) -> ResetSampler {
+        let e = &cfg.envelope;
+        let r = &cfg.randomization;
+        let g = &cfg.vehicle.landing_gear;
+        let f = |v: [f64; 4]| v.map(|x| x as f32);
+        let span = |x: [f64; 2]| x[1] - x[0];
+        let gear_pos = GearActuator::new(g.deploy_s, g.stow_s, e.gear_pos)
+            .state()
+            .pos;
+        let q0 = pad
+            .initial_state(&InitialCondition {
+                alt_m: 0.0,
+                offset_en_m: [0.0, 0.0],
+                vel_enu_mps: [0.0; 3],
+                tilt_deg: 0.0,
+                tilt_azimuth_deg: 0.0,
+                omega_b: [0.0; 3],
+                prop_mass_kg: 0.0,
+                gear_pos: 0.0,
+            })
+            .q_eb
+            .into_inner();
+        let mut nominal = [[0.0f32; 4]; 5];
+        for (row, v) in param_rows(&cfg.nominal) {
+            nominal[row as usize / 4][row as usize % 4] = v as f32;
+        }
+        ResetSampler {
+            a: f([
+                e.alt_m[0],
+                span(e.alt_m),
+                e.descent_mps[0],
+                span(e.descent_mps),
+            ]),
+            b: f([
+                e.offset_radius_m,
+                e.tilt_max_deg.to_radians(),
+                e.omega_max_deg_s.to_radians(),
+                e.horiz_speed_max_mps,
+            ]),
+            c: f([e.prop_kg[0], span(e.prop_kg), gear_pos, r.cmd_delay_max_s]),
+            d: f([r.dry_mass_frac, r.thrust_frac, r.isp_frac, r.aero_frac]),
+            e: f([r.wind_max_mps, r.throttle_tau_frac, 0.0, 0.0]),
+            q0: f([q0.w, q0.i, q0.j, q0.k]),
+            nominal,
+        }
+    }
 }
 
 /// Uniform slots of one `step`, bound with a dynamic offset: the first
@@ -81,23 +158,6 @@ pub fn validate_env_count(ctx: &GpuContext, n_envs: u32) -> Result<(), BatchErro
         Ok(())
     } else {
         Err(BatchError::EnvCount { n: n_envs, max })
-    }
-}
-
-/// The envelope midpoint (Task 10's initial reset, replaced by the sampled
-/// reset in Task 11).
-fn midpoint_ic(cfg: &BatchConfig) -> InitialCondition {
-    let e = &cfg.envelope;
-    let mid = |r: [f64; 2]| 0.5 * (r[0] + r[1]);
-    InitialCondition {
-        alt_m: mid(e.alt_m),
-        offset_en_m: [0.0, 0.0],
-        vel_enu_mps: [0.0, 0.0, -mid(e.descent_mps)],
-        tilt_deg: 0.0,
-        tilt_azimuth_deg: 0.0,
-        omega_b: [0.0, 0.0, 0.0],
-        prop_mass_kg: mid(e.prop_kg),
-        gear_pos: e.gear_pos,
     }
 }
 
@@ -195,13 +255,14 @@ pub struct GpuBackend {
     max_envs: u32,
     sf: wgpu::Buffer,
     su: wgpu::Buffer,
-    // Bound for the kernels; read directly only by Task 11's kernels.
+    // Bound for the kernels only; the host never reads them back.
     #[allow(dead_code)]
     pf: wgpu::Buffer,
     act: wgpu::Buffer,
     #[allow(dead_code)]
     tab: wgpu::Buffer,
     #[allow(dead_code)]
+    sampler: wgpu::Buffer,
     obs: wgpu::Buffer,
     rin_u: wgpu::Buffer,
     rin_f: wgpu::Buffer,
@@ -209,7 +270,10 @@ pub struct GpuBackend {
     uniform_stride: u64,
     step_pipeline: wgpu::ComputePipeline,
     reset_pipeline: wgpu::ComputePipeline,
+    sample_pipeline: wgpu::ComputePipeline,
     params_pipeline: wgpu::ComputePipeline,
+    obs_pipeline: wgpu::ComputePipeline,
+    obs_masked_pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     actions_pending: bool,
 }
@@ -220,9 +284,9 @@ impl GpuBackend {
         Self::with_context(GpuContext::new()?, cfg, n_envs)
     }
 
-    /// Builds the buffers and pipelines on `ctx` and resets every env to the
-    /// envelope midpoint with the nominal params and seed `cfg.seed + i`
-    /// (episode 1).
+    /// Builds the buffers and pipelines on `ctx` and starts episode 1 of
+    /// every env with the sampled `reset(&[1; n], &[cfg.seed + i])`
+    /// (wrapping), as `CpuBackend::new` does.
     pub fn with_context(
         ctx: GpuContext,
         cfg: &BatchConfig,
@@ -258,6 +322,13 @@ impl GpuBackend {
             contents: bytemuck::cast_slice(&tab_data),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let pad = PadFrame::new(cfg.pad_lat_deg, cfg.pad_lon_deg);
+        let sampler = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("reset sampler"),
+            contents: bytemuck::bytes_of(&ResetSampler::new(cfg, &pad)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let sampler_size = std::mem::size_of::<ResetSampler>() as u64;
 
         let size = std::mem::size_of::<SimUniforms>() as u64;
         let align = u64::from(d.limits().min_uniform_buffer_offset_alignment).max(1);
@@ -290,6 +361,16 @@ impl GpuBackend {
                 storage_entry(6, false),
                 storage_entry(7, true),
                 storage_entry(8, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(sampler_size),
+                    },
+                    count: None,
+                },
             ],
         });
         let bind_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -336,6 +417,10 @@ impl GpuBackend {
                     binding: 8,
                     resource: rin_f.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: sampler.as_entire_binding(),
+                },
             ],
         });
         let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -360,13 +445,16 @@ impl GpuBackend {
         };
         let step_pipeline = pipeline("step_kernel")?;
         let reset_pipeline = pipeline("reset_explicit_kernel")?;
+        let sample_pipeline = pipeline("reset_sample_kernel")?;
         let params_pipeline = pipeline("write_params_kernel")?;
+        let obs_pipeline = pipeline("obs_kernel")?;
+        let obs_masked_pipeline = pipeline("obs_masked_kernel")?;
         if let Some(e) = ctx.take_error() {
             return Err(BatchError::Device(e));
         }
 
         let mut b = GpuBackend {
-            pad: PadFrame::new(cfg.pad_lat_deg, cfg.pad_lon_deg),
+            pad,
             cfg: cfg.clone(),
             ctx,
             n: n_envs,
@@ -376,6 +464,7 @@ impl GpuBackend {
             pf,
             act,
             tab,
+            sampler,
             obs,
             rin_u,
             rin_f,
@@ -383,20 +472,18 @@ impl GpuBackend {
             uniform_stride,
             step_pipeline,
             reset_pipeline,
+            sample_pipeline,
             params_pipeline,
+            obs_pipeline,
+            obs_masked_pipeline,
             bind_group,
             actions_pending: false,
         };
         b.write_uniforms(&[(0, 0); UNIFORM_SLOTS as usize]);
-        let ic = midpoint_ic(cfg);
-        let inits: Vec<EnvInit> = (0..n_envs)
-            .map(|i| EnvInit {
-                ic: ic.clone(),
-                params: cfg.nominal.clone(),
-                seed: cfg.seed.wrapping_add(u64::from(i)),
-            })
+        let seeds: Vec<u64> = (0..n_envs)
+            .map(|i| cfg.seed.wrapping_add(u64::from(i)))
             .collect();
-        b.reset_explicit(&vec![1; n_envs as usize], &inits)?;
+        b.reset(&vec![1; n_envs as usize], &seeds)?;
         Ok(b)
     }
 
@@ -444,10 +531,11 @@ impl GpuBackend {
         self.n.div_ceil(WORKGROUP_SIZE)
     }
 
-    /// Dispatches `pipeline` once over every env with uniform slot 0.
+    /// Dispatches each of `pipelines` once over every env, in order, with
+    /// uniform slot 0, in one compute pass and one submit.
     fn dispatch_once(
         &self,
-        pipeline: &wgpu::ComputePipeline,
+        pipelines: &[&wgpu::ComputePipeline],
         label: &str,
     ) -> Result<(), BatchError> {
         let mut enc = self
@@ -459,9 +547,11 @@ impl GpuBackend {
                 label: Some(label),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.bind_group, &[0]);
-            pass.dispatch_workgroups(self.groups(), 1, 1);
+            for p in pipelines {
+                pass.set_pipeline(p);
+                pass.dispatch_workgroups(self.groups(), 1, 1);
+            }
         }
         self.ctx.queue.submit([enc.finish()]);
         self.check_device()
@@ -483,9 +573,40 @@ impl GpuBackend {
             .write_buffer(&self.rin_f, 0, bytemuck::cast_slice(&r.f));
     }
 
+    /// Starts a new episode (`episode_id + 1`) of every masked env, sampled on
+    /// the GPU by `reset_sample_kernel` (the Task 9 table of
+    /// `cpu::reset::sample_init`, in f32) with the Philox key of `seeds[i]`
+    /// (Decision 12 for the rest of the state). The observations of the
+    /// masked envs are recomputed in the same submit.
+    pub fn reset(&mut self, mask: &[u32], seeds: &[u64]) -> Result<(), BatchError> {
+        let n = self.n as usize;
+        check_len("mask", n, mask.len())?;
+        check_len("seeds", n, seeds.len())?;
+        let ign = ignition_ticks(self.cfg.nominal.ignition_delay_s, self.cfg.physics_hz);
+        let mut u = vec![0u32; RIN_U_COUNT as usize * n];
+        for (i, (&m, &seed)) in mask.iter().zip(seeds).enumerate() {
+            if m == 0 {
+                continue;
+            }
+            let key = key_from_seed(seed);
+            u[RIN_MASK as usize * n + i] = 1;
+            u[RIN_KEY0 as usize * n + i] = key[0];
+            u[RIN_KEY1 as usize * n + i] = key[1];
+            u[RIN_IGN_TICKS as usize * n + i] = ign;
+        }
+        self.ctx
+            .queue
+            .write_buffer(&self.rin_u, 0, bytemuck::cast_slice(&u));
+        self.dispatch_once(
+            &[&self.sample_pipeline, &self.obs_masked_pipeline],
+            "reset_sample_kernel",
+        )
+    }
+
     /// Resets the masked envs to the given initial conditions and params
     /// (Decision 12). `mask` and `inits` have one entry per env; unmasked
-    /// inits are ignored.
+    /// inits are ignored. The observations of the masked envs are
+    /// recomputed in the same submit.
     pub fn reset_explicit(&mut self, mask: &[u32], inits: &[EnvInit]) -> Result<(), BatchError> {
         let n = self.n as usize;
         check_len("mask", n, mask.len())?;
@@ -522,7 +643,10 @@ impl GpuBackend {
             r.put_u(RIN_GEAR_DEPLOY, i, u32::from(gear_pos >= 0.5));
         }
         self.upload_reset_input(&r);
-        self.dispatch_once(&self.reset_pipeline, "reset_explicit_kernel")
+        self.dispatch_once(
+            &[&self.reset_pipeline, &self.obs_masked_pipeline],
+            "reset_explicit_kernel",
+        )
     }
 
     /// Replaces the params of the masked envs, effective at once (the
@@ -542,7 +666,7 @@ impl GpuBackend {
             r.put_params(i, p, hz);
         }
         self.upload_reset_input(&r);
-        self.dispatch_once(&self.params_pipeline, "write_params_kernel")
+        self.dispatch_once(&[&self.params_pipeline], "write_params_kernel")
     }
 
     /// Uploads `[N, ACT_DIM]` raw actions (their f32 bit patterns); the next
@@ -558,7 +682,8 @@ impl GpuBackend {
 
     /// Advances every env by `n_substeps` ticks: `ceil(n/50)` dispatches (at
     /// least one, which applies pending actions even for `n = 0`) in one
-    /// submit, with the new actions applied on the first only.
+    /// submit, with the new actions applied on the first only, followed by
+    /// the observation kernel.
     pub fn step(&mut self, n_substeps: u32) -> Result<(), BatchError> {
         let max = MAX_SUBSTEPS_PER_DISPATCH;
         let chunks = n_substeps.div_ceil(max).max(1);
@@ -593,6 +718,9 @@ impl GpuBackend {
                 pass.set_bind_group(0, &self.bind_group, &[slot * stride]);
                 pass.dispatch_workgroups(self.groups(), 1, 1);
             }
+            pass.set_pipeline(&self.obs_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[0]);
+            pass.dispatch_workgroups(self.groups(), 1, 1);
         }
         self.ctx.queue.submit([enc.finish()]);
         self.actions_pending = false;
@@ -652,5 +780,60 @@ impl GpuBackend {
             })
             .collect();
         Ok(BatchState { envs })
+    }
+
+    /// Reads the `[N, OBS_DIM]` row-major observations.
+    pub fn read_obs(&mut self) -> Result<Vec<f32>, BatchError> {
+        let bytes =
+            self.ctx
+                .read_buffer(&self.obs, 0, 4 * u64::from(OBS_DIM) * u64::from(self.n))?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+}
+
+impl BatchBackend for GpuBackend {
+    fn n_envs(&self) -> u32 {
+        self.n
+    }
+
+    fn name(&self) -> &'static str {
+        "gpu"
+    }
+
+    fn reset(&mut self, mask: &[u32], seeds: &[u64]) -> Result<(), BatchError> {
+        GpuBackend::reset(self, mask, seeds)
+    }
+
+    fn reset_explicit(&mut self, mask: &[u32], inits: &[EnvInit]) -> Result<(), BatchError> {
+        GpuBackend::reset_explicit(self, mask, inits)
+    }
+
+    fn write_params(&mut self, mask: &[u32], params: &[EnvParams]) -> Result<(), BatchError> {
+        GpuBackend::write_params(self, mask, params)
+    }
+
+    fn set_actions(&mut self, actions: &[f32]) -> Result<(), BatchError> {
+        GpuBackend::set_actions(self, actions)
+    }
+
+    fn step(&mut self, n_substeps: u32) -> Result<(), BatchError> {
+        GpuBackend::step(self, n_substeps)
+    }
+
+    fn sync(&mut self) -> Result<(), BatchError> {
+        GpuBackend::sync(self)
+    }
+
+    fn read_state(&mut self) -> Result<BatchState, BatchError> {
+        GpuBackend::read_state(self)
+    }
+
+    fn read_obs(&mut self) -> Result<Vec<f32>, BatchError> {
+        GpuBackend::read_obs(self)
     }
 }
