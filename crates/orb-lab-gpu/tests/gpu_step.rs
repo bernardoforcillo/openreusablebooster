@@ -6,13 +6,15 @@ mod common;
 
 use common::{gear_down_action, open_loop_action};
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
-use orb_lab_gpu::cpu::actuators::{delay_ticks, mass_props};
+use orb_lab_gpu::cpu::actuators::{delay_ticks, loss_onset_tick, mass_props};
 use orb_lab_gpu::cpu::contact::lowest_intact_foot_alt;
 use orb_lab_gpu::cpu::dynamics::{CpuEnv, CpuModel, apply_actions, body_state, substep};
 use orb_lab_gpu::cpu::env::{earth_rate_body, frame_accel, gravity_enu};
 use orb_lab_gpu::gpu::backend::{GpuBackend, device_max_envs, validate_env_count};
 use orb_lab_gpu::layout::{ACT_DIM, FLAG_NONFINITE, MAX_ENVS};
-use orb_lab_gpu::{BatchConfig, BatchError, EnvInit, EnvParams, EnvState, InitialCondition};
+use orb_lab_gpu::{
+    Backend, BatchConfig, BatchError, BatchSim, EnvInit, EnvParams, EnvState, InitialCondition,
+};
 use orb_lab_gpu::{NoiseSigmas, frame::PadFrame};
 use rayon::prelude::*;
 
@@ -96,6 +98,7 @@ fn tile(a: [f32; AD], n: usize) -> Vec<f32> {
 fn cpu_write_params(m: &CpuModel, e: &mut CpuEnv, p: &EnvParams) {
     e.params = p.clone();
     e.delay_ticks = delay_ticks(p.cmd_delay_s, m.cfg.physics_hz);
+    e.loss_onset_tick = loss_onset_tick(p.thrust_loss_onset_s, m.cfg.physics_hz);
     e.throttle.tau = p.throttle_tau_s;
     e.throttle.ignition_delay = p.ignition_delay_s;
     e.gimbal.tau = p.gimbal_tau_s;
@@ -655,5 +658,138 @@ fn gpu_nonfinite_env_isolated() {
     for i in (0..8).filter(|&i| i != 3) {
         assert_eq!(sa.envs[i], sb.envs[i], "env {i}");
         assert_eq!(sa.envs[i].flags & FLAG_NONFINITE, 0);
+    }
+}
+
+// ---- Piano 5b Task 1: propellant offset and thrust-loss onset ----
+
+/// The ticks at which the constant-burn comparison samples the state.
+fn burn_sample_ticks() -> Vec<u32> {
+    let mut t = vec![1, 2, 3, 10, 100];
+    t.extend((1..=6).map(|k| 1000 * k));
+    t
+}
+
+#[test]
+fn gpu_prop_matches_cpu_over_a_constant_burn() {
+    let Some(ctx) = common::gpu() else { return };
+    let cfg = common::booster();
+    let m = CpuModel::new(&cfg).expect("model");
+    let thr = [0.6f32, 0.7, 0.8, 1.0];
+    let inits: Vec<EnvInit> = (0..thr.len())
+        .map(|i| init(landing_ic(), quiet_params(&cfg), i as u64))
+        .collect();
+    assert_eq!(inits[0].ic.prop_mass_kg, 5830.0);
+    let mut g = backend(ctx, &cfg, &inits);
+    let mut c = twins(&m, &inits);
+    let a: Vec<f32> = thr.iter().flat_map(|&t| [1.0, t, 0.0, 0.0, 0.0]).collect();
+    g.set_actions(&a).expect("set_actions");
+    cpu_apply(&m, &mut c, &a);
+    let mut tick = 0u32;
+    let mut worst = 0.0f64;
+    for target in burn_sample_ticks() {
+        let n = target - tick;
+        g.step(n).expect("step");
+        cpu_run(&m, &mut c, n);
+        tick = target;
+        let s = g.read_state().expect("read_state");
+        for (i, t) in thr.iter().enumerate() {
+            let (gs, cs) = (&s.envs[i], c[i].to_state());
+            assert_eq!(gs.tick, tick);
+            let dprop = gs.prop_mass - cs.prop_mass;
+            let dthr = gs.throttle_level - cs.throttle_level;
+            println!(
+                "throttle {t} tick {tick:5}: cpu prop {:.6} kg, dprop {dprop:+.3e} kg, dlevel {dthr:+.3e}",
+                cs.prop_mass
+            );
+            worst = worst.max(dprop.abs());
+            assert!(
+                dprop.abs() <= 1.0e-3,
+                "throttle {t} tick {tick}: dprop {dprop:e} kg"
+            );
+        }
+    }
+    println!("constant burn: worst |dprop| {worst:.3e} kg");
+}
+
+/// The per-tick propellant decrements of ticks `0..ticks` on `backend`, for
+/// one env flying a full-throttle burn with `ignition_delay_s = 0`,
+/// `throttle_tau_s = 0`, `thrust_loss_factor = 0.5` and the given onset
+/// (written with `write_params`).
+fn prop_decrements(backend: Backend, onset_s: f64, ticks: u32) -> Option<Vec<f64>> {
+    let cfg = common::booster();
+    let mut b = match BatchSim::new(&cfg, 1, backend) {
+        Ok(b) => b,
+        Err(BatchError::NoAdapter(reason)) => {
+            if std::env::var("ORB_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("ORB_REQUIRE_GPU=1 but no usable GPU adapter: {reason}");
+            }
+            println!("SKIP: no GPU adapter ({reason})");
+            return None;
+        }
+        Err(e) => panic!("BatchSim: {e}"),
+    };
+    let p = quiet_params(&cfg);
+    b.reset_explicit(&[1], &[init(landing_ic(), p.clone(), 7)])
+        .expect("reset_explicit");
+    let p = EnvParams {
+        ignition_delay_s: 0.0,
+        throttle_tau_s: 0.0,
+        thrust_loss_factor: 0.5,
+        thrust_loss_onset_s: onset_s,
+        ..p
+    };
+    b.write_params(&[1], &[p]).expect("write_params");
+    b.set_actions(&[1.0, 1.0, 0.0, 0.0, 0.0])
+        .expect("set_actions");
+    let mut prop = b.read_state().expect("read_state").envs[0].prop_mass;
+    let mut out = Vec::new();
+    for k in 0..ticks {
+        b.step(1).expect("step");
+        let s = b.read_state().expect("read_state").envs[0].clone();
+        assert_eq!(s.tick, k + 1);
+        out.push(prop - s.prop_mass);
+        prop = s.prop_mass;
+    }
+    Some(out)
+}
+
+#[test]
+fn thrust_loss_onset_is_an_integer_tick() {
+    assert_eq!(loss_onset_tick(0.0025, 1000), 3);
+    assert_eq!(loss_onset_tick(0.003, 1000), 3);
+    assert_eq!(loss_onset_tick(0.003 + 1e-10, 1000), 3);
+    assert_eq!(loss_onset_tick(0.0, 1000), 0);
+    assert_eq!(loss_onset_tick(1.0e9, 1000), u32::MAX);
+
+    // (onset, first halved tick); `None` = never halved.
+    let cases = [
+        (0.0025, Some(3usize)),
+        (0.003, Some(3)),
+        (0.003 + 1e-10, Some(3)),
+        (1.0e9, None),
+    ];
+    for backend in [Backend::Cpu, Backend::Gpu] {
+        for (onset, first) in cases {
+            let Some(d) = prop_decrements(backend, onset, 7) else {
+                return;
+            };
+            println!("{backend:?} onset {onset}: decrements {d:?}");
+            // Tick 0 lights at the minimum throttle; ticks 1.. run at full
+            // throttle, halved from the onset tick on.
+            let full = d[1];
+            assert!(full > 0.1, "{backend:?}: no burn ({full})");
+            for (k, &dk) in d.iter().enumerate().skip(1) {
+                let want = if first.is_some_and(|f| k >= f) {
+                    0.5 * full
+                } else {
+                    full
+                };
+                assert!(
+                    (dk - want).abs() <= 1e-3 * full,
+                    "{backend:?} onset {onset} tick {k}: decrement {dk} want {want}"
+                );
+            }
+        }
     }
 }

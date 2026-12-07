@@ -333,6 +333,15 @@ fn cross_validate(n_runs: u32) {
         [1.0, 0.05, 8.7e-4, 1e-3, 1.0],
         [2e-3, 0.5, 0.1, 2.0, 1.0],
     );
+    // Regression bounds, about 10x the measured worst (Piano 5b Task 1):
+    // pos 4.9e-3, vel 1.3e-3, att 6.6e-5, omega 3.3e-5; touchdown t 9.3e-5,
+    // vel 1.7e-3, tilt 1.3e-3 deg, offset 0.018; prop 3.3e-4 kg after the
+    // compensated throttle lag (3.38e-3 kg before).
+    wg.check(
+        "GPU regression",
+        [5.0e-2, 1.5e-2, 7.0e-4, 3.5e-4, 3.3e-3],
+        [1.0e-3, 2.0e-2, 1.5e-2, 0.2, 3.3e-3],
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@
 
 use crate::backend::BatchBackend;
 use crate::config::{BatchConfig, EnvInit, EnvParams};
-use crate::cpu::actuators::delay_ticks;
+use crate::cpu::actuators::{delay_ticks, loss_onset_tick};
 use crate::cpu::dynamics::{CpuEnv, CpuModel, apply_actions, substep};
 use crate::cpu::obs::observe;
 use crate::cpu::reset::sample_init;
@@ -158,10 +158,11 @@ impl BatchBackend for CpuBackend {
     }
 
     /// Replaces the parameters of every masked env at once: `params`,
-    /// `delay_ticks` and the actuator constants `throttle.tau`,
-    /// `throttle.ignition_delay` and `gimbal.tau` (the GPU rewrites the
-    /// `PF_*` rows, `SU_IGN_TICKS` and `SU_DELAY_TICKS`). The rest of the
-    /// state, including `since_action`, is kept. Observations are unchanged
+    /// `delay_ticks`, `loss_onset_tick` and the actuator constants
+    /// `throttle.tau`, `throttle.ignition_delay` and `gimbal.tau` (the GPU
+    /// rewrites the `PF_*` rows, `SU_IGN_TICKS`, `SU_DELAY_TICKS` and
+    /// `SU_LOSS_ONSET_TICK`). The rest of the state, including
+    /// `since_action`, is kept. Observations are unchanged
     /// until the next `step` or reset.
     fn write_params(&mut self, mask: &[u32], params: &[EnvParams]) -> Result<(), BatchError> {
         check_len("mask", self.n(), mask.len())?;
@@ -178,6 +179,7 @@ impl BatchBackend for CpuBackend {
             .for_each(|((env, p), _)| {
                 env.params = p.clone();
                 env.delay_ticks = delay_ticks(p.cmd_delay_s, hz);
+                env.loss_onset_tick = loss_onset_tick(p.thrust_loss_onset_s, hz);
                 env.throttle.tau = p.throttle_tau_s;
                 env.throttle.ignition_delay = p.ignition_delay_s.max(0.0);
                 env.gimbal.tau = p.gimbal_tau_s;

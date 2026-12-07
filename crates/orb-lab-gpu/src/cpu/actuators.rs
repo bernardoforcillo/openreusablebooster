@@ -90,6 +90,15 @@ pub fn ignition_ticks(ignition_delay_s: f64, physics_hz: u32) -> u32 {
         .max(0.0) as u32
 }
 
+/// Thrust-loss onset in ticks: `ceil(onset·hz − 1e-6)`, at least 0 and
+/// saturating at `u32::MAX` ("never"). The loss applies on every tick with
+/// `tick >= loss_onset_tick` (Piano 5b Decision 8).
+pub fn loss_onset_tick(thrust_loss_onset_s: f64, physics_hz: u32) -> u32 {
+    (thrust_loss_onset_s * f64::from(physics_hz) - 1e-6)
+        .ceil()
+        .max(0.0) as u32
+}
+
 /// Command delay in ticks: `round(delay·hz)` (Decision 11).
 pub fn delay_ticks(cmd_delay_s: f64, physics_hz: u32) -> u32 {
     (cmd_delay_s * f64::from(physics_hz)).round().max(0.0) as u32
@@ -115,17 +124,20 @@ pub struct EngineInput {
     pub p_amb: f64,
     /// Remaining propellant, kg.
     pub prop_mass: f64,
-    /// Episode time, s (thrust-loss onset).
-    pub t: f64,
+    /// Tick index at the start of this tick.
+    pub tick: u32,
+    /// First tick of the thrust loss, `loss_onset_tick(thrust_loss_onset_s,
+    /// hz)` (`u32::MAX` = never).
+    pub loss_onset_tick: u32,
     /// Tick length, s.
     pub dt: f64,
 }
 
 /// The engine of `v` with the per-env thrust and Isp of `p`, evaluated as
 /// `sim-core` does within a tick (sim.rs `forces`): `LinearEngine::output`,
-/// times the thrust-loss factor from `thrust_loss_onset_s` on (as
-/// `DegradedEngine`), clamped to `>= 0`, then scaled by
-/// `k = prop/(mdot·dt)` when the tick's flow exhausts the propellant.
+/// times the thrust-loss factor on every tick with `tick >= loss_onset_tick`
+/// (as `DegradedEngine`, in integer ticks), clamped to `>= 0`, then scaled
+/// by `k = prop/(mdot·dt)` when the tick's flow exhausts the propellant.
 pub fn engine_tick(v: &VehicleConfig, p: &EnvParams, inp: &EngineInput) -> EngineTick {
     let engine = LinearEngine {
         thrust_vac: p.thrust_vac_n,
@@ -133,7 +145,7 @@ pub fn engine_tick(v: &VehicleConfig, p: &EnvParams, inp: &EngineInput) -> Engin
         ..v.engine()
     };
     let mut out = engine.output(inp.level, inp.p_amb, inp.prop_mass);
-    if inp.t >= p.thrust_loss_onset_s {
+    if inp.tick >= inp.loss_onset_tick {
         out.thrust *= p.thrust_loss_factor;
         out.mdot *= p.thrust_loss_factor;
     }

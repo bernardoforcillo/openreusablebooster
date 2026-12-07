@@ -12,7 +12,7 @@ use super::context::GpuContext;
 use super::shader::create_module;
 use crate::backend::BatchBackend;
 use crate::config::{BatchConfig, EnvInit, EnvParams, InitialCondition};
-use crate::cpu::actuators::{delay_ticks, ignition_ticks};
+use crate::cpu::actuators::{delay_ticks, ignition_ticks, loss_onset_tick};
 use crate::error::BatchError;
 use crate::frame::PadFrame;
 use crate::layout::{
@@ -20,11 +20,11 @@ use crate::layout::{
     PF_DRY_CG_X, PF_DRY_MASS, PF_GIMBAL_TAU, PF_INERTIA_SCALE, PF_ISP_VAC, PF_LOSS_FACTOR,
     PF_LOSS_ONSET, PF_SIGMA_ACCEL, PF_SIGMA_ALT, PF_SIGMA_ATT, PF_SIGMA_GYRO, PF_SIGMA_POS,
     PF_SIGMA_VEL, PF_THROTTLE_TAU, PF_THRUST_VAC, PF_WIND, RIN_DELAY_TICKS, RIN_F_COUNT,
-    RIN_GEAR_DEPLOY, RIN_GEAR_POS, RIN_IGN_TICKS, RIN_KEY0, RIN_KEY1, RIN_MASK, RIN_OMEGA,
-    RIN_PARAMS, RIN_POS, RIN_PROP, RIN_Q, RIN_U_COUNT, RIN_VEL, SF_COUNT, SF_GEAR_POS, SF_GIMBAL,
-    SF_LEG_LOAD, SF_OMEGA, SF_POS, SF_POS_LO, SF_PROP, SF_PROP_LO, SF_Q, SF_SPEC_FORCE,
-    SF_THR_LEVEL, SF_VEL, SF_VEL_LO, SU_CONTACT_COUNT, SU_COUNT, SU_EPISODE, SU_FLAGS, SU_INVALID,
-    SU_TICK, WORKGROUP_SIZE,
+    RIN_GEAR_DEPLOY, RIN_GEAR_POS, RIN_IGN_TICKS, RIN_KEY0, RIN_KEY1, RIN_LOSS_ONSET_TICK,
+    RIN_MASK, RIN_OMEGA, RIN_PARAMS, RIN_POS, RIN_PROP, RIN_Q, RIN_U_COUNT, RIN_VEL, SF_COUNT,
+    SF_GEAR_POS, SF_GIMBAL, SF_LEG_LOAD, SF_OMEGA, SF_POS, SF_POS_LO, SF_PROP, SF_PROP_LO, SF_Q,
+    SF_SPEC_FORCE, SF_THR_LEVEL, SF_THR_LEVEL_LO, SF_VEL, SF_VEL_LO, SU_CONTACT_COUNT, SU_COUNT,
+    SU_EPISODE, SU_FLAGS, SU_INVALID, SU_TICK, WORKGROUP_SIZE,
 };
 use crate::rng::key_from_seed;
 use crate::state::{BatchState, EnvState};
@@ -218,6 +218,11 @@ impl ResetInput {
         }
         self.put_u(RIN_IGN_TICKS, env, ignition_ticks(p.ignition_delay_s, hz));
         self.put_u(RIN_DELAY_TICKS, env, delay_ticks(p.cmd_delay_s, hz));
+        self.put_u(
+            RIN_LOSS_ONSET_TICK,
+            env,
+            loss_onset_tick(p.thrust_loss_onset_s, hz),
+        );
     }
 }
 
@@ -579,6 +584,7 @@ impl GpuBackend {
         check_len("mask", n, mask.len())?;
         check_len("seeds", n, seeds.len())?;
         let ign = ignition_ticks(self.cfg.nominal.ignition_delay_s, self.cfg.physics_hz);
+        let onset = loss_onset_tick(self.cfg.nominal.thrust_loss_onset_s, self.cfg.physics_hz);
         let mut u = vec![0u32; RIN_U_COUNT as usize * n];
         for (i, (&m, &seed)) in mask.iter().zip(seeds).enumerate() {
             if m == 0 {
@@ -589,6 +595,7 @@ impl GpuBackend {
             u[RIN_KEY0 as usize * n + i] = key[0];
             u[RIN_KEY1 as usize * n + i] = key[1];
             u[RIN_IGN_TICKS as usize * n + i] = ign;
+            u[RIN_LOSS_ONSET_TICK as usize * n + i] = onset;
         }
         self.ctx
             .queue
@@ -646,7 +653,8 @@ impl GpuBackend {
     }
 
     /// Replaces the params of the masked envs, effective at once (the
-    /// `PF_*` rows, ignition and delay ticks; the state is kept).
+    /// `PF_*` rows, ignition, delay and thrust-loss onset ticks; the state
+    /// is kept).
     pub fn write_params(&mut self, mask: &[u32], params: &[EnvParams]) -> Result<(), BatchError> {
         let n = self.n as usize;
         check_len("mask", n, mask.len())?;
@@ -676,13 +684,16 @@ impl GpuBackend {
         Ok(())
     }
 
-    /// Advances every env by `n_substeps` ticks: `ceil(n/50)` dispatches (at
-    /// least one, which applies pending actions even for `n = 0`) in one
-    /// submit, with the new actions applied on the first only, followed by
-    /// the observation kernel.
+    /// Advances every env by `n_substeps` ticks: `ceil(n/50)` dispatches in
+    /// one submit, with the new actions applied on the first only, followed
+    /// by the observation kernel. `step(0)` is a no-op, as on the CPU: it
+    /// encodes nothing and pending actions stay pending.
     pub fn step(&mut self, n_substeps: u32) -> Result<(), BatchError> {
+        if n_substeps == 0 {
+            return Ok(());
+        }
         let max = MAX_SUBSTEPS_PER_DISPATCH;
-        let chunks = n_substeps.div_ceil(max).max(1);
+        let chunks = n_substeps.div_ceil(max);
         let first = n_substeps.min(max);
         let last = n_substeps - max * (chunks - 1);
         self.write_uniforms(&[
@@ -757,7 +768,7 @@ impl GpuBackend {
                     q_eb: [x(SF_Q), x(SF_Q + 1), x(SF_Q + 2), x(SF_Q + 3)],
                     omega_b: v3(SF_OMEGA),
                     prop_mass: comp(SF_PROP, SF_PROP_LO),
-                    throttle_level: x(SF_THR_LEVEL),
+                    throttle_level: comp(SF_THR_LEVEL, SF_THR_LEVEL_LO),
                     gimbal: [x(SF_GIMBAL), x(SF_GIMBAL + 1)],
                     gear_pos: x(SF_GEAR_POS),
                     spec_force_b: v3(SF_SPEC_FORCE),

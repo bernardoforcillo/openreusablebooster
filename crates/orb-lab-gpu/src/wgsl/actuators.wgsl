@@ -94,6 +94,8 @@ fn gimbal_update(a: vec2<f32>, cmd: vec2<f32>, tau: f32, dt: f32) -> vec2<f32> {
 
 struct ThrottleState {
     level: f32,
+    // Compensation residual of `level` (the level is `level + lo`).
+    lo: f32,
     on_ticks: u32,
     lit: u32,
 }
@@ -102,20 +104,28 @@ struct ThrottleState {
 // off (and reset) when !engine_on or thr <= 0; while unlit, on_ticks += 1
 // and the engine lights at TAB_MIN_THROTTLE on the update where
 // on_ticks >= ign_ticks; once lit, a first-order step towards min(thr, 1).
+// The step is added to the compensated pair (level, lo): in plain f32 the
+// lag stops once (cmd - level) * k is below half an ulp of the level, about
+// 3e-6 below the command at tau = 0.1 s and 1 kHz, a constant mdot excess
+// of about 9e-4 kg/s that the propellant integrates (Piano 5b Task 1).
 fn throttle_update(s: ThrottleState, engine_on: bool, thr: f32, tau: f32, ign_ticks: u32, dt: f32) -> ThrottleState {
     if (!engine_on || thr <= 0.0) {
-        return ThrottleState(0.0, 0u, 0u);
+        return ThrottleState(0.0, 0.0, 0u, 0u);
     }
     if (s.lit == 0u) {
         let n = min(s.on_ticks, 0xfffffffeu) + 1u;
         if (n >= ign_ticks) {
-            return ThrottleState(clamp(tabv(TAB_MIN_THROTTLE), 0.0, 1.0), n, 1u);
+            return ThrottleState(clamp(tabv(TAB_MIN_THROTTLE), 0.0, 1.0), 0.0, n, 1u);
         }
-        return ThrottleState(0.0, n, 0u);
+        return ThrottleState(0.0, 0.0, n, 0u);
     }
     let cmd = min(thr, 1.0);
     let k = act_lag_gain(max(dt, 0.0), tau);
-    return ThrottleState(s.level + (cmd - s.level) * k, s.on_ticks, 1u);
+    // `opaque` keeps the driver from reassociating the gap into
+    // `cmd - (level + lo)`, which rounds `lo` away (measured: the lag then
+    // stops at `lo` with `level == cmd`).
+    let c = add_comp(s.level, s.lo, (opaque(cmd - s.level) - s.lo) * k);
+    return ThrottleState(c.x, c.y, s.on_ticks, 1u);
 }
 
 struct EngineArgs {
@@ -124,14 +134,14 @@ struct EngineArgs {
     prop: f32,
     thrust_vac: f32,
     isp_vac: f32,
-    t: f32,
+    tick: u32,
     loss_factor: f32,
-    loss_onset: f32,
+    loss_onset_tick: u32,
     dt: f32,
 }
 
-// LinearEngine::output, the thrust loss from loss_onset on, clamp to >= 0,
-// and the exhaustion scaling k = prop/(mdot dt) (sim.rs `forces`).
+// LinearEngine::output, the thrust loss on every tick >= loss_onset_tick,
+// clamp to >= 0, and the exhaustion scaling k = prop/(mdot dt) (sim.rs `forces`).
 // Returns (thrust, mdot, exhausts 0/1).
 fn engine_tick(e: EngineArgs) -> vec3<f32> {
     var thrust = 0.0;
@@ -141,7 +151,7 @@ fn engine_tick(e: EngineArgs) -> vec3<f32> {
         thrust = thr * e.thrust_vac - e.p_amb * tabv(TAB_EXIT_AREA);
         mdot = thr * e.thrust_vac / (e.isp_vac * G0);
     }
-    if (e.t >= e.loss_onset) {
+    if (e.tick >= e.loss_onset_tick) {
         thrust = thrust * e.loss_factor;
         mdot = mdot * e.loss_factor;
     }
@@ -268,16 +278,16 @@ fn probe_gimbal(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // In: level (f32), on_ticks, lit, engine_on (u32), thr, tau (f32),
-// ign (u32), dt (f32), n (u32). Out: level (f32 bits), on_ticks, lit after
-// n updates.
+// ign (u32), dt (f32), n (u32), lo (f32). Out: level (f32 bits), on_ticks,
+// lit, lo (f32 bits) after n updates.
 @compute @workgroup_size(64)
 fn probe_throttle(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= PU.n_items) {
         return;
     }
-    let b = 9u * i;
-    var s = ThrottleState(act_in(b), probe_in[b + 1u], probe_in[b + 2u]);
+    let b = 10u * i;
+    var s = ThrottleState(act_in(b), act_in(b + 9u), probe_in[b + 1u], probe_in[b + 2u]);
     let on = probe_in[b + 3u] != 0u;
     let thr = act_in(b + 4u);
     let tau = act_in(b + 5u);
@@ -291,10 +301,11 @@ fn probe_throttle(@builtin(global_invocation_id) gid: vec3<u32>) {
     probe_out[o] = bitcast<u32>(s.level);
     probe_out[o + 1u] = s.on_ticks;
     probe_out[o + 2u] = s.lit;
+    probe_out[o + 3u] = bitcast<u32>(s.lo);
 }
 
-// In: the 9 EngineArgs fields (f32 bits). Out: thrust, mdot (f32 bits),
-// exhausts (u32 0/1).
+// In: the 9 EngineArgs fields (f32 bits; tick and loss_onset_tick as u32).
+// Out: thrust, mdot (f32 bits), exhausts (u32 0/1).
 @compute @workgroup_size(64)
 fn probe_engine(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -308,9 +319,9 @@ fn probe_engine(@builtin(global_invocation_id) gid: vec3<u32>) {
         act_in(b + 2u),
         act_in(b + 3u),
         act_in(b + 4u),
-        act_in(b + 5u),
+        probe_in[b + 5u],
         act_in(b + 6u),
-        act_in(b + 7u),
+        probe_in[b + 7u],
         act_in(b + 8u),
     ));
     let o = PU.out_stride * i;

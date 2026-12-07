@@ -166,6 +166,7 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     var prop = sf[dyn_ix(SF_PROP, e)];
     var prop_lo = sf[dyn_ix(SF_PROP_LO, e)];
     var level = sf[dyn_ix(SF_THR_LEVEL, e)];
+    var level_lo = sf[dyn_ix(SF_THR_LEVEL_LO, e)];
     var gimbal = vec2<f32>(sf[dyn_ix(SF_GIMBAL, e)], sf[dyn_ix(SF_GIMBAL + 1u, e)]);
     var gear_pos = sf[dyn_ix(SF_GEAR_POS, e)];
     var cmd_thr = sf[dyn_ix(SF_CMD_THROTTLE, e)];
@@ -191,6 +192,7 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     var since = su[dyn_ix(SU_SINCE_ACTION, e)];
     let ign_ticks = su[dyn_ix(SU_IGN_TICKS, e)];
     let delay = su[dyn_ix(SU_DELAY_TICKS, e)];
+    let loss_onset_tick = su[dyn_ix(SU_LOSS_ONSET_TICK, e)];
     var probe_since = su[dyn_ix(SU_PROBE_SINCE, e)];
 
     let dry_mass = dyn_pf(PF_DRY_MASS, e);
@@ -204,7 +206,6 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let throttle_tau = dyn_pf(PF_THROTTLE_TAU, e);
     let gimbal_tau = dyn_pf(PF_GIMBAL_TAU, e);
     let loss_factor = dyn_pf(PF_LOSS_FACTOR, e);
-    let loss_onset = dyn_pf(PF_LOSS_ONSET, e);
 
     // New actions (Decisions 10 and 11): prev_cmd = cmd, cmd = sanitized,
     // invalid += n (saturating), since_action = 0.
@@ -251,7 +252,7 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         // (4) Actuators.
         gimbal = gimbal_update(gimbal, eff_gim, gimbal_tau, dt);
         let ts = throttle_update(
-            ThrottleState(level, on_ticks, lit),
+            ThrottleState(level, level_lo, on_ticks, lit),
             (eff_bits & CMD_BIT_ENGINE) != 0u,
             eff_thr,
             throttle_tau,
@@ -259,15 +260,16 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
             dt,
         );
         level = ts.level;
+        level_lo = ts.lo;
         on_ticks = ts.on_ticks;
         lit = ts.lit;
         gear_pos = gear_update(gear_pos, (eff_bits & CMD_BIT_GEAR) != 0u, dt);
         let locked = gear_pos == 1.0;
 
-        // (5) Engine at the tick-start ambient pressure; thrust loads.
+        // (5) Engine at the tick-start ambient pressure, with the thrust loss
+        // from loss_onset_tick on; thrust loads.
         let air0 = atmosphere(alt_sphere(p));
-        let t = f32(tick) / U.hz;
-        let et = engine_tick(EngineArgs(level, air0.y, prop, thrust_vac, isp_vac, t, loss_factor, loss_onset, dt));
+        let et = engine_tick(EngineArgs(level, air0.y, prop, thrust_vac, isp_vac, tick, loss_factor, loss_onset_tick, dt));
         let tl = thrust_loads(et.x, gimbal, mp.cg_x);
 
         // (6) RK4 on tick-local increments: n_sub sub-steps when the gear is
@@ -361,6 +363,7 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     sf[dyn_ix(SF_PROP, e)] = prop;
     sf[dyn_ix(SF_PROP_LO, e)] = prop_lo;
     sf[dyn_ix(SF_THR_LEVEL, e)] = level;
+    sf[dyn_ix(SF_THR_LEVEL_LO, e)] = level_lo;
     sf[dyn_ix(SF_GIMBAL, e)] = gimbal.x;
     sf[dyn_ix(SF_GIMBAL + 1u, e)] = gimbal.y;
     sf[dyn_ix(SF_GEAR_POS, e)] = gear_pos;

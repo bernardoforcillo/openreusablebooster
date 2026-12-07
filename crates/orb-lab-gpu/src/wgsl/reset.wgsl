@@ -2,12 +2,12 @@
 // `rin_u[RIN_MASK * N + i] != 0` are touched.
 //
 // - `reset_explicit_kernel`: the host fills the field-major `rin_f` (initial
-//   state and params) and `rin_u` (mask, key, ignition and delay ticks, gear
-//   bit).
+//   state and params) and `rin_u` (mask, key, ignition, delay and
+//   thrust-loss onset ticks, gear bit).
 // - `reset_sample_kernel`: the default event sampler (Decision 16). The host
-//   fills only the mask, the key and `RIN_IGN_TICKS` of `rin_u`; the
-//   envelope, the randomization and the nominal params come from the `RS`
-//   uniform, and every draw from Philox blocks
+//   fills only the mask, the key, `RIN_IGN_TICKS` and `RIN_LOSS_ONSET_TICK`
+//   of `rin_u`; the envelope, the randomization and the nominal params come
+//   from the `RS` uniform, and every draw from Philox blocks
 //   `(env, episode, 0, PURPOSE_RESET << 24 | b)` as in `cpu::reset`.
 
 // Sampler constants, written once by the host (f64 values rounded to f32).
@@ -45,6 +45,7 @@ fn rs_write_params(e: u32) {
     }
     su[rs_ix(SU_IGN_TICKS, e)] = rin_u[rs_ix(RIN_IGN_TICKS, e)];
     su[rs_ix(SU_DELAY_TICKS, e)] = rin_u[rs_ix(RIN_DELAY_TICKS, e)];
+    su[rs_ix(SU_LOSS_ONSET_TICK, e)] = rin_u[rs_ix(RIN_LOSS_ONSET_TICK, e)];
 }
 
 // Initial kinematics of one reset.
@@ -83,6 +84,7 @@ fn rs_apply(e: u32, k: ResetKin, key: vec2<u32>, delay: u32, gear_deploy: bool) 
     sf[rs_ix(SF_PROP, e)] = k.prop;
     sf[rs_ix(SF_PROP_LO, e)] = 0.0;
     sf[rs_ix(SF_THR_LEVEL, e)] = 0.0;
+    sf[rs_ix(SF_THR_LEVEL_LO, e)] = 0.0;
     sf[rs_ix(SF_GEAR_POS, e)] = k.gear_pos;
     sf[rs_ix(SF_CMD_THROTTLE, e)] = 0.0;
     sf[rs_ix(SF_PREV_THROTTLE, e)] = 0.0;
@@ -136,8 +138,8 @@ fn reset_explicit_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     rs_write_params(e);
 }
 
-// Masked parameter write, effective at once: the PF_* rows, SU_IGN_TICKS and
-// SU_DELAY_TICKS only.
+// Masked parameter write, effective at once: the PF_* rows, SU_IGN_TICKS,
+// SU_DELAY_TICKS and SU_LOSS_ONSET_TICK only.
 @compute @workgroup_size(64)
 fn write_params_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let e = gid.x;
@@ -267,6 +269,7 @@ fn reset_sample_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let delay = u32(floor(RS.c.w * u4.w * U.hz + 0.5));
     su[rs_ix(SU_IGN_TICKS, e)] = rin_u[rs_ix(RIN_IGN_TICKS, e)];
     su[rs_ix(SU_DELAY_TICKS, e)] = delay;
+    su[rs_ix(SU_LOSS_ONSET_TICK, e)] = rin_u[rs_ix(RIN_LOSS_ONSET_TICK, e)];
 
     rs_apply(e, k, key, delay, k.gear_pos >= 0.5);
 }

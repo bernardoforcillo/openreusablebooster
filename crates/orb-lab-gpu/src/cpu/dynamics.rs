@@ -10,7 +10,7 @@
 
 use crate::config::{BatchConfig, EnvInit, EnvParams};
 use crate::cpu::actuators::{
-    Command, EngineInput, delay_ticks, engine_tick, mass_props, sanitize_action,
+    Command, EngineInput, delay_ticks, engine_tick, loss_onset_tick, mass_props, sanitize_action,
 };
 use crate::cpu::aero::{AeroInput, aero_loads_scaled};
 use crate::cpu::contact::{
@@ -83,6 +83,9 @@ pub struct CpuEnv {
     /// Ticks since the last `apply_actions` (saturating).
     pub since_action: u32,
     pub delay_ticks: u32,
+    /// First tick of the thrust loss, `loss_onset_tick(params.
+    /// thrust_loss_onset_s, hz)`.
+    pub loss_onset_tick: u32,
     pub params: EnvParams,
     pub tick: u32,
     pub episode_id: u32,
@@ -129,6 +132,7 @@ impl CpuEnv {
             prev_cmd: safe,
             since_action: delay,
             delay_ticks: delay,
+            loss_onset_tick: loss_onset_tick(p.thrust_loss_onset_s, m.cfg.physics_hz),
             params: p.clone(),
             tick: 0,
             episode_id,
@@ -298,14 +302,15 @@ fn is_finite(k: &Kinematics) -> bool {
         && k.prop_mass.is_finite()
 }
 
-/// Advances `env` by one tick, `t = tick / hz`, in this order (Task 10
+/// Advances `env` by one tick, in this order (Task 10
 /// copies it into WGSL):
 /// 1. A `FLAG_NONFINITE` env only advances `tick` (Decision 15).
 /// 2. `eff = prev_cmd` while `since_action < delay_ticks`, else `cmd`;
 ///    `since_action` saturating `+1`.
 /// 3. Mass properties at tick start.
 /// 4. Gimbal, throttle and gear actuators; `locked = gear_pos == 1.0`.
-/// 5. Engine at the tick-start ambient pressure; thrust loads.
+/// 5. Engine at the tick-start ambient pressure, with the thrust loss from
+///    `loss_onset_tick` on; thrust loads.
 /// 6. One RK4 step of `dt`, or `n_sub` steps of `dt / n_sub` when the gear is
 ///    locked and the lowest intact foot of the tick-start state is below
 ///    `CONTACT_SUBSTEP_GATE_M`; stage 1 of the first step gives
@@ -325,7 +330,6 @@ pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
     }
     let v = &m.cfg.vehicle;
     let dt = m.dt;
-    let t = f64::from(env.tick) / f64::from(m.cfg.physics_hz);
 
     // (2)
     let eff = if env.since_action < env.delay_ticks {
@@ -359,7 +363,8 @@ pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
             level,
             p_amb: air0.pressure,
             prop_mass: env.kin.prop_mass,
-            t,
+            tick: env.tick,
+            loss_onset_tick: env.loss_onset_tick,
             dt,
         },
     );

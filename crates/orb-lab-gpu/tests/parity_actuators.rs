@@ -8,7 +8,8 @@ use common::{f2u, max_rel, u2f};
 use msgs::CommandFrame;
 use orb_lab_gpu::EnvParams;
 use orb_lab_gpu::cpu::actuators::{
-    Command, EngineInput, delay_ticks, engine_tick, ignition_ticks, mass_props, sanitize_action,
+    Command, EngineInput, delay_ticks, engine_tick, ignition_ticks, loss_onset_tick, mass_props,
+    sanitize_action,
 };
 use orb_lab_gpu::gpu::context::GpuContext;
 use orb_lab_gpu::gpu::probe::ProbeRunner;
@@ -268,11 +269,13 @@ fn gpu_throttle_sequence_matches_actuator() {
         .iter()
         .map(|p| ignition_ticks(p.delay, HZ))
         .collect();
-    // (level, on_ticks, lit) per profile.
-    let mut gpu = vec![(0.0f32, 0u32, 0u32); n];
+    // (level, on_ticks, lit, lo) per profile.
+    let mut gpu = vec![(0.0f32, 0u32, 0u32, 0.0f32); n];
     let mut lit_ticks: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut worst = 0.0f64;
-    for k in 0..1000u32 {
+    // 3 s: past the point (about 1.2 s after ignition) where a plain f32 lag
+    // stops moving, about 3e-6 below the command (Piano 5b Task 1).
+    for k in 0..3000u32 {
         let mut cmds = Vec::new();
         let mut input = Vec::new();
         for (j, p) in profiles.iter().enumerate() {
@@ -289,24 +292,31 @@ fn gpu_throttle_sequence_matches_actuator() {
                 ign[j],
                 (DT as f32).to_bits(),
                 1,
+                s.3.to_bits(),
             ]);
             cmds.push(c);
         }
         let out = r
-            .run(&ctx, "probe_throttle", &input, n as u32, 3)
+            .run(&ctx, "probe_throttle", &input, n as u32, 4)
             .expect("probe_throttle");
         for j in 0..n {
             let was_lit = gpu[j].2 != 0;
-            gpu[j] = (f32::from_bits(out[3 * j]), out[3 * j + 1], out[3 * j + 2]);
+            gpu[j] = (
+                f32::from_bits(out[4 * j]),
+                out[4 * j + 1],
+                out[4 * j + 2],
+                f32::from_bits(out[4 * j + 3]),
+            );
             let want = cpu[j].update(cmds[j].engine_on, cmds[j].throttle, DT);
             let lit = gpu[j].2 != 0;
             assert_eq!(lit, want > 0.0, "profile {j} tick {k}: lit");
             if lit && !was_lit {
                 lit_ticks[j].push(k);
             }
-            let d = (f64::from(gpu[j].0) - want).abs();
+            let level = f64::from(gpu[j].0) + f64::from(gpu[j].3);
+            let d = (level - want).abs();
             worst = worst.max(d);
-            assert!(d <= 1e-6, "profile {j} tick {k}: {} vs {want}", gpu[j].0);
+            assert!(d <= 1e-6, "profile {j} tick {k}: {level} vs {want}");
         }
     }
     println!("gpu throttle: lit ticks {lit_ticks:?}, worst |d level| = {worst:e}");
@@ -316,15 +326,18 @@ fn gpu_throttle_sequence_matches_actuator() {
     assert_eq!(lit_ticks[3], vec![199, 699]);
 }
 
-fn engine_input(level: f64, p_amb: f64, prop: f64, t: f64, dt: f64) -> EngineInput {
+fn engine_input(level: f64, p_amb: f64, prop: f64, tick: u32, onset: u32, dt: f64) -> EngineInput {
     EngineInput {
         level,
         p_amb,
         prop_mass: prop,
-        t,
+        tick,
+        loss_onset_tick: onset,
         dt,
     }
 }
+
+const NEVER: u32 = u32::MAX;
 
 #[test]
 fn engine_tick_values() {
@@ -334,48 +347,62 @@ fn engine_tick_values() {
     let thrust0 = 914e3 - 101325.0 * 0.68;
     let mdot0 = 914e3 / (311.0 * 9.80665);
 
-    let o = engine_tick(v, &p, &engine_input(1.0, 101325.0, 5000.0, 0.0, 1e-3));
+    let o = engine_tick(v, &p, &engine_input(1.0, 101325.0, 5000.0, 0, NEVER, 1e-3));
     assert!(max_rel(o.thrust, thrust0, 0.0) <= 1e-12, "{}", o.thrust);
     assert!(max_rel(o.mdot, mdot0, 0.0) <= 1e-12, "{}", o.mdot);
     assert!(!o.exhausts);
 
-    let o = engine_tick(v, &p, &engine_input(1.0, 101325.0, 0.1, 0.0, 1e-3));
+    let o = engine_tick(v, &p, &engine_input(1.0, 101325.0, 0.1, 0, NEVER, 1e-3));
     let k = 0.1 / (mdot0 * 1e-3);
     assert!(o.exhausts);
     assert!(max_rel(o.thrust, thrust0 * k, 0.0) <= 1e-12, "{}", o.thrust);
     assert!(max_rel(o.mdot, mdot0 * k, 0.0) <= 1e-12, "{}", o.mdot);
 
     p.thrust_loss_factor = 0.5;
-    p.thrust_loss_onset_s = 1.0;
-    let before = engine_tick(v, &p, &engine_input(1.0, 101325.0, 5000.0, 0.999, 1e-3));
+    let onset = loss_onset_tick(1.0, HZ);
+    assert_eq!(onset, 1000);
+    let before = engine_tick(
+        v,
+        &p,
+        &engine_input(1.0, 101325.0, 5000.0, 999, onset, 1e-3),
+    );
     assert!(max_rel(before.thrust, thrust0, 0.0) <= 1e-12);
     assert!(max_rel(before.mdot, mdot0, 0.0) <= 1e-12);
-    let after = engine_tick(v, &p, &engine_input(1.0, 101325.0, 5000.0, 1.0, 1e-3));
+    let after = engine_tick(
+        v,
+        &p,
+        &engine_input(1.0, 101325.0, 5000.0, 1000, onset, 1e-3),
+    );
     assert!(max_rel(after.thrust, 0.5 * thrust0, 0.0) <= 1e-12);
     assert!(max_rel(after.mdot, 0.5 * mdot0, 0.0) <= 1e-12);
 
     // Off below zero throttle or without propellant.
     for (level, prop) in [(0.0, 5000.0), (-0.1, 5000.0), (1.0, 0.0), (1.0, -1.0)] {
-        let o = engine_tick(v, &p, &engine_input(level, 101325.0, prop, 0.0, 1e-3));
+        let o = engine_tick(v, &p, &engine_input(level, 101325.0, prop, 0, NEVER, 1e-3));
         assert_eq!((o.thrust, o.mdot, o.exhausts), (0.0, 0.0, false));
     }
 }
 
-/// `[level, p_amb, prop, thrust_vac, isp_vac, t, loss_factor, loss_onset, dt]`.
-type EngineCase = [f32; 9];
+/// The probe words `[level, p_amb, prop, thrust_vac, isp_vac, tick,
+/// loss_factor, loss_onset_tick, dt]`: f32 bits, except `tick` and
+/// `loss_onset_tick` (u32).
+type EngineCase = [u32; 9];
+
+/// Word `k` of `c` as an f32 widened to f64.
+fn ef(c: &EngineCase, k: usize) -> f64 {
+    f64::from(f32::from_bits(c[k]))
+}
 
 fn engine_cpu(c: &EngineCase) -> orb_lab_gpu::cpu::actuators::EngineTick {
     let cfg = common::booster();
     let mut p = EnvParams::nominal(&cfg.vehicle);
-    let w = c.map(f64::from);
-    p.thrust_vac_n = w[3];
-    p.isp_vac_s = w[4];
-    p.thrust_loss_factor = w[6];
-    p.thrust_loss_onset_s = w[7];
+    p.thrust_vac_n = ef(c, 3);
+    p.isp_vac_s = ef(c, 4);
+    p.thrust_loss_factor = ef(c, 6);
     engine_tick(
         &cfg.vehicle,
         &p,
-        &engine_input(w[0], w[1], w[2], w[5], w[8]),
+        &engine_input(ef(c, 0), ef(c, 1), ef(c, 2), c[5], c[7], ef(c, 8)),
     )
 }
 
@@ -413,27 +440,40 @@ fn gpu_engine_matches_cpu() {
         } else {
             -1.0
         };
-        let t = u.range(0.0, 10.0);
+        let tick = (u.next() * 10_000.0) as u32;
         let sel = u.next();
         let onset = if sel < 0.3 {
-            1.0e9
+            NEVER
         } else if sel < 0.4 {
-            t
+            tick
+        } else if sel < 0.45 {
+            tick + 1
         } else {
-            u.range(0.0, 10.0)
+            (u.next() * 10_000.0) as u32
         };
         let factor = u.range(0.5, 1.0);
-        let c = [level, p_amb, prop, thrust_vac, isp, t, factor, onset, dt];
+        let b = |x: f32| x.to_bits();
+        let c = [
+            b(level),
+            b(p_amb),
+            b(prop),
+            b(thrust_vac),
+            b(isp),
+            tick,
+            b(factor),
+            onset,
+            b(dt),
+        ];
         // Skip the cases within 1e-4 of the exhaustion boundary, where f32
         // and f64 may legitimately disagree on `mdot * dt >= prop`.
-        let burn = engine_cpu(&[c[0], c[1], 1.0e6, c[3], c[4], c[5], c[6], c[7], c[8]]).mdot
+        let burn = engine_cpu(&[c[0], c[1], b(1.0e6), c[3], c[4], c[5], c[6], c[7], c[8]]).mdot
             * f64::from(dt);
         if burn > 0.0 && (burn - f64::from(prop)).abs() <= 1e-4 * burn {
             continue;
         }
         cases.push(c);
     }
-    let input: Vec<u32> = cases.iter().flat_map(|c| f2u(c)).collect();
+    let input: Vec<u32> = cases.iter().flatten().copied().collect();
     let out = r
         .run(&ctx, "probe_engine", &input, cases.len() as u32, 3)
         .expect("probe_engine");
