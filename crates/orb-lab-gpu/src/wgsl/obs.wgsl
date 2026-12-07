@@ -1,7 +1,8 @@
-// obs: the fixed 32-float observation block, row-major
-// `obs[env * OBS_DIM + k]`, with Philox measurement noise from blocks
-// `(env, episode, tick, PURPOSE_OBS << 24 | b)`, b = 0..4. Mirrors
-// `cpu::obs::observe` in f32.
+// obs: the fixed 32-float observation block, with Philox measurement noise
+// from blocks `(env, episode, tick, PURPOSE_OBS << 24 | b)`, b = 0..4, and
+// the 24-float noise-free signal row, both in the row-major output rows
+// `obs[env * OUT_DIM + k]` (observation in 0..OBS_DIM, signals after it).
+// Mirrors `cpu::obs::observe` and `cpu::obs::signals` in f32.
 
 fn ob_ix(f: u32, e: u32) -> u32 {
     return f * U.n_envs + e;
@@ -12,7 +13,17 @@ fn ob_sf3(f: u32, e: u32) -> vec3<f32> {
 }
 
 fn ob_put(e: u32, k: u32, x: f32) {
-    obs[e * OBS_DIM + k] = x;
+    obs[e * OUT_DIM + k] = x;
+}
+
+fn sig_put(e: u32, k: u32, x: f32) {
+    obs[e * OUT_DIM + OBS_DIM + k] = x;
+}
+
+fn sig_put3(e: u32, k: u32, v: vec3<f32>) {
+    sig_put(e, k, v.x);
+    sig_put(e, k + 1u, v.y);
+    sig_put(e, k + 2u, v.z);
 }
 
 fn ob_put3(e: u32, k: u32, v: vec3<f32>) {
@@ -90,8 +101,30 @@ fn obs_write(e: u32) {
     ob_put(e, OBS_LEG_LOAD + 3u, sf[ob_ix(SF_LEG_LOAD + 3u, e)]);
     ob_put(e, OBS_CONTACT_COUNT, f32(su[ob_ix(SU_CONTACT_COUNT, e)]));
     ob_put(e, OBS_FLAGS, f32(su[ob_ix(SU_FLAGS, e)]));
-    ob_put(e, OBS_T, f32(tick) / U.hz);
+    ob_put(e, OBS_T, ticks_to_seconds(tick));
     ob_put(e, OBS_INVALID, f32(su[ob_ix(SU_INVALID, e)]));
+
+    // Signals: truth state, the tilt as OBS_TILT, the Earth-relative rate
+    // and its transverse part, the lowest intact foot, the foot-plane
+    // offset, propellant and the last mass flow, the monitor (times -1 for
+    // none) and the touchdown snapshot.
+    let flags = su[ob_ix(SU_FLAGS, e)];
+    sig_put3(e, SIG_POS, p);
+    sig_put3(e, SIG_VEL, v);
+    sig_put(e, SIG_TILT, atan2(length(cross(bx, up)), dot(bx, up)));
+    sig_put(e, SIG_RATE, length(b.w_rel_b));
+    sig_put(e, SIG_RATE_T, length(b.w_rel_b.yz));
+    sig_put(e, SIG_ALT, alt_sphere(p));
+    sig_put(e, SIG_FOOT_ALT, lowest_intact_foot_alt(b, gear_pos, flags));
+    sig_put(e, SIG_FOOT_OFFSET, foot_plane_offset(p, q, mp.cg_x));
+    sig_put(e, SIG_PROP, prop);
+    sig_put(e, SIG_MDOT, sf[ob_ix(SF_MDOT_LAST, e)]);
+    sig_put(e, SIG_END_REASON, f32(su[ob_ix(SU_END_REASON, e)]));
+    sig_put(e, SIG_END_T, tick_time(su[ob_ix(SU_END_TICK, e)]));
+    sig_put(e, SIG_FIRST_CONTACT_T, tick_time(su[ob_ix(SU_FIRST_CONTACT, e)]));
+    sig_put3(e, SIG_TD_VZ, ob_sf3(SF_TD, e));
+    sig_put3(e, SIG_TD_VZ + 3u, ob_sf3(SF_TD + 3u, e));
+    sig_put(e, SIG_T, ticks_to_seconds(tick));
 }
 
 // Every env (after a step).

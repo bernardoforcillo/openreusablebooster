@@ -3,7 +3,8 @@
 //! writes, the observation kernel and state readback.
 //!
 //! Every state buffer is field-major (`buf[field * N + env]`); the
-//! observations are row-major (`obs[env * OBS_DIM + k]`). One `step(n)` is
+//! observation and signal rows are row-major (`obs[env * OUT_DIM + k]`, the
+//! observation in `0..OBS_DIM`, the signals after it). One `step(n)` is
 //! split into dispatches of at most `MAX_SUBSTEPS_PER_DISPATCH` ticks, all in
 //! one submit (Decision 2). `step`, `reset` and `reset_explicit` end with the
 //! observation kernel in the same submit.
@@ -16,15 +17,17 @@ use crate::cpu::actuators::{delay_ticks, ignition_ticks, loss_onset_tick};
 use crate::error::BatchError;
 use crate::frame::PadFrame;
 use crate::layout::{
-    ACT_DIM, MAX_ENVS, MAX_SUBSTEPS_PER_DISPATCH, OBS_DIM, PF_CA_SCALE, PF_CN_SCALE, PF_COUNT,
-    PF_DRY_CG_X, PF_DRY_MASS, PF_GIMBAL_TAU, PF_INERTIA_SCALE, PF_ISP_VAC, PF_LOSS_FACTOR,
-    PF_LOSS_ONSET, PF_SIGMA_ACCEL, PF_SIGMA_ALT, PF_SIGMA_ATT, PF_SIGMA_GYRO, PF_SIGMA_POS,
-    PF_SIGMA_VEL, PF_THROTTLE_TAU, PF_THRUST_VAC, PF_WIND, RIN_DELAY_TICKS, RIN_F_COUNT,
-    RIN_GEAR_DEPLOY, RIN_GEAR_POS, RIN_IGN_TICKS, RIN_KEY0, RIN_KEY1, RIN_LOSS_ONSET_TICK,
-    RIN_MASK, RIN_OMEGA, RIN_PARAMS, RIN_POS, RIN_PROP, RIN_Q, RIN_U_COUNT, RIN_VEL, SF_COUNT,
-    SF_GEAR_POS, SF_GIMBAL, SF_LEG_LOAD, SF_OMEGA, SF_POS, SF_POS_LO, SF_PROP, SF_PROP_LO, SF_Q,
-    SF_SPEC_FORCE, SF_THR_LEVEL, SF_THR_LEVEL_LO, SF_VEL, SF_VEL_LO, SU_CONTACT_COUNT, SU_COUNT,
-    SU_EPISODE, SU_FLAGS, SU_INVALID, SU_TICK, WORKGROUP_SIZE,
+    ACT_DIM, MAX_ENVS, MAX_SUBSTEPS_PER_DISPATCH, OBS_DIM, OUT_DIM, PF_CA_SCALE, PF_CN_SCALE,
+    PF_COUNT, PF_DRY_CG_X, PF_DRY_MASS, PF_GIMBAL_TAU, PF_INERTIA_SCALE, PF_ISP_VAC,
+    PF_LOSS_FACTOR, PF_LOSS_ONSET, PF_SIGMA_ACCEL, PF_SIGMA_ALT, PF_SIGMA_ATT, PF_SIGMA_GYRO,
+    PF_SIGMA_POS, PF_SIGMA_VEL, PF_THROTTLE_TAU, PF_THRUST_VAC, PF_WIND, RIN_DELAY_TICKS,
+    RIN_F_COUNT, RIN_GEAR_DEPLOY, RIN_GEAR_LOCK_FAILS, RIN_GEAR_POS, RIN_IGN_TICKS, RIN_KEY0,
+    RIN_KEY1, RIN_LOSS_ONSET_TICK, RIN_MASK, RIN_OMEGA, RIN_PARAMS, RIN_POS, RIN_PROP, RIN_Q,
+    RIN_U_COUNT, RIN_VEL, SF_COUNT, SF_GEAR_POS, SF_GIMBAL, SF_LEG_LOAD, SF_MDOT_LAST, SF_OMEGA,
+    SF_POS, SF_POS_LO, SF_PROP, SF_PROP_LO, SF_Q, SF_SPEC_FORCE, SF_TD, SF_THR_LEVEL,
+    SF_THR_LEVEL_LO, SF_VEL, SF_VEL_LO, SIG_DIM, SU_CONTACT_COUNT, SU_COUNT, SU_END_REASON,
+    SU_END_TICK, SU_EPISODE, SU_FIRST_CONTACT, SU_FLAGS, SU_GEAR_LOCK_FAILS, SU_INVALID,
+    SU_LOSS_ONSET_TICK, SU_STILL_SINCE, SU_TICK, WORKGROUP_SIZE,
 };
 use crate::rng::key_from_seed;
 use crate::state::{BatchState, EnvState};
@@ -39,7 +42,7 @@ struct SimUniforms {
     n_envs: u32,
     n_substeps: u32,
     new_actions: u32,
-    pad0: u32,
+    freeze_on_end: u32,
     dt: f32,
     hz: f32,
     pad1: f32,
@@ -127,7 +130,7 @@ const UNIFORM_SLOTS: u64 = 3;
 /// The widest per-env field count of any buffer.
 const MAX_FIELDS: u32 = {
     let mut m = SF_COUNT;
-    let all = [SU_COUNT, PF_COUNT, OBS_DIM, RIN_U_COUNT, RIN_F_COUNT];
+    let all = [SU_COUNT, PF_COUNT, OUT_DIM, RIN_U_COUNT, RIN_F_COUNT];
     let mut i = 0;
     while i < all.len() {
         if all[i] > m {
@@ -223,6 +226,7 @@ impl ResetInput {
             env,
             loss_onset_tick(p.thrust_loss_onset_s, hz),
         );
+        self.put_u(RIN_GEAR_LOCK_FAILS, env, u32::from(p.gear_lock_fails));
     }
 }
 
@@ -269,6 +273,7 @@ pub struct GpuBackend {
     #[allow(dead_code)]
     sampler: wgpu::Buffer,
     obs: wgpu::Buffer,
+    staging: wgpu::Buffer,
     rin_u: wgpu::Buffer,
     rin_f: wgpu::Buffer,
     uniform: wgpu::Buffer,
@@ -319,7 +324,14 @@ impl GpuBackend {
         let su = buffer("su", SU_COUNT);
         let pf = buffer("pf", PF_COUNT);
         let act = buffer("act", ACT_DIM);
-        let obs = buffer("obs", OBS_DIM);
+        let obs = buffer("obs", OUT_DIM);
+        // The one readback buffer of `read_outputs` and `read_obs`.
+        let staging = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("outputs staging"),
+            size: 4 * u64::from(OUT_DIM) * n,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let rin_u = buffer("rin_u", RIN_U_COUNT);
         let rin_f = buffer("rin_f", RIN_F_COUNT);
         let tab = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -471,6 +483,7 @@ impl GpuBackend {
             tab,
             sampler,
             obs,
+            staging,
             rin_u,
             rin_f,
             uniform,
@@ -516,7 +529,7 @@ impl GpuBackend {
                 n_envs: self.n,
                 n_substeps,
                 new_actions,
-                pad0: 0,
+                freeze_on_end: u32::from(self.cfg.freeze_on_end),
                 dt: (1.0 / f64::from(hz)) as f32,
                 hz: hz as f32,
                 pad1: 0.0,
@@ -585,6 +598,7 @@ impl GpuBackend {
         check_len("seeds", n, seeds.len())?;
         let ign = ignition_ticks(self.cfg.nominal.ignition_delay_s, self.cfg.physics_hz);
         let onset = loss_onset_tick(self.cfg.nominal.thrust_loss_onset_s, self.cfg.physics_hz);
+        let lock_fails = u32::from(self.cfg.nominal.gear_lock_fails);
         let mut u = vec![0u32; RIN_U_COUNT as usize * n];
         for (i, (&m, &seed)) in mask.iter().zip(seeds).enumerate() {
             if m == 0 {
@@ -596,6 +610,7 @@ impl GpuBackend {
             u[RIN_KEY1 as usize * n + i] = key[1];
             u[RIN_IGN_TICKS as usize * n + i] = ign;
             u[RIN_LOSS_ONSET_TICK as usize * n + i] = onset;
+            u[RIN_GEAR_LOCK_FAILS as usize * n + i] = lock_fails;
         }
         self.ctx
             .queue
@@ -783,23 +798,91 @@ impl GpuBackend {
                     flags: w(SU_FLAGS),
                     contact_count: w(SU_CONTACT_COUNT),
                     invalid_cmd_count: w(SU_INVALID),
+                    first_contact_tick: w(SU_FIRST_CONTACT),
+                    still_since_tick: w(SU_STILL_SINCE),
+                    end_reason: w(SU_END_REASON),
+                    end_tick: w(SU_END_TICK),
+                    touchdown: std::array::from_fn(|k| x(SF_TD + k as u32)),
+                    mdot_last: x(SF_MDOT_LAST),
+                    loss_onset_tick: w(SU_LOSS_ONSET_TICK),
+                    gear_lock_fails: w(SU_GEAR_LOCK_FAILS) != 0,
                 }
             })
             .collect();
         Ok(BatchState { envs })
     }
 
-    /// Reads the `[N, OBS_DIM]` row-major observations.
+    /// Copies the whole `[N][OUT_DIM]` output buffer into the persistent
+    /// staging buffer (one copy, one submit), maps it and hands its
+    /// little-endian f32 words, row-major `[N][OUT_DIM]`, to `f`.
+    fn with_output_rows(&self, f: impl FnOnce(&[[u8; 4]])) -> Result<(), BatchError> {
+        let bytes = self.staging.size();
+        let mut enc = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("outputs readback"),
+            });
+        enc.copy_buffer_to_buffer(&self.obs, 0, &self.staging, 0, bytes);
+        self.ctx.queue.submit([enc.finish()]);
+
+        let slice = self.staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let polled = self
+            .ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| BatchError::Device(e.to_string()));
+        self.check_device()?;
+        polled?;
+        rx.recv()
+            .map_err(|_| BatchError::Readback("map_async callback not called".into()))?
+            .map_err(|e| BatchError::Readback(e.to_string()))?;
+        {
+            let view = slice
+                .get_mapped_range()
+                .map_err(|e| BatchError::Readback(e.to_string()))?;
+            f(view.as_chunks::<4>().0);
+        }
+        self.staging.unmap();
+        Ok(())
+    }
+
+    /// Reads the `[N, OBS_DIM]` row-major observations (the observation
+    /// columns of the output rows).
     pub fn read_obs(&mut self) -> Result<Vec<f32>, BatchError> {
-        let bytes =
-            self.ctx
-                .read_buffer(&self.obs, 0, 4 * u64::from(OBS_DIM) * u64::from(self.n))?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect())
+        let n = self.n as usize;
+        let mut obs = vec![0.0; n * OBS_DIM as usize];
+        let mut sig = vec![0.0; n * SIG_DIM as usize];
+        self.read_outputs(&mut obs, &mut sig)?;
+        Ok(obs)
+    }
+
+    /// Reads the observations (`[N][OBS_DIM]`) and the signals
+    /// (`[N][SIG_DIM]`) of every env with one copy of the output buffer.
+    pub fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError> {
+        let n = self.n as usize;
+        let (od, sd, out) = (OBS_DIM as usize, SIG_DIM as usize, OUT_DIM as usize);
+        check_len("obs", n * od, obs.len())?;
+        check_len("sig", n * sd, sig.len())?;
+        self.with_output_rows(|words| {
+            let value = |c: &[u8; 4]| f32::from_le_bytes(*c);
+            for ((row, o), s) in words
+                .chunks(out)
+                .zip(obs.chunks_mut(od))
+                .zip(sig.chunks_mut(sd))
+            {
+                for (x, c) in o.iter_mut().zip(&row[..od]) {
+                    *x = value(c);
+                }
+                for (x, c) in s.iter_mut().zip(&row[od..]) {
+                    *x = value(c);
+                }
+            }
+        })
     }
 }
 
@@ -846,5 +929,9 @@ impl BatchBackend for GpuBackend {
 
     fn read_obs(&mut self) -> Result<Vec<f32>, BatchError> {
         GpuBackend::read_obs(self)
+    }
+
+    fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError> {
+        GpuBackend::read_outputs(self, obs, sig)
     }
 }

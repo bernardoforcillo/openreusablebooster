@@ -9,16 +9,18 @@ use crate::backend::BatchBackend;
 use crate::config::{BatchConfig, EnvInit, EnvParams};
 use crate::cpu::actuators::{delay_ticks, loss_onset_tick};
 use crate::cpu::dynamics::{CpuEnv, CpuModel, apply_actions, substep};
-use crate::cpu::obs::observe;
+use crate::cpu::obs::{observe, signals};
 use crate::cpu::reset::sample_init;
 use crate::error::BatchError;
-use crate::layout::{ACT_DIM, MAX_ENVS, OBS_DIM};
+use crate::layout::{ACT_DIM, MAX_ENVS, OBS_DIM, OUT_DIM, SIG_DIM};
 use crate::rng::key_from_seed;
 use crate::state::BatchState;
 use rayon::prelude::*;
 
 const ACT: usize = ACT_DIM as usize;
 const OBS: usize = OBS_DIM as usize;
+const SIG: usize = SIG_DIM as usize;
+const OUT: usize = OUT_DIM as usize;
 
 /// The CPU implementation of [`BatchBackend`].
 #[derive(Debug, Clone)]
@@ -29,7 +31,8 @@ pub struct CpuBackend {
     actions: Vec<f32>,
     /// A `set_actions` not yet applied by a `step` (Decision 11).
     actions_pending: bool,
-    /// Observations, `[n][OBS_DIM]` row-major.
+    /// Observations and signals, `[n][OUT_DIM]` row-major (obs in columns
+    /// `0..OBS_DIM`, signals after them).
     obs: Vec<f32>,
 }
 
@@ -74,7 +77,7 @@ impl CpuBackend {
             envs,
             actions: vec![0.0; n * ACT],
             actions_pending: false,
-            obs: vec![0.0; n * OBS],
+            obs: vec![0.0; n * OUT],
         };
         b.observe_masked(None);
         Ok(b)
@@ -100,10 +103,14 @@ impl CpuBackend {
         let m = &self.model;
         self.envs
             .par_iter()
-            .zip(self.obs.par_chunks_mut(OBS))
+            .zip(self.obs.par_chunks_mut(OUT))
             .enumerate()
             .filter(|(i, _)| mask.is_none_or(|mk| mk[*i] != 0))
-            .for_each(|(i, (env, out))| observe(m, env, i as u32, out));
+            .for_each(|(i, (env, out))| {
+                let (o, s) = out.split_at_mut(OBS);
+                observe(m, env, i as u32, o);
+                signals(m, env, s);
+            });
     }
 }
 
@@ -159,9 +166,10 @@ impl BatchBackend for CpuBackend {
 
     /// Replaces the parameters of every masked env at once: `params`,
     /// `delay_ticks`, `loss_onset_tick` and the actuator constants
-    /// `throttle.tau`, `throttle.ignition_delay` and `gimbal.tau` (the GPU
-    /// rewrites the `PF_*` rows, `SU_IGN_TICKS`, `SU_DELAY_TICKS` and
-    /// `SU_LOSS_ONSET_TICK`). The rest of the state, including
+    /// `throttle.tau`, `throttle.ignition_delay` and `gimbal.tau`, and the
+    /// gear lock failure (the GPU rewrites the `PF_*` rows, `SU_IGN_TICKS`,
+    /// `SU_DELAY_TICKS`, `SU_LOSS_ONSET_TICK` and `SU_GEAR_LOCK_FAILS`).
+    /// The rest of the state, including
     /// `since_action`, is kept. Observations are unchanged
     /// until the next `step` or reset.
     fn write_params(&mut self, mask: &[u32], params: &[EnvParams]) -> Result<(), BatchError> {
@@ -183,6 +191,7 @@ impl BatchBackend for CpuBackend {
                 env.throttle.tau = p.throttle_tau_s;
                 env.throttle.ignition_delay = p.ignition_delay_s.max(0.0);
                 env.gimbal.tau = p.gimbal_tau_s;
+                env.gear.set_lock_failure(p.gear_lock_fails);
             });
         Ok(())
     }
@@ -232,6 +241,26 @@ impl BatchBackend for CpuBackend {
     }
 
     fn read_obs(&mut self) -> Result<Vec<f32>, BatchError> {
-        Ok(self.obs.clone())
+        Ok(self
+            .obs
+            .chunks(OUT)
+            .flat_map(|row| &row[..OBS])
+            .copied()
+            .collect())
+    }
+
+    fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError> {
+        check_len("obs", self.n() * OBS, obs.len())?;
+        check_len("sig", self.n() * SIG, sig.len())?;
+        for ((row, o), s) in self
+            .obs
+            .chunks(OUT)
+            .zip(obs.chunks_mut(OBS))
+            .zip(sig.chunks_mut(SIG))
+        {
+            o.copy_from_slice(&row[..OBS]);
+            s.copy_from_slice(&row[OBS..]);
+        }
+        Ok(())
     }
 }

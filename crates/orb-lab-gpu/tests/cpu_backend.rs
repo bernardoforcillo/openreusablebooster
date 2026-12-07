@@ -14,9 +14,9 @@ use orb_lab_gpu::frame::PadFrame;
 use orb_lab_gpu::layout::{
     ACT_DIM, FLAG_NONFINITE, OBS_ALT, OBS_CONTACT_COUNT, OBS_DIM, OBS_FLAGS, OBS_FOOT_ALT,
     OBS_GEAR_POS, OBS_GIMBAL, OBS_INVALID, OBS_LEG_LOAD, OBS_OMEGA, OBS_POS, OBS_PROP, OBS_Q,
-    OBS_SPEC_FORCE, OBS_T, OBS_THROTTLE, OBS_TILT, OBS_VEL,
+    OBS_SPEC_FORCE, OBS_T, OBS_THROTTLE, OBS_TILT, OBS_VEL, PURPOSE_OBS,
 };
-use orb_lab_gpu::rng::key_from_seed;
+use orb_lab_gpu::rng::{counter, key_from_seed, normals4};
 use orb_lab_gpu::{
     BatchConfig, BatchError, BatchState, EnvInit, EnvParams, InitialCondition, NoiseSigmas,
 };
@@ -600,5 +600,74 @@ fn obs_noise_statistics() {
     // Channels with zero sigma are exact.
     for (i, e) in s.envs.iter().enumerate() {
         assert_eq!(o[i * d + OBS_VEL as usize], e.vel_enu[0] as f32);
+    }
+}
+
+/// Every channel with its own non-zero sigma: each residual (obs minus
+/// truth) is `sigma·n[k]` of its own normal `k`, as `cpu::obs` draws them.
+#[test]
+fn obs_noise_channels_match_their_sigmas() {
+    const N: u32 = 16;
+    let mut cfg = booster();
+    cfg.nominal.noise = NoiseSigmas {
+        pos_m: 2.0,
+        vel_mps: 0.3,
+        att_rad: 0.01,
+        gyro_rps: 0.002,
+        accel_mps2: 0.05,
+        alt_m: 0.7,
+    };
+    let sg = cfg.nominal.noise.clone();
+    let mut b = backend(&cfg, N);
+    b.set_actions(&varied_actions(N, 0.5)).unwrap();
+    b.step(30).unwrap();
+    let s = state(&mut b);
+    let o = b.read_obs().unwrap();
+    let m = b.model();
+    let d = OBS_DIM as usize;
+    // |got - want| within the f32 rounding of `want`.
+    let close = |what: &str, i: usize, got: f32, want: f64| {
+        let tol = want.abs() * 1.2e-7 + 1e-30;
+        let err = (f64::from(got) - want).abs();
+        assert!(
+            err <= tol,
+            "env {i} {what}: obs {got} want {want} (|d| {err:.3e})"
+        );
+    };
+    for (i, (e, env)) in s.envs.iter().zip(b.envs()).enumerate() {
+        assert_eq!(e.tick, 30);
+        let key = key_from_seed(cfg.seed.wrapping_add(i as u64));
+        let mut n = [0.0f64; 16];
+        for blk in 0..4u32 {
+            let c = counter(i as u32, e.episode_id, e.tick, PURPOSE_OBS, blk);
+            let v = normals4(key, c);
+            n[4 * blk as usize..4 * blk as usize + 4].copy_from_slice(&v);
+        }
+        let row = &o[i * d..(i + 1) * d];
+        let vec3 = |what: &str, at: u32, truth: [f64; 3], sigma: f64, k: usize| {
+            for c in 0..3 {
+                close(what, i, row[at as usize + c], truth[c] + sigma * n[k + c]);
+            }
+        };
+        vec3("pos", OBS_POS, e.pos_enu, sg.pos_m, 0);
+        vec3("vel", OBS_VEL, e.vel_enu, sg.vel_mps, 3);
+        vec3("gyro", OBS_OMEGA, e.omega_b, sg.gyro_rps, 9);
+        vec3("accel", OBS_SPEC_FORCE, e.spec_force_b, sg.accel_mps2, 12);
+        let h = 0.5 * sg.att_rad;
+        let q = UnitQuaternion::new_normalize(
+            quat(e.q_eb).into_inner() * Quaternion::new(1.0, h * n[6], h * n[7], h * n[8]),
+        )
+        .into_inner();
+        for (c, want) in [q.w, q.i, q.j, q.k].into_iter().enumerate() {
+            close("att", i, row[OBS_Q as usize + c], want);
+        }
+        let feet = foot_altitudes(&m.contact, &body_state(m, env), e.gear_pos);
+        let lowest = feet.iter().copied().fold(f64::MAX, f64::min);
+        close(
+            "foot alt",
+            i,
+            row[OBS_FOOT_ALT as usize],
+            lowest + sg.alt_m * n[15],
+        );
     }
 }

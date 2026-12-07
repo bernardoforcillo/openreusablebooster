@@ -6,5 +6,6 @@ pub mod backend;
 pub mod contact;
 pub mod dynamics;
 pub mod env;
+pub mod monitor;
 pub mod obs;
 pub mod reset;

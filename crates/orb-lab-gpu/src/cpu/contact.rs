@@ -124,8 +124,19 @@ pub fn gear_contact(
     gear_pos: f64,
     failed_flags: u32,
 ) -> ContactLoads {
+    gear_contact_locked(m, s, gear_pos == 1.0, failed_flags)
+}
+
+/// [`gear_contact`] with the lock state given explicitly: a gear at position
+/// 1 whose lock failed (`GearActuator::set_lock_failure`) does not push.
+pub fn gear_contact_locked(
+    m: &ContactModel,
+    s: &BodyState,
+    locked: bool,
+    failed_flags: u32,
+) -> ContactLoads {
     let mut out = ContactLoads::ZERO;
-    if gear_pos != 1.0 {
+    if !locked {
         return out;
     }
     for k in 0..LEGS {
@@ -207,6 +218,23 @@ pub fn contact_events(
     tick_next: u32,
     ev: &mut EventState,
 ) {
+    // Unlocked exactly when `gear_pos < 1.0` (a NaN position counts as locked).
+    let locked = gear_pos >= 1.0 || gear_pos.is_nan();
+    contact_events_locked(m, s, gear_pos, locked, loads, tick_next, ev);
+}
+
+/// [`contact_events`] with the lock state given explicitly: an unlocked gear
+/// (including one at position 1 whose lock failed) with a foot at or below
+/// the ground sets `FLAG_UNLOCKED_TOUCH | FLAG_STRUCTURAL`.
+pub fn contact_events_locked(
+    m: &ContactModel,
+    s: &BodyState,
+    gear_pos: f64,
+    locked: bool,
+    loads: &ContactLoads,
+    tick_next: u32,
+    ev: &mut EventState,
+) {
     let g = &m.gear.config;
     if loads.n_contact > 0 {
         ev.flags |= FLAG_CONTACT;
@@ -218,7 +246,7 @@ pub fn contact_events(
     }
 
     let foot_touch = foot_altitudes(m, s, gear_pos).iter().any(|&a| a <= 0.0);
-    if gear_pos < 1.0 && foot_touch {
+    if !locked && foot_touch {
         ev.flags |= FLAG_UNLOCKED_TOUCH | FLAG_STRUCTURAL;
     }
 

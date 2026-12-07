@@ -14,12 +14,14 @@ use crate::cpu::actuators::{
 };
 use crate::cpu::aero::{AeroInput, aero_loads_scaled};
 use crate::cpu::contact::{
-    BodyState, ContactModel, EventState, contact_events, gear_contact, lowest_intact_foot_alt,
+    BodyState, ContactModel, EventState, contact_events_locked, gear_contact_locked,
+    lowest_intact_foot_alt,
 };
 use crate::cpu::env::{atmosphere, earth_rate_body, frame_accel, gravity_enu};
+use crate::cpu::monitor::{MonitorInput, MonitorState, MonitorTicks, monitor_update};
 use crate::error::BatchError;
 use crate::frame::{Kinematics, PadFrame};
-use crate::layout::{ACT_DIM, FLAG_NONFINITE, FLAG_PROP_EXHAUSTED};
+use crate::layout::{ACT_DIM, FLAG_NONFINITE, FLAG_PROP_EXHAUSTED, TICK_NONE};
 use crate::rng::key_from_seed;
 use crate::state::EnvState;
 use msgs::GearCommand;
@@ -43,6 +45,8 @@ pub struct CpuModel {
     pub dt: f64,
     /// RK4 sub-steps of a contact tick (18 for the booster at 1 kHz).
     pub n_sub: u32,
+    /// Settle hold and settle timeout of the episode monitor, ticks.
+    pub monitor: MonitorTicks,
 }
 
 impl CpuModel {
@@ -64,6 +68,7 @@ impl CpuModel {
             contact: ContactModel::new(cfg),
             dt,
             n_sub: contact_substeps(dt, lambda),
+            monitor: MonitorTicks::new(cfg.physics_hz),
         })
     }
 }
@@ -100,18 +105,30 @@ pub struct CpuEnv {
     pub spec_force_b: Vector3<f64>,
     /// Philox key, `key_from_seed(seed)`.
     pub key: [u32; 2],
+    /// Episode monitor (Piano 5b Decision 4).
+    pub mon: MonitorState,
+    /// Touchdown snapshot of the first-contact tick, in `SIG_TD_*` order:
+    /// `v·up`, horizontal speed, tilt, transverse rate, foot-plane offset
+    /// and propellant (0 before the first contact).
+    pub td: [f64; 6],
+    /// Propellant flow of the last integrated tick, kg/s.
+    pub mdot_last: f64,
 }
 
 impl CpuEnv {
     /// A freshly reset env (Decision 12): `tick = 0`, flags, counts, loads
     /// and specific force cleared, gimbal centred, throttle off, and
     /// `cmd = prev_cmd = SAFE` with the gear bit `gear_pos >= 0.5` held from
-    /// the first tick (`since_action = delay_ticks`).
+    /// the first tick (`since_action = delay_ticks`). The gear lock fails
+    /// when `params.gear_lock_fails`; the monitor starts at
+    /// `MonitorState::NEW`, the touchdown snapshot and the last mass flow
+    /// at 0.
     pub fn from_init(m: &CpuModel, init: &EnvInit, episode_id: u32) -> CpuEnv {
         let v = &m.cfg.vehicle;
         let p = &init.params;
         let g = &v.landing_gear;
-        let gear = GearActuator::new(g.deploy_s, g.stow_s, init.ic.gear_pos);
+        let mut gear = GearActuator::new(g.deploy_s, g.stow_s, init.ic.gear_pos);
+        gear.set_lock_failure(p.gear_lock_fails);
         let mut kin = m.pad.initial_state(&init.ic);
         kin.gear_pos = gear.state().pos;
         let mut gimbal = v.gimbal();
@@ -145,6 +162,9 @@ impl CpuEnv {
             leg_load_n: [0.0; LEGS],
             spec_force_b: Vector3::zeros(),
             key: key_from_seed(init.seed),
+            mon: MonitorState::NEW,
+            td: [0.0; 6],
+            mdot_last: 0.0,
         }
     }
 
@@ -168,8 +188,57 @@ impl CpuEnv {
             flags: self.ev.flags,
             contact_count: self.contact_count,
             invalid_cmd_count: self.invalid_cmd_count,
+            first_contact_tick: self.mon.first_contact_tick,
+            still_since_tick: self.mon.still_since_tick,
+            end_reason: self.mon.end_reason,
+            end_tick: self.mon.end_tick,
+            touchdown: self.td,
+            mdot_last: self.mdot_last,
+            loss_onset_tick: self.loss_onset_tick,
+            gear_lock_fails: self.params.gear_lock_fails,
         }
     }
+
+    /// The env is frozen (Decision 15 and Piano 5b Decision 11): its state is
+    /// non-finite, or its monitor has latched an end reason while
+    /// `freeze_on_end` is set. Only `tick` advances.
+    pub fn frozen(&self, m: &CpuModel) -> bool {
+        self.ev.flags & FLAG_NONFINITE != 0 || (m.cfg.freeze_on_end && self.mon.end_reason != 0)
+    }
+}
+
+/// Angle between body x and the local up at the CG, `atan2(|x × up|, x·up)`.
+pub fn tilt(m: &CpuModel, kin: &Kinematics) -> f64 {
+    let bx = kin.q_eb * Vector3::x();
+    let up = m.pad.local_up(&kin.pos);
+    bx.cross(&up).norm().atan2(bx.dot(&up))
+}
+
+/// Horizontal (E, N) distance of the foot-plane centre from the pad,
+/// `pos + q·(foot_plane_body − (cg_x, 0, 0))`, with the CG of the current
+/// propellant.
+pub fn foot_plane_offset(m: &CpuModel, env: &CpuEnv) -> f64 {
+    let k = &env.kin;
+    let cg_x = mass_props(&m.cfg.vehicle, &env.params, k.prop_mass).cg_x;
+    let r = m.contact.gear.foot_plane_body() - Vector3::new(cg_x, 0.0, 0.0);
+    let fp = k.pos + k.q_eb * r;
+    fp.x.hypot(fp.y)
+}
+
+/// The touchdown snapshot of the current state, `CpuEnv::td` order.
+pub fn touchdown_snapshot(m: &CpuModel, env: &CpuEnv) -> [f64; 6] {
+    let k = &env.kin;
+    let up = m.pad.local_up(&k.pos);
+    let vz = k.vel.dot(&up);
+    let w = rel_roll_rate(m, env);
+    [
+        vz,
+        (k.vel - up * vz).norm(),
+        tilt(m, k),
+        w.y.hypot(w.z),
+        foot_plane_offset(m, env),
+        k.prop_mass,
+    ]
 }
 
 /// Applies one raw action row (Decisions 10 and 11): `prev_cmd = cmd`,
@@ -221,6 +290,9 @@ pub struct StageConst {
     /// Gear position after this tick's actuator update, and its aero.
     pub gear_pos: f64,
     pub gear_aero: GearAero,
+    /// The gear is locked after this tick's actuator update (only a locked
+    /// gear pushes).
+    pub locked: bool,
     /// Env flags at tick start (the failed-leg bits matter).
     pub flags: u32,
 }
@@ -274,7 +346,7 @@ pub fn stage_derivative(
         omega_rel_b: w_rel,
         cg_x: k.cg_x,
     };
-    let c = gear_contact(&m.contact, &body, k.gear_pos, k.flags);
+    let c = gear_contact_locked(&m.contact, &body, k.locked, k.flags);
     let f_b = k.thrust_f_b + aero.force_b;
     let force = q * f_b + c.f_enu;
     let torque = k.thrust_t_b + aero.torque_b + c.t_b;
@@ -304,11 +376,13 @@ fn is_finite(k: &Kinematics) -> bool {
 
 /// Advances `env` by one tick, in this order (Task 10
 /// copies it into WGSL):
-/// 1. A `FLAG_NONFINITE` env only advances `tick` (Decision 15).
+/// 1. A frozen env (`FLAG_NONFINITE`, Decision 15, or an ended episode with
+///    `freeze_on_end`, Piano 5b Decision 11) only advances `tick`.
 /// 2. `eff = prev_cmd` while `since_action < delay_ticks`, else `cmd`;
 ///    `since_action` saturating `+1`.
 /// 3. Mass properties at tick start.
-/// 4. Gimbal, throttle and gear actuators; `locked = gear_pos == 1.0`.
+/// 4. Gimbal, throttle and gear actuators; `locked` is the actuator's lock
+///    (`gear_pos == 1.0` unless the lock fails).
 /// 5. Engine at the tick-start ambient pressure, with the thrust loss from
 ///    `loss_onset_tick` on; thrust loads.
 /// 6. One RK4 step of `dt`, or `n_sub` steps of `dt / n_sub` when the gear is
@@ -320,11 +394,15 @@ fn is_finite(k: &Kinematics) -> bool {
 /// 8. Post-step gear loads (with the CG of the new propellant mass, as
 ///    `sim-core` does), leg loads, contact count and
 ///    `contact_events(.., tick + 1)`.
-/// 9. `FLAG_NONFINITE` if any state component is not finite.
-/// 10. `tick += 1` (wrapping).
+/// 9. `FLAG_NONFINITE` if any state component is not finite;
+///    `mdot_last = mdot`.
+/// 10. Unless the state is non-finite, the episode monitor of `tick + 1`
+///     (speed `|v|`, rate `|ω_b − earth_rate_body|`, tilt, engine off ⇔
+///     thrust `<= 0`); on the first-contact tick, the touchdown snapshot.
+/// 11. `tick += 1` (wrapping).
 pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
     // (1)
-    if env.ev.flags & FLAG_NONFINITE != 0 {
+    if env.frozen(m) {
         env.tick = env.tick.wrapping_add(1);
         return;
     }
@@ -350,9 +428,9 @@ pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
     } else {
         GearCommand::Stow
     };
-    let gear_pos = env.gear.update(gear_cmd, dt).pos;
+    let gs = env.gear.update(gear_cmd, dt);
+    let (gear_pos, locked) = (gs.pos, gs.locked);
     env.kin.gear_pos = gear_pos;
-    let locked = gear_pos == 1.0;
 
     // (5)
     let air0 = atmosphere(m.cfg.atmosphere, m.pad.alt_sphere(&env.kin.pos));
@@ -380,6 +458,7 @@ pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
         mdot: et.mdot,
         gear_pos,
         gear_aero: m.contact.gear.aero(gear_pos),
+        locked,
         flags: env.ev.flags,
     };
     let near_ground = || {
@@ -425,17 +504,43 @@ pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
 
     // (8)
     let body = body_state(m, env);
-    let c1 = gear_contact(&m.contact, &body, gear_pos, env.ev.flags);
+    let c1 = gear_contact_locked(&m.contact, &body, locked, env.ev.flags);
     env.leg_load_n = c1.leg_load_n;
     env.contact_count = c1.n_contact;
     let tick_next = env.tick.wrapping_add(1);
-    contact_events(&m.contact, &body, gear_pos, &c1, tick_next, &mut env.ev);
+    contact_events_locked(
+        &m.contact,
+        &body,
+        gear_pos,
+        locked,
+        &c1,
+        tick_next,
+        &mut env.ev,
+    );
 
     // (9)
     if !is_finite(&env.kin) {
         env.ev.flags |= FLAG_NONFINITE;
     }
+    env.mdot_last = et.mdot;
 
     // (10)
+    if env.ev.flags & FLAG_NONFINITE == 0 {
+        let first = env.mon.first_contact_tick;
+        let input = MonitorInput {
+            tick_next,
+            flags: env.ev.flags,
+            tilt_rad: tilt(m, &env.kin),
+            speed_mps: env.kin.vel.norm(),
+            rate_rad_s: rel_roll_rate(m, env).norm(),
+            engine_off: et.thrust <= 0.0,
+        };
+        monitor_update(&mut env.mon, &input, &m.monitor);
+        if first == TICK_NONE && env.mon.first_contact_tick != TICK_NONE {
+            env.td = touchdown_snapshot(m, env);
+        }
+    }
+
+    // (11)
     env.tick = tick_next;
 }
