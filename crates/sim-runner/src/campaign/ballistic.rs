@@ -5,8 +5,9 @@
 //! Ground contact and the flight software use the foot plane (deployed
 //! landing gear, `foot_offset_m` below the nozzle exit plane), `cg_x(prop) +
 //! foot_offset_m` below the CG of a vertical vehicle: the fall uses the base
-//! height `h_base = h − cg_x − foot_offset_m` for the impact, the radar
-//! threshold and the ignition prediction.
+//! height `h_base = h − cg_x − foot_offset_m` for the impact and the ignition
+//! prediction. The radar altimeter is mounted at the nozzle exit plane, so
+//! its threshold uses the nozzle height `h_nozzle = h − cg_x`.
 
 use crate::wiring::vehicle_params;
 use fsw::config::VehicleParams;
@@ -34,8 +35,8 @@ pub struct BallisticResult {
     pub impact_en: [f64; 2],
     /// Time of impact (base height 0), s.
     pub t_fall: f64,
-    /// First instant with base height below the radar threshold (0 if the
-    /// fall starts below it), s.
+    /// First instant with nozzle height (radar mount, `cg_x` below the CG)
+    /// below the radar threshold (0 if the fall starts below it), s.
     pub t_below_radar: f64,
     /// First instant, on the 0.1 s grid, at which the flight software would
     /// ignite (`h_stop <= H_IGN`); NaN if not requested or never reached.
@@ -105,13 +106,16 @@ impl Ballistic {
     ) -> BallisticResult {
         let m = self.params.dry_mass + prop_kg;
         // Height of the CG above the foot plane of a vertical vehicle.
-        let base_h = self.params.mass_props(prop_kg).cg_x + self.params.foot_offset_m;
+        let cg_x = self.params.mass_props(prop_kg).cg_x;
+        let base_h = cg_x + self.params.foot_offset_m;
+        // Height of the CG above the nozzle exit plane (radar mount).
+        let nozzle_h = cg_x;
         let mut p = [0.0, 0.0, alt_m];
         let mut v = vel_enu;
         let mut r = BallisticResult {
             impact_en: [f64::NAN; 2],
             t_fall: f64::NAN,
-            t_below_radar: if alt_m - base_h < self.radar_below_m {
+            t_below_radar: if alt_m - nozzle_h < self.radar_below_m {
                 0.0
             } else {
                 f64::NAN
@@ -159,7 +163,7 @@ impl Ballistic {
             }
             p = p_new;
             v = v_new;
-            if r.t_below_radar.is_nan() && p[2] - base_h < self.radar_below_m {
+            if r.t_below_radar.is_nan() && p[2] - nozzle_h < self.radar_below_m {
                 r.t_below_radar = (k + 1) as f64 * DT;
             }
         }
@@ -240,6 +244,31 @@ mod tests {
             "{} vs {want}",
             r.t_fall
         );
+    }
+
+    #[test]
+    fn radar_threshold_uses_nozzle_height() {
+        // The radar sits at the nozzle exit, foot_offset_m above the foot
+        // plane: starting at rest with the nozzle 0.2 m above the threshold
+        // (feet already 0.3 m below it), the radar crosses it after a 0.2 m
+        // drop, ~0.20 s, not at t = 0.
+        let v = booster();
+        let radar = 100.0;
+        let b = Ballistic::new(&v, radar).unwrap();
+        let cg_x = b.params().mass_props(0.0).cg_x;
+        let r = b.fall(cg_x + radar + 0.2, [0.0; 3], 0.0, false);
+        let want = (2.0 * 0.2 / G).sqrt();
+        assert!(
+            (r.t_below_radar - want).abs() < 2.0 * DT,
+            "{} vs {want}",
+            r.t_below_radar
+        );
+        // The impact still uses the foot plane.
+        let foot_drop = radar + 0.2 - b.params().foot_offset_m;
+        assert!(r.t_fall > (2.0 * foot_drop / G).sqrt(), "{r:?}");
+        // Nozzle already below the threshold: crossed at the start.
+        let r = b.fall(cg_x + radar - 0.1, [0.0; 3], 0.0, false);
+        assert_eq!(r.t_below_radar, 0.0);
     }
 
     #[test]
