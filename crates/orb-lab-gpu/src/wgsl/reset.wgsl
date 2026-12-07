@@ -1,5 +1,6 @@
-// reset: masked resets and parameter writes. Only envs with
-// `rin_u[RIN_MASK * N + i] != 0` are touched.
+// reset: masked and indexed resets and parameter writes. The masked kernels
+// touch only envs with `rin_u[RIN_MASK * N + i] != 0`; the indexed kernel
+// touches only the envs named by its compact rows.
 //
 // - `reset_explicit_kernel`: the host fills the field-major `rin_f` (initial
 //   state and params) and `rin_u` (mask, key, ignition, delay and
@@ -10,6 +11,9 @@
 //   of `rin_u`; the envelope, the randomization and the nominal params come
 //   from the `RS` uniform, and every draw from Philox blocks
 //   `(env, episode, 0, PURPOSE_RESET << 24 | b)` as in `cpu::reset`.
+// - `reset_indexed_kernel`: `reset_explicit_kernel` over `U.n_rows` compact
+//   rows, field-major with stride `n_rows` (`rin_u[F * n_rows + r]`); row `r`
+//   resets env `rin_u[RIN_ENV_ID * n_rows + r]`.
 
 // Sampler constants, written once by the host (f64 values rounded to f32).
 struct ResetSampler {
@@ -39,16 +43,22 @@ fn rs_masked(e: u32) -> bool {
     return e < U.n_envs && rin_u[rs_ix(RIN_MASK, e)] != 0u;
 }
 
+// Index of input field `f` of input row `r` in a field-major reset input of
+// `stride` rows (`N` for the masked kernels, `n_rows` for the indexed one).
+fn rin_ix(f: u32, r: u32, stride: u32) -> u32 {
+    return f * stride + r;
+}
+
 // The PF_* rows, the integer timing parameters and the gear lock failure of
-// env `e`.
-fn rs_write_params(e: u32) {
+// env `e`, from input row `r` of a reset input of `stride` rows.
+fn rs_write_params(e: u32, r: u32, stride: u32) {
     for (var k = 0u; k < PF_COUNT; k++) {
-        pf[rs_ix(k, e)] = rin_f[rs_ix(RIN_PARAMS + k, e)];
+        pf[rs_ix(k, e)] = rin_f[rin_ix(RIN_PARAMS + k, r, stride)];
     }
-    su[rs_ix(SU_IGN_TICKS, e)] = rin_u[rs_ix(RIN_IGN_TICKS, e)];
-    su[rs_ix(SU_DELAY_TICKS, e)] = rin_u[rs_ix(RIN_DELAY_TICKS, e)];
-    su[rs_ix(SU_LOSS_ONSET_TICK, e)] = rin_u[rs_ix(RIN_LOSS_ONSET_TICK, e)];
-    su[rs_ix(SU_GEAR_LOCK_FAILS, e)] = rin_u[rs_ix(RIN_GEAR_LOCK_FAILS, e)];
+    su[rs_ix(SU_IGN_TICKS, e)] = rin_u[rin_ix(RIN_IGN_TICKS, r, stride)];
+    su[rs_ix(SU_DELAY_TICKS, e)] = rin_u[rin_ix(RIN_DELAY_TICKS, r, stride)];
+    su[rs_ix(SU_LOSS_ONSET_TICK, e)] = rin_u[rin_ix(RIN_LOSS_ONSET_TICK, r, stride)];
+    su[rs_ix(SU_GEAR_LOCK_FAILS, e)] = rin_u[rin_ix(RIN_GEAR_LOCK_FAILS, r, stride)];
 }
 
 // Initial kinematics of one reset.
@@ -121,33 +131,73 @@ fn rs_key(e: u32) -> vec2<u32> {
     return vec2<u32>(rin_u[rs_ix(RIN_KEY0, e)], rin_u[rs_ix(RIN_KEY1, e)]);
 }
 
+// The explicit reset of env `e` from input row `r` of a reset input of
+// `stride` rows: the given kinematics (Decision 12), then the params.
+fn rs_explicit(e: u32, r: u32, stride: u32) {
+    let k = ResetKin(
+        vec3<f32>(
+            rin_f[rin_ix(RIN_POS, r, stride)],
+            rin_f[rin_ix(RIN_POS + 1u, r, stride)],
+            rin_f[rin_ix(RIN_POS + 2u, r, stride)],
+        ),
+        vec3<f32>(
+            rin_f[rin_ix(RIN_VEL, r, stride)],
+            rin_f[rin_ix(RIN_VEL + 1u, r, stride)],
+            rin_f[rin_ix(RIN_VEL + 2u, r, stride)],
+        ),
+        vec4<f32>(
+            rin_f[rin_ix(RIN_Q, r, stride)],
+            rin_f[rin_ix(RIN_Q + 1u, r, stride)],
+            rin_f[rin_ix(RIN_Q + 2u, r, stride)],
+            rin_f[rin_ix(RIN_Q + 3u, r, stride)],
+        ),
+        vec3<f32>(
+            rin_f[rin_ix(RIN_OMEGA, r, stride)],
+            rin_f[rin_ix(RIN_OMEGA + 1u, r, stride)],
+            rin_f[rin_ix(RIN_OMEGA + 2u, r, stride)],
+        ),
+        rin_f[rin_ix(RIN_PROP, r, stride)],
+        rin_f[rin_ix(RIN_GEAR_POS, r, stride)],
+    );
+    let key = vec2<u32>(rin_u[rin_ix(RIN_KEY0, r, stride)], rin_u[rin_ix(RIN_KEY1, r, stride)]);
+    rs_apply(
+        e,
+        k,
+        key,
+        rin_u[rin_ix(RIN_DELAY_TICKS, r, stride)],
+        rin_u[rin_ix(RIN_GEAR_DEPLOY, r, stride)] != 0u,
+    );
+    rs_write_params(e, r, stride);
+}
+
 @compute @workgroup_size(64)
 fn reset_explicit_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let e = gid.x;
     if (!rs_masked(e)) {
         return;
     }
-    let k = ResetKin(
-        vec3<f32>(rin_f[rs_ix(RIN_POS, e)], rin_f[rs_ix(RIN_POS + 1u, e)], rin_f[rs_ix(RIN_POS + 2u, e)]),
-        vec3<f32>(rin_f[rs_ix(RIN_VEL, e)], rin_f[rs_ix(RIN_VEL + 1u, e)], rin_f[rs_ix(RIN_VEL + 2u, e)]),
-        vec4<f32>(
-            rin_f[rs_ix(RIN_Q, e)],
-            rin_f[rs_ix(RIN_Q + 1u, e)],
-            rin_f[rs_ix(RIN_Q + 2u, e)],
-            rin_f[rs_ix(RIN_Q + 3u, e)],
-        ),
-        vec3<f32>(rin_f[rs_ix(RIN_OMEGA, e)], rin_f[rs_ix(RIN_OMEGA + 1u, e)], rin_f[rs_ix(RIN_OMEGA + 2u, e)]),
-        rin_f[rs_ix(RIN_PROP, e)],
-        rin_f[rs_ix(RIN_GEAR_POS, e)],
-    );
-    rs_apply(
-        e,
-        k,
-        rs_key(e),
-        rin_u[rs_ix(RIN_DELAY_TICKS, e)],
-        rin_u[rs_ix(RIN_GEAR_DEPLOY, e)] != 0u,
-    );
-    rs_write_params(e);
+    rs_explicit(e, e, U.n_envs);
+}
+
+// The env of compact row `r` of an indexed reset (`U.n_rows` rows).
+fn rs_row_env(r: u32) -> u32 {
+    return rin_u[rin_ix(RIN_ENV_ID, r, U.n_rows)];
+}
+
+// The indexed reset, one invocation per compact row `r < U.n_rows`: the
+// explicit reset of env `rin_u[RIN_ENV_ID * n_rows + r]` from row `r`. The
+// host checks that the env ids are distinct and below N.
+@compute @workgroup_size(64)
+fn reset_indexed_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let r = gid.x;
+    if (r >= U.n_rows) {
+        return;
+    }
+    let e = rs_row_env(r);
+    if (e >= U.n_envs) {
+        return;
+    }
+    rs_explicit(e, r, U.n_rows);
 }
 
 // Masked parameter write, effective at once: the PF_* rows, SU_IGN_TICKS,
@@ -158,7 +208,7 @@ fn write_params_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!rs_masked(e)) {
         return;
     }
-    rs_write_params(e);
+    rs_write_params(e, e, U.n_envs);
 }
 
 // Four uniforms of reset block `b` of env `e` in episode `episode`.

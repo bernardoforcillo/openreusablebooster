@@ -5,7 +5,7 @@
 //! rayon only distributes whole envs over threads, so results are
 //! bit-identical whatever the thread count.
 
-use crate::backend::BatchBackend;
+use crate::backend::{BatchBackend, check_indexed_ids, check_row_ids};
 use crate::config::{BatchConfig, EnvInit, EnvParams};
 use crate::cpu::actuators::{delay_ticks, loss_onset_tick};
 use crate::cpu::dynamics::{CpuEnv, CpuModel, apply_actions, substep};
@@ -258,6 +258,59 @@ impl BatchBackend for CpuBackend {
             .zip(obs.chunks_mut(OBS))
             .zip(sig.chunks_mut(SIG))
         {
+            o.copy_from_slice(&row[..OBS]);
+            s.copy_from_slice(&row[OBS..]);
+        }
+        Ok(())
+    }
+
+    /// `reset_explicit` for the envs of `ids` only: the envs are picked by a
+    /// merge of the sorted ids with the env list, then rebuilt and observed
+    /// in parallel.
+    fn reset_indexed(&mut self, ids: &[u32], inits: &[EnvInit]) -> Result<(), BatchError> {
+        check_indexed_ids(ids, self.n_envs())?;
+        check_len("inits", ids.len(), inits.len())?;
+        for init in inits {
+            init.ic.validate()?;
+            init.params.validate()?;
+        }
+        let mut picked = Vec::with_capacity(ids.len());
+        let mut next = ids.iter().zip(inits).peekable();
+        for (i, (env, out)) in self
+            .envs
+            .iter_mut()
+            .zip(self.obs.chunks_mut(OUT))
+            .enumerate()
+        {
+            let Some(&(&id, init)) = next.peek() else {
+                break;
+            };
+            if id as usize == i {
+                picked.push((id, env, out, init));
+                next.next();
+            }
+        }
+        let m = &self.model;
+        picked.into_par_iter().for_each(|(id, env, out, init)| {
+            *env = CpuEnv::from_init(m, init, env.episode_id.wrapping_add(1));
+            let (o, s) = out.split_at_mut(OBS);
+            observe(m, env, id, o);
+            signals(m, env, s);
+        });
+        Ok(())
+    }
+
+    fn read_rows(
+        &mut self,
+        ids: &[u32],
+        obs: &mut [f32],
+        sig: &mut [f32],
+    ) -> Result<(), BatchError> {
+        check_len("obs", ids.len() * OBS, obs.len())?;
+        check_len("sig", ids.len() * SIG, sig.len())?;
+        check_row_ids(ids, self.n_envs())?;
+        for ((&id, o), s) in ids.iter().zip(obs.chunks_mut(OBS)).zip(sig.chunks_mut(SIG)) {
+            let row = &self.obs[id as usize * OUT..(id as usize + 1) * OUT];
             o.copy_from_slice(&row[..OBS]);
             s.copy_from_slice(&row[OBS..]);
         }

@@ -146,7 +146,8 @@ consts! {
     FLAG_GROUND = 32;
     FLAG_LEG_FAILED_0 = 256;
     FLAG_ANY_LEG_FAILED = 0xF00;
-    // Reset input u32, field-major.
+    // Reset input u32, field-major: `rin_u[F·N + e]`, or `rin_u[F·n_rows + r]`
+    // for the compact rows of an indexed reset.
     RIN_MASK = 0;
     RIN_KEY0 = 1;
     RIN_KEY1 = 2;
@@ -155,8 +156,10 @@ consts! {
     RIN_GEAR_DEPLOY = 5;
     RIN_LOSS_ONSET_TICK = 6;
     RIN_GEAR_LOCK_FAILS = 7;
-    RIN_U_COUNT = 8;
-    // Reset input f32, field-major.
+    // The env id of a compact row of an indexed reset.
+    RIN_ENV_ID = 8;
+    RIN_U_COUNT = 9;
+    // Reset input f32, field-major, laid out as the u32 inputs.
     RIN_POS = 0;
     RIN_VEL = 3;
     RIN_Q = 6;
@@ -311,6 +314,7 @@ mod tests {
             RIN_GEAR_DEPLOY,
             RIN_LOSS_ONSET_TICK,
             RIN_GEAR_LOCK_FAILS,
+            RIN_ENV_ID,
         ];
         tiles(
             "RIN_U",

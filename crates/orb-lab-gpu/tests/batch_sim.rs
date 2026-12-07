@@ -5,8 +5,12 @@ mod common;
 
 use common::open_loop_action;
 use nalgebra::{Quaternion, UnitQuaternion, Vector3};
+use orb_lab_gpu::cpu::actuators::loss_onset_tick;
 use orb_lab_gpu::layout::{ACT_DIM, MAX_ENVS, OBS_DIM, OBS_T, SIG_DIM, SIG_T};
-use orb_lab_gpu::{Backend, BatchError, BatchSim, EnvState};
+use orb_lab_gpu::{
+    Backend, BatchConfig, BatchError, BatchSim, EnvInit, EnvParams, EnvState, InitialCondition,
+    NoiseSigmas,
+};
 
 fn quat(q: [f64; 4]) -> UnitQuaternion<f64> {
     UnitQuaternion::from_quaternion(Quaternion::new(q[0], q[1], q[2], q[3]))
@@ -217,5 +221,251 @@ fn read_outputs_rejects_wrong_lengths() {
             b.read_outputs(&mut obs, &mut sig),
             Err(BatchError::LengthMismatch { what: "obs", .. })
         ));
+    }
+}
+
+// ---- Indexed resets and row readback (Piano 5b Task 4) ----
+
+const OD: usize = OBS_DIM as usize;
+const SD: usize = SIG_DIM as usize;
+
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+/// The outputs of every env: `(obs, sig)`.
+fn outputs(b: &mut BatchSim) -> (Vec<f32>, Vec<f32>) {
+    let n = b.n_envs() as usize;
+    let mut obs = vec![0.0; n * OD];
+    let mut sig = vec![0.0; n * SD];
+    b.read_outputs(&mut obs, &mut sig).expect("read_outputs");
+    (obs, sig)
+}
+
+const INDEXED_IDS: [u32; 4] = [3, 17, 64, 999];
+const LOSS_ONSET_S: f64 = 0.0137;
+
+/// An init that moves every field off nominal, with a different value for
+/// the `k`-th id. The attitude noise is 0 by default, so it gets an
+/// absolute non-zero sigma instead of a multiple of its default.
+fn varied_init(cfg: &BatchConfig, k: usize, id: u32) -> EnvInit {
+    let nom = &cfg.nominal;
+    let x = k as f64;
+    let noise = NoiseSigmas::default();
+    let s = 1.5 + 0.5 * x;
+    EnvInit {
+        ic: InitialCondition {
+            alt_m: 800.0 + 100.0 * x,
+            offset_en_m: [30.0 - 7.0 * x, -20.0 + 11.0 * x],
+            vel_enu_mps: [4.0 + x, -3.0 + 0.5 * x, -60.0 - 5.0 * x],
+            tilt_deg: 2.0 + x,
+            tilt_azimuth_deg: 30.0 + 70.0 * x,
+            omega_b: [0.001 * (x + 1.0), 0.004 - 0.001 * x, -0.003 * (x + 1.0)],
+            prop_mass_kg: 3000.0 + 250.0 * x,
+            gear_pos: [0.0, 0.37, 1.0, 1.0][k],
+        },
+        params: EnvParams {
+            dry_mass_kg: nom.dry_mass_kg * (1.02 + 0.01 * x),
+            dry_cg_x_m: nom.dry_cg_x_m + 0.1 + 0.05 * x,
+            inertia_scale: 1.1 + 0.05 * x,
+            thrust_vac_n: nom.thrust_vac_n * (0.95 + 0.02 * x),
+            isp_vac_s: nom.isp_vac_s * (0.98 + 0.01 * x),
+            ca_scale: 1.1 + 0.05 * x,
+            cn_scale: 0.9 - 0.05 * x,
+            wind_enu_mps: [3.0 + x, -2.0 - 0.5 * x, 0.0],
+            throttle_tau_s: nom.throttle_tau_s * (1.2 + 0.1 * x),
+            ignition_delay_s: nom.ignition_delay_s * (0.5 + 0.1 * x) + 0.002,
+            gimbal_tau_s: nom.gimbal_tau_s * (1.3 + 0.1 * x),
+            thrust_loss_factor: 0.6,
+            thrust_loss_onset_s: LOSS_ONSET_S,
+            cmd_delay_s: 0.004,
+            noise: NoiseSigmas {
+                pos_m: noise.pos_m * s,
+                vel_mps: noise.vel_mps * s,
+                att_rad: 1e-3 * s,
+                gyro_rps: noise.gyro_rps * s,
+                accel_mps2: noise.accel_mps2 * s,
+                alt_m: noise.alt_m * s,
+            },
+            gear_lock_fails: id == 3 || id == 64,
+        },
+        seed: 1000 + 37 * u64::from(id),
+    }
+}
+
+#[test]
+fn reset_indexed_matches_reset_explicit() {
+    let cfg = common::booster();
+    let n = 1000u32;
+    let inits: Vec<EnvInit> = INDEXED_IDS
+        .iter()
+        .enumerate()
+        .map(|(k, &id)| varied_init(&cfg, k, id))
+        .collect();
+    let mut mask = vec![0u32; n as usize];
+    let mut full = vec![inits[0].clone(); n as usize];
+    for (k, &id) in INDEXED_IDS.iter().enumerate() {
+        mask[id as usize] = 1;
+        full[id as usize] = inits[k].clone();
+    }
+    let act: Vec<f32> = (0..n).flat_map(|_| [1.0, 0.7, 0.0, 0.0, 1.0]).collect();
+    for backend in batch_backends() {
+        let mut a = BatchSim::new(&cfg, n, backend).expect("batch");
+        let mut b = BatchSim::new(&cfg, n, backend).expect("batch");
+        a.reset_indexed(&INDEXED_IDS, &inits)
+            .expect("reset_indexed");
+        b.reset_explicit(&mask, &full).expect("reset_explicit");
+        let (oa, sa) = outputs(&mut a);
+        let (ob, sb) = outputs(&mut b);
+        assert_eq!(bits(&oa), bits(&ob), "{backend:?}: obs after the reset");
+        assert_eq!(bits(&sa), bits(&sb), "{backend:?}: sig after the reset");
+        for _ in 0..50 {
+            a.set_actions(&act).expect("actions");
+            b.set_actions(&act).expect("actions");
+            a.step(20).expect("step");
+            b.step(20).expect("step");
+        }
+        let (xa, xb) = (
+            a.read_state().expect("state"),
+            b.read_state().expect("state"),
+        );
+        // Debug prints every f64 exactly (and -0.0 apart from 0.0).
+        assert!(
+            format!("{xa:?}") == format!("{xb:?}"),
+            "{backend:?}: states differ"
+        );
+        let (oa, sa) = outputs(&mut a);
+        let (ob, sb) = outputs(&mut b);
+        assert_eq!(bits(&oa), bits(&ob), "{backend:?}: obs");
+        assert_eq!(bits(&sa), bits(&sb), "{backend:?}: sig");
+        let onset = loss_onset_tick(LOSS_ONSET_S, cfg.physics_hz);
+        assert_eq!(onset, 14);
+        for (i, e) in xa.envs.iter().enumerate() {
+            match INDEXED_IDS.iter().position(|&id| id as usize == i) {
+                Some(k) => {
+                    assert_eq!(e.episode_id, 2, "{backend:?}: env {i}");
+                    assert_eq!(e.loss_onset_tick, onset, "{backend:?}: env {i}");
+                    assert_eq!(
+                        e.gear_lock_fails, inits[k].params.gear_lock_fails,
+                        "{backend:?}: env {i}"
+                    );
+                    assert_eq!(e.tick, 1000, "{backend:?}: env {i}");
+                }
+                None => assert_eq!(e.episode_id, 1, "{backend:?}: env {i}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn reset_indexed_rejects_bad_ids() {
+    let cfg = common::booster();
+    let n = 16u32;
+    let init = varied_init(&cfg, 0, 3);
+    let bad_ids = BatchError::InvalidConfig(
+        "reset_indexed: ids must be strictly increasing and < n_envs".into(),
+    );
+    for backend in batch_backends() {
+        let mut b = BatchSim::new(&cfg, n, backend).expect("batch");
+        let two = vec![init.clone(); 2];
+        assert_eq!(
+            b.reset_indexed(&[3, 1], &two),
+            Err(bad_ids.clone()),
+            "{backend:?}: unsorted"
+        );
+        assert_eq!(
+            b.reset_indexed(&[2, 2], &two),
+            Err(bad_ids.clone()),
+            "{backend:?}: duplicate"
+        );
+        assert_eq!(
+            b.reset_indexed(&[n], std::slice::from_ref(&init)),
+            Err(bad_ids.clone()),
+            "{backend:?}: id == N"
+        );
+        assert!(
+            matches!(
+                b.reset_indexed(&[1, 2], std::slice::from_ref(&init)),
+                Err(BatchError::LengthMismatch { what: "inits", .. })
+            ),
+            "{backend:?}: length mismatch"
+        );
+        let mut bad = init.clone();
+        bad.params.thrust_vac_n = f64::NAN;
+        assert!(
+            matches!(
+                b.reset_indexed(&[0, 5], &[init.clone(), bad]),
+                Err(BatchError::InvalidConfig(_))
+            ),
+            "{backend:?}: invalid init"
+        );
+        assert_eq!(b.reset_indexed(&[], &[]), Ok(()), "{backend:?}: empty");
+        let s = b.read_state().expect("state");
+        assert!(
+            s.envs.iter().all(|e| e.episode_id == 1),
+            "{backend:?}: a rejected reset changed an env"
+        );
+    }
+}
+
+/// A deterministic pseudo-random permutation of `0..n`, cut to `k` ids.
+fn random_ids(n: u32, k: usize, seed: u64) -> Vec<u32> {
+    let mut ids: Vec<u32> = (0..n).collect();
+    let mut s = seed;
+    for i in (1..ids.len()).rev() {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = ((s >> 33) % (i as u64 + 1)) as usize;
+        ids.swap(i, j);
+    }
+    ids.truncate(k);
+    ids
+}
+
+#[test]
+fn read_rows_matches_read_outputs() {
+    let cfg = common::booster();
+    let n = 1000u32;
+    for backend in batch_backends() {
+        let mut b = BatchSim::new(&cfg, n, backend).expect("batch");
+        let a: Vec<f32> = (0..n).flat_map(|_| open_loop_action(1.5)).collect();
+        b.set_actions(&a).expect("set_actions");
+        b.step(40).expect("step");
+        let (obs, sig) = outputs(&mut b);
+        for (k, seed) in [(1usize, 11u64), (100, 12), (1000, 13)] {
+            let ids = random_ids(n, k, seed);
+            let mut ro = vec![f32::NAN; k * OD];
+            let mut rs = vec![f32::NAN; k * SD];
+            b.read_rows(&ids, &mut ro, &mut rs).expect("read_rows");
+            for (r, &id) in ids.iter().enumerate() {
+                let i = id as usize;
+                assert_eq!(
+                    bits(&ro[r * OD..(r + 1) * OD]),
+                    bits(&obs[i * OD..(i + 1) * OD]),
+                    "{backend:?}: obs row of env {id} ({k} ids)"
+                );
+                assert_eq!(
+                    bits(&rs[r * SD..(r + 1) * SD]),
+                    bits(&sig[i * SD..(i + 1) * SD]),
+                    "{backend:?}: sig row of env {id} ({k} ids)"
+                );
+            }
+        }
+        let mut ro = vec![0.0; 2 * OD];
+        let mut rs = vec![0.0; 2 * SD];
+        assert!(matches!(
+            b.read_rows(&[1], &mut ro, &mut rs[..SD]),
+            Err(BatchError::LengthMismatch { what: "obs", .. })
+        ));
+        assert!(matches!(
+            b.read_rows(&[1, 2], &mut ro, &mut rs[..SD]),
+            Err(BatchError::LengthMismatch { what: "sig", .. })
+        ));
+        assert!(matches!(
+            b.read_rows(&[1, n], &mut ro, &mut rs),
+            Err(BatchError::InvalidConfig(_))
+        ));
+        assert_eq!(b.read_rows(&[], &mut [], &mut []), Ok(()));
     }
 }

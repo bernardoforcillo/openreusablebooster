@@ -113,4 +113,24 @@ impl BatchSim {
     pub fn read_outputs(&mut self, obs: &mut [f32], sig: &mut [f32]) -> Result<(), BatchError> {
         self.inner.read_outputs(obs, sig)
     }
+
+    /// Starts a new episode of each env in `ids` (strictly increasing, each
+    /// `< n_envs`) from the matching entry of `inits`, as `reset_explicit`
+    /// does for a mask. The GPU uploads only `ids.len()` rows. See
+    /// [`BatchBackend::reset_indexed`].
+    pub fn reset_indexed(&mut self, ids: &[u32], inits: &[EnvInit]) -> Result<(), BatchError> {
+        self.inner.reset_indexed(ids, inits)
+    }
+
+    /// The observation (`[ids.len()][OBS_DIM]`) and signal
+    /// (`[ids.len()][SIG_DIM]`) rows of the envs in `ids`, in that order.
+    /// See [`BatchBackend::read_rows`].
+    pub fn read_rows(
+        &mut self,
+        ids: &[u32],
+        obs: &mut [f32],
+        sig: &mut [f32],
+    ) -> Result<(), BatchError> {
+        self.inner.read_rows(ids, obs, sig)
+    }
 }

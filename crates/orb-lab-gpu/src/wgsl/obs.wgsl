@@ -147,3 +147,19 @@ fn obs_masked_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     obs_write(e);
 }
+
+// Only the envs of the compact rows of an indexed reset, one invocation per
+// row `r < U.n_rows` (env `rin_u[RIN_ENV_ID * n_rows + r]`). The masked
+// kernel above cannot serve a compact upload: it reads `rin_u[RIN_MASK * N + e]`.
+@compute @workgroup_size(64)
+fn obs_indexed_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let r = gid.x;
+    if (r >= U.n_rows) {
+        return;
+    }
+    let e = rs_row_env(r);
+    if (e >= U.n_envs) {
+        return;
+    }
+    obs_write(e);
+}
