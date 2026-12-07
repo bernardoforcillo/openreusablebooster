@@ -246,7 +246,9 @@ pub fn reward_env(
     let dt = set.dt;
     let reason = inp.outcome.reason;
 
-    let phi = set.progress().map(|p| finite_or_zero(potential(&p, sig)));
+    // Raw (possibly non-finite) potential: a non-finite step gets a NaN progress
+    // term that `finite_or_zero` turns into 0, not a bonus of -phi_prev.
+    let phi = set.progress().map(|p| potential(&p, sig));
     let invalid = obs[OBS_INVALID];
     let contact = sig[SIG_FIRST_CONTACT_T] >= 0.0 && !st.touchdown_paid;
 
@@ -306,7 +308,7 @@ pub fn reward_env(
         sum += *out;
     }
 
-    if let Some(phi) = phi {
+    if let Some(phi) = phi.filter(|p| p.is_finite()) {
         st.phi_prev = phi;
     }
     if contact {

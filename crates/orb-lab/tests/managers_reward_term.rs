@@ -269,13 +269,16 @@ struct Profile {
     ign_h: f64,
     end_h: f64,
     end_vz: f64,
+    /// Largest |vz - (-vz_ref)| once lit.
+    max_dev: f64,
 }
 
 /// Vertical point-mass descent that follows the progress reference
 /// (Decision 13): engine off until `|vz|` reaches the braking curve
-/// `v_td + sqrt(2·a_ref·h)`, then the throttle that gives the net deceleration
-/// `a_ref(prop)`, drag included, clamped to `[min_throttle, 1]` (ignition
-/// delay and throttle lag ignored). `alt_m` is the CG altitude, as in the
+/// `v_td + sqrt(2·a_ref·h)`, then the throttle that tracks `vz_ref(h, prop)` (a dead-beat law: the net
+/// acceleration that puts the next tick on the reference, drag included),
+/// clamped to `[min_throttle, 1]` (ignition delay and throttle lag ignored).
+/// It stops only at the pad (`h <= 0`), so the touchdown speed is a measurement. `alt_m` is the CG altitude, as in the
 /// envelope; the reference uses the foot altitude of a vertical vehicle with
 /// the gear deployed (`cg_x(prop) + foot_below_nozzle_m` below the CG).
 ///
@@ -306,10 +309,11 @@ fn fly_reference(
         ign_h: f64::NAN,
         end_h: 0.0,
         end_vz: 0.0,
+        max_dev: 0.0,
     };
     for _ in 0..10_000_000u64 {
         let h = h_cg - mass.properties(prop.max(0.0)).cg_x - v.landing_gear.foot_below_nozzle_m;
-        if h <= 0.0 || vz.abs() <= v_td {
+        if h <= 0.0 {
             r.end_h = h;
             break;
         }
@@ -326,7 +330,13 @@ fn fly_reference(
         }
         let mut thrust = 0.0;
         if lit {
-            let needed = m * (G0 + a_ref) - drag;
+            // Dead-beat tracker: the net acceleration that puts the next tick on
+            // the reference speed, drag included.
+            let vz_target =
+                -f64::from(p.vz_ref((h + vz * DT).max(0.0) as f32, prop.max(0.0) as f32));
+            r.max_dev = r.max_dev.max((vz - vz_target).abs());
+            let a_net = (vz_target - vz) / DT;
+            let needed = m * (G0 + a_net) + vz.signum() * drag;
             let thr_req = (needed + atm.pressure * e.exit_area) / e.thrust_vac;
             r.min_thr = r.min_thr.min(thr_req);
             if thr_req > 1.0 {
@@ -387,7 +397,7 @@ fn reference_profile_is_flyable() {
             "reference profile ({name}, a_ref_frac {a_ref_frac}): from {alt} m, {vd} m/s, \
              {prop0} kg: propellant used {:.0} kg, left {:.0} kg, burn {:.2} s, ignition at \
              foot altitude {:.0} m, min throttle asked {:.3}, throttle > 1 for {:.3} s, \
-             end at h {:.2} m, vz {:.2} m/s",
+             end at h {:.2} m, vz {:.2} m/s, max off reference {:.2} m/s",
             prop0 - r.prop_end,
             r.prop_end,
             r.burn_s,
@@ -395,11 +405,18 @@ fn reference_profile_is_flyable() {
             r.min_thr,
             r.over_one_s,
             r.end_h,
-            r.end_vz
+            r.end_vz,
+            r.max_dev
         );
         assert!(r.prop_end > 0.0, "{name}: {r:?}");
         assert!(r.over_one_s < 0.5, "{name}: {r:?}");
         assert!(r.burn_s > 0.0, "{name}: {r:?}");
+        assert!(
+            r.over_one_s > 0.0,
+            "{name}: tracking must ask for > 1 sometimes: {r:?}"
+        );
+        assert!(r.max_dev < 2.0, "{name}: {r:?}");
+        assert!(r.end_h.abs() < 0.5 && r.end_vz.abs() < 5.0, "{name}: {r:?}");
     }
 }
 
@@ -535,6 +552,8 @@ fn nonfinite_signals_give_code_8_and_finite_reward() {
     let set = reward_set(0.02);
     let (obs, good) = rows();
     let mut st = reset_reward_state(&set, &obs, &good);
+    let phi_before = st.phi_prev;
+    assert!(phi_before < 0.0);
     let mut sig = good.clone();
     sig[SIG_POS] = f32::NAN;
     sig[SIG_VEL + 2] = f32::NAN;
@@ -548,6 +567,11 @@ fn nonfinite_signals_give_code_8_and_finite_reward() {
     let crash = terms[term_index(&set, "crash")];
     assert!(close(crash, -50.0, 1e-6), "{crash}");
     assert!(st.phi_prev.is_finite());
+    assert_eq!(terms[term_index(&set, "progress")], 0.0);
+    assert_eq!(
+        st.phi_prev, phi_before,
+        "phi_prev kept on a non-finite step"
+    );
 
     // Infinities too.
     sig[SIG_POS] = f32::INFINITY;
