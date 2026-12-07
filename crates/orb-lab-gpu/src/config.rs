@@ -84,6 +84,8 @@ pub struct EnvParams {
     pub thrust_loss_onset_s: f64,
     pub cmd_delay_s: f64,
     pub noise: NoiseSigmas,
+    /// The landing gear fails to lock on deployment (a fault injected per env).
+    pub gear_lock_fails: bool,
 }
 
 impl EnvParams {
@@ -104,6 +106,7 @@ impl EnvParams {
             thrust_loss_onset_s: 1.0e9,
             cmd_delay_s: 0.0,
             noise: NoiseSigmas::default(),
+            gear_lock_fails: false,
         }
     }
 
@@ -273,7 +276,7 @@ impl ResetEnvelope {
             Ok(())
         };
         range("alt_m", self.alt_m, 0.0)?;
-        range("descent_mps", self.descent_mps, f64::MIN)?;
+        range("descent_mps", self.descent_mps, 0.0)?;
         range("prop_kg", self.prop_kg, 0.0)?;
         let nn = |n: &str, v: f64| check(W, n, v, v >= 0.0, ">= 0");
         nn("horiz_speed_max_mps", self.horiz_speed_max_mps)?;
@@ -340,6 +343,8 @@ pub struct BatchConfig {
     pub nominal: EnvParams,
     pub envelope: ResetEnvelope,
     pub randomization: Randomization,
+    /// Freeze an env at its end tick once the episode monitor latches an end reason.
+    pub freeze_on_end: bool,
 }
 
 impl BatchConfig {
@@ -355,6 +360,7 @@ impl BatchConfig {
             nominal,
             envelope: ResetEnvelope::default(),
             randomization: Randomization::default(),
+            freeze_on_end: false,
         }
     }
 
