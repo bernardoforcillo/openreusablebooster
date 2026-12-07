@@ -20,6 +20,7 @@ sim-models = { path = "crates/sim-models" }
 sim-core = { path = "crates/sim-core" }
 telemetry = { path = "crates/telemetry", default-features = false }
 fsw = { path = "crates/fsw" }
+orb-lab-gpu = { path = "crates/orb-lab-gpu" }
 # External crates.
 libm = "0.2"
 nalgebra = "0.35"
@@ -37,6 +38,7 @@ glam = { version = "0.34.3", features = ["bytemuck"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "wgsl", "dx12", "vulkan", "parking_lot"] }
 pollster = "1.0.3"
+rayon = "1.12"
 png = "0.18.1"
 # Without `default_fonts` every glyph is drawn as a box.
 egui = { version = "0.38.0", features = ["default_fonts"] }
