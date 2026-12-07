@@ -5,8 +5,9 @@
 //! summary on stdout. Errors go to stderr with exit code 1.
 
 use clap::{Parser, Subcommand};
+use msgs::FswMode;
 use sim_core::scenario::Scenario;
-use sim_core::sim::{RunResult, Simulation};
+use sim_core::sim::{EndReason, RunResult, Simulation};
 use sim_models::vehicle::VehicleConfig;
 use sim_runner::campaign::config::{LateralCfg, load};
 use sim_runner::campaign::report::{M1Metrics, metrics, write_outputs};
@@ -133,10 +134,21 @@ fn run(args: &RunArgs) -> Result<String, String> {
     Ok(summary(&name, seed, args.fsw, &result, &args.out))
 }
 
+/// End reason for the summary. After an abort the run still ends on a
+/// physical reason (a safed vehicle can come to rest on its legs): the note
+/// keeps it from reading as a nominal landing.
+fn end_reason_text(end: EndReason, mode: FswMode) -> String {
+    if mode == FswMode::Abort {
+        format!("{end:?} (after abort)")
+    } else {
+        format!("{end:?}")
+    }
+}
+
 fn summary(name: &str, seed: u64, fsw: FswChoice, r: &RunResult, out: &Path) -> String {
     let mut s = format!(
-        "scenario: {name}\nseed: {seed}\nfsw: {fsw}\nend reason: {:?}\n",
-        r.end
+        "scenario: {name}\nseed: {seed}\nfsw: {fsw}\nend reason: {}\n",
+        end_reason_text(r.end, r.final_status.mode)
     );
     s += &format!(
         "final mode: {:?}
@@ -270,4 +282,29 @@ fn metrics_report(m: &M1Metrics) -> String {
             .collect::<String>(),
         if m.passed { "PASSED" } else { "NOT PASSED" }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_reason_notes_an_abort() {
+        assert_eq!(
+            end_reason_text(EndReason::Settled, FswMode::Abort),
+            "Settled (after abort)"
+        );
+        assert_eq!(
+            end_reason_text(EndReason::TippedOver, FswMode::Abort),
+            "TippedOver (after abort)"
+        );
+        assert_eq!(
+            end_reason_text(EndReason::Settled, FswMode::Touchdown),
+            "Settled"
+        );
+        assert_eq!(
+            end_reason_text(EndReason::Timeout, FswMode::Coast),
+            "Timeout"
+        );
+    }
 }
