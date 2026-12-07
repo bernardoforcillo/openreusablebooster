@@ -15,4 +15,12 @@ pub mod rollout;
 pub mod stats;
 pub mod termination;
 
+pub use config::TaskConfig;
+pub use env::{EpisodeRecord, StepBuffers, StepInfo, VecEnv};
 pub use error::LabError;
+pub use events::Fault;
+pub use orb_lab_gpu::Backend;
+pub use policy::{Policy, RandomPolicy};
+pub use rollout::rollout;
+pub use stats::EpisodeStats;
+pub use termination::EndReason;
