@@ -31,7 +31,7 @@ fn builtin_tasks_parse_and_validate() {
 
 #[test]
 fn unknown_key_is_rejected_with_its_name() {
-    let text = LANDING.replace("[rewards]\n", "[rewards]\nfoo = 1\n");
+    let text = LANDING.replace("[rewards]", "[rewards]\nfoo = 1");
     assert!(err_of(&text).contains("foo"));
 }
 
