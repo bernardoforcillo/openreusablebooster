@@ -3,10 +3,10 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use orb_lab::heuristic::{HeuristicGains, HeuristicPolicy};
 use orb_lab::{
-    Backend, EndReason, LabError, Policy, RandomPolicy, StepBuffers, TaskConfig, VecEnv, rollout,
+    Backend, EndReason, KernelOpts, LabError, Managers, Policy, RandomPolicy, StepBuffers,
+    TaskConfig, VecEnv, VecEnvOptions, rollout,
 };
 use orb_lab_gpu::cpu::actuators::mass_props;
-use orb_lab_gpu::layout::{SIG_DIM, SIG_FIRST_CONTACT_T};
 use orb_lab_gpu::rng::{counter, key_from_seed, philox4x32_10};
 use orb_lab_gpu::{BatchError, PassTime};
 use std::path::PathBuf;
@@ -35,6 +35,24 @@ impl BackendArg {
             BackendArg::Gpu => Backend::Gpu,
             BackendArg::Cpu => Backend::Cpu,
             BackendArg::Auto => Backend::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ManagersArg {
+    /// Device managers on the GPU backend, host managers on the CPU.
+    Auto,
+    Host,
+    Device,
+}
+
+impl ManagersArg {
+    fn managers(self) -> Managers {
+        match self {
+            ManagersArg::Auto => Managers::Auto,
+            ManagersArg::Host => Managers::Host,
+            ManagersArg::Device => Managers::Device,
         }
     }
 }
@@ -140,6 +158,32 @@ struct BenchArgs {
     /// the row's rate is not a throughput number.
     #[arg(long)]
     profile: bool,
+    /// Where the task managers run.
+    #[arg(long, value_enum, default_value = "auto")]
+    managers: ManagersArg,
+    /// Turn off split scheduling of the GPU step (bit-identical, slower).
+    #[arg(long)]
+    no_split: bool,
+    /// Turn off the stage contact gate (bit-identical, slower).
+    #[arg(long)]
+    no_stage_gate: bool,
+    /// Read the signal rows every step (off by default: `contact_share`
+    /// comes from the env's contact mask).
+    #[arg(long)]
+    read_signals: bool,
+}
+
+impl BenchArgs {
+    fn options(&self) -> VecEnvOptions {
+        VecEnvOptions {
+            managers: self.managers.managers(),
+            read_signals: self.read_signals,
+            kernel: KernelOpts {
+                stage_contact_gate: !self.no_stage_gate,
+                split_schedule: !self.no_split,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -297,14 +341,10 @@ impl BenchLoop {
         Ok(dt)
     }
 
-    /// Per env, in order: whether its last signal row shows ground contact.
+    /// Per env, in order: whether its episode had ground contact as of the
+    /// last step (before that step's resets).
     fn contact_rows(&self) -> impl Iterator<Item = bool> + '_ {
-        self.env
-            .signals()
-            .as_chunks::<{ SIG_DIM as usize }>()
-            .0
-            .iter()
-            .map(|row| row[SIG_FIRST_CONTACT_T as usize] >= 0.0)
+        self.env.contact().iter().map(|&c| c != 0)
     }
 }
 
@@ -340,7 +380,7 @@ fn stationary_warmup(b: &mut BenchLoop, seed: u64, timeout: u64) -> Result<Stead
     while remaining > 0 && steps < timeout {
         b.step()?;
         steps += 1;
-        // The signal rows are read before the step's resets: an env's
+        // The contact mask is taken before the step's resets: an env's
         // ending step still belongs to its first episode.
         for ((c, l), touching) in contact.iter_mut().zip(&first_len).zip(b.contact_rows()) {
             if l.is_none() && touching {
@@ -420,7 +460,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), LabError> {
         let name = task.task.name.clone();
         let decimation = task.sim.decimation;
         let timeout_steps = u64::from(task.max_episode_steps()) + 1;
-        let env = VecEnv::new(task, n, a.backend.backend(), a.seed)?;
+        let env = VecEnv::with_options(task, n, a.backend.backend(), a.seed, a.options())?;
         if !header_done {
             let adapter = env.adapter_name().unwrap_or_else(|| "-".to_string());
             println!("adapter: {adapter}");

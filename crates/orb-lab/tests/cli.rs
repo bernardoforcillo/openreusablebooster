@@ -235,3 +235,26 @@ fn bench_auto_warmup_is_stationary_cpu() {
         "resets {resets} vs expected {expected}: {out}"
     );
 }
+
+#[test]
+fn bench_device_on_cpu_exits_1() {
+    let o = run(&[
+        "bench",
+        "--backend",
+        "cpu",
+        "--managers",
+        "device",
+        "--n",
+        "64",
+        "--steps",
+        "5",
+        "--warmup",
+        "1",
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("device managers need the gpu backend"),
+        "{err}"
+    );
+}
