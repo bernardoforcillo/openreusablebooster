@@ -6,7 +6,9 @@ use crate::config::{BatchConfig, EnvInit, EnvParams};
 use crate::cpu::backend::CpuBackend;
 use crate::error::BatchError;
 use crate::gpu::backend::{GpuBackend, PassTime};
+use crate::gpu::task::DeviceTask;
 use crate::state::BatchState;
+use crate::task::DeviceTaskSpec;
 use std::fmt;
 
 /// Backend selection of [`BatchSim::new`].
@@ -23,6 +25,8 @@ pub enum Backend {
 /// N independent boosters stepped in parallel on the chosen backend.
 pub struct BatchSim {
     inner: Box<dyn BatchBackend>,
+    /// The device task, once `enable_device_task` succeeded.
+    task: Option<DeviceTask>,
 }
 
 impl fmt::Debug for BatchSim {
@@ -59,7 +63,7 @@ impl BatchSim {
                 Err(e) => return Err(e),
             },
         };
-        Ok(BatchSim { inner })
+        Ok(BatchSim { inner, task: None })
     }
 
     /// `"gpu"` or `"cpu"`.
@@ -149,9 +153,108 @@ impl BatchSim {
         self.inner.clear_pass_times()
     }
 
-    /// The GPU backend, `None` on the CPU.
-    #[allow(dead_code)] // Used by the device task (Piano 5b-perf Task 4).
-    pub(crate) fn as_gpu(&mut self) -> Option<&mut GpuBackend> {
-        self.inner.as_gpu()
+    /// Builds the device task of `spec` (Piano 5b-perf Decision 1) next to
+    /// the GPU backend, replacing any earlier one. Every env's task state
+    /// is undefined until `task_reset`. The CPU backend returns
+    /// `Unsupported`.
+    pub fn enable_device_task(&mut self, spec: &DeviceTaskSpec) -> Result<(), BatchError> {
+        spec.validate()?;
+        let Some(gpu) = self.inner.as_gpu() else {
+            return Err(BatchError::Unsupported(
+                "device task needs the gpu backend".into(),
+            ));
+        };
+        self.task = Some(DeviceTask::new(gpu, spec)?);
+        Ok(())
+    }
+
+    pub fn has_device_task(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// The enabled device task's spec.
+    pub fn device_task_spec(&self) -> Option<&DeviceTaskSpec> {
+        self.task.as_ref().map(DeviceTask::spec)
+    }
+
+    fn task_parts(&mut self) -> Result<(&DeviceTask, &mut GpuBackend), BatchError> {
+        let not_enabled = || BatchError::InvalidConfig("device task not enabled".into());
+        let task = self.task.as_ref().ok_or_else(not_enabled)?;
+        let gpu = self.inner.as_gpu().ok_or_else(not_enabled)?;
+        Ok((task, gpu))
+    }
+
+    /// One policy step on the device: the action kernel on `policy_actions`
+    /// (`[N][4]`), `decimation` physics ticks, the task kernel, then one
+    /// readback of the compact rows `[N][out_dim]` (obs and reward as f32
+    /// bits, then the status word, see [`crate::task`]).
+    pub fn task_step(
+        &mut self,
+        policy_actions: &[f32],
+        decimation: u32,
+        rows: &mut [u32],
+    ) -> Result<(), BatchError> {
+        let (task, gpu) = self.task_parts()?;
+        task.step(gpu, policy_actions, decimation, rows)
+    }
+
+    /// The compensated episode sums (`hi + lo`) of the envs in `ids`,
+    /// `[ids.len()][n_terms]`. Call after `task_step` and before
+    /// `task_reset` of those envs.
+    pub fn task_episode_sums(&mut self, ids: &[u32], sums: &mut [f64]) -> Result<(), BatchError> {
+        let (task, gpu) = self.task_parts()?;
+        task.episode_sums(gpu, ids, sums)
+    }
+
+    /// Starts a new episode of each env in `ids` (strictly increasing):
+    /// `reset_indexed`, then the task reset (state, the frame ring filled
+    /// with the reset frame, zero previous action, `latency_steps` clamped
+    /// to `latency_max`), then one readback of their rows `[k][out_dim]`.
+    pub fn task_reset(
+        &mut self,
+        ids: &[u32],
+        inits: &[EnvInit],
+        latency_steps: &[u32],
+        rows: &mut [u32],
+    ) -> Result<(), BatchError> {
+        let (task, gpu) = self.task_parts()?;
+        task.reset(gpu, ids, inits, latency_steps, rows)
+    }
+
+    /// Test hook: writes synthetic `[N][OBS_DIM]` / `[N][SIG_DIM]` rows into
+    /// the backend's output buffer, then runs the action and task kernels
+    /// without physics and reads `[N][out_dim]` rows.
+    #[doc(hidden)]
+    pub fn debug_task_eval(
+        &mut self,
+        raw: &[f32],
+        sig: &[f32],
+        policy_actions: &[f32],
+        rows: &mut [u32],
+    ) -> Result<(), BatchError> {
+        let (task, gpu) = self.task_parts()?;
+        task.debug_eval(gpu, raw, sig, policy_actions, rows)
+    }
+
+    /// Test hook: synthetic rows as in `debug_task_eval`, then the task
+    /// reset of every env with `latency_steps` (`[N]`), and `[N][out_dim]`
+    /// rows.
+    #[doc(hidden)]
+    pub fn debug_task_reset(
+        &mut self,
+        raw: &[f32],
+        sig: &[f32],
+        latency_steps: &[u32],
+        rows: &mut [u32],
+    ) -> Result<(), BatchError> {
+        let (task, gpu) = self.task_parts()?;
+        task.debug_reset(gpu, raw, sig, latency_steps, rows)
+    }
+
+    /// Test hook: the sim action buffer `[N][ACT_DIM]` the device wrote.
+    #[doc(hidden)]
+    pub fn debug_read_actions(&mut self) -> Result<Vec<f32>, BatchError> {
+        let (task, gpu) = self.task_parts()?;
+        task.debug_read_actions(gpu)
     }
 }
