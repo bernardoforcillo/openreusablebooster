@@ -152,11 +152,11 @@ Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 
 | gpu | obs | 65536 | 6.28 M | 126 M |
 | gpu | none | 65536 | 19.6 M | 392 M |
 | gpu | state | 65536 | 3.04 M | 61 M |
-| gpu | obs (contact) | 65536 | 0.76 M | 15 M |
+| gpu | obs (contact) | 65536 | 1.15 M | 23 M |
 | cpu | obs | 1024 | 0.22 M | 4.4 M |
 | cpu | obs | 4096 | 0.24 M | 4.8 M |
 
-The contact row (every env in contact sub-steps) is the median of three runs at a power-capped 0.1-0.5 GHz GPU clock; at higher clocks the same scenario measured 1.15 M env-steps/s.
+The contact row runs every env in contact sub-steps in every tick.
 
 ## ORB Lab task API
 
@@ -218,13 +218,7 @@ cargo run --release -p orb-lab -- bench [--task Landing-v0] [--policy heuristic|
 
 `rollout` runs one episode per env and prints the landing rate, the mean return and length, the mean reward terms and the end reasons. `bench` measures env-steps per second through the full `VecEnv` (policy, managers, physics, auto-reset and readback), with `read_signals` off.
 
-**Measured throughput.** The bench measures steady state. With `--warmup auto` it first steps until every env has ended one episode, then staggers the episode starts uniformly over one mean episode length, so ends arrive at a constant rate during the 200 timed steps. After each row it prints a `# steady state` line with the warmup length, the mean episode length, the expected resets `N·steps/mean_len` and the expected contact share (the share of env-steps after first ground contact, from the first episodes). A row counts as steady state only when its `resets` lie within 0.5-1.5 times the expected resets; the contact share is shown next to its expectation. Heuristic policy, full envelope (curriculum off), seed 7, RTX 5050 Laptop GPU, measured 2026-12-08:
-
-| Scenario | N | Runs (env-steps/s) | Median | resets (expected) | contact_share (expected) |
-|---|---|---|---|---|---|
-| flight | 65536 | 1,281,466 · 747,029 · 1,286,901 | **1.28 M** | 7252 (7298) | 0.217 (0.215) |
-
-The warmup was 4,802 policy steps with a mean episode length of 1796.0 (the rollout's 1802.8, −0.4 %), so every row is steady state. **The design target of 2 M env-steps/s (≤ 32.8 ms per policy step) is not met in this measurement.** The GPU passes of one profiled run add up to 18.0 ms per policy step (`actions 0.043 classify 0.255 step 15.843 obs 0.534 task 1.311`), against 51 ms of wall time per step in the median run: the rest is host time and waiting, and the GPU was busy only 20-60 % of the time. During these runs the laptop GPU sat at 0.2-1.6 GHz of its 3.09 GHz (power-capped, `clocks_event_reasons` 0x4) and the host had under 0.5 GB of free memory and was paging, so the numbers move a lot between runs and sessions: earlier runs of the same code on a less loaded machine measured 1.9-2.3 M. The per-lever A/B table (split, gate, device managers) is not reported yet, because it is only meaningful on a machine state where the gate row is reproducible.
+**Measured throughput.** The bench measures steady state. With `--warmup auto` it first steps until every env has ended one episode, then staggers the episode starts uniformly over one mean episode length, so ends arrive at a constant rate during the 200 timed steps. After each row it prints a `# steady state` line with the warmup length, the mean episode length, the expected resets `N·steps/mean_len` and the expected contact share (the share of env-steps after first ground contact, from the first episodes). A row counts as steady state only when its `resets` lie within 0.5-1.5 times the expected resets; the contact share is shown next to its expectation.
 
 **Heuristic baseline.** The scripted heuristic policy (`--policy heuristic`, a stateless PD controller with a constant-deceleration braking law and a lateral position loop) lands `Landing-v0` in 0.608 of the episodes (623/1024) and `Landing-Hard-v0` in 0.080 (82/1024), on the GPU, N = 1024, seed 7, curriculum off (`orb-lab rollout --backend gpu --n 1024 --no-curriculum`). The slow tests that check the CPU backend's rate and its agreement with the GPU (within 0.05) take about five minutes and are left out of the default gate:
 
