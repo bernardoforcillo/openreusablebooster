@@ -114,7 +114,7 @@ bash scripts/m1-campaign.sh   # writes out/m1/, exits 3 if the targets are not m
 
 ## ORB Lab GPU core
 
-`crates/orb-lab-gpu` steps N independent boosters in parallel, either with WGSL compute kernels on the GPU (`wgpu`, f32) or with a rayon CPU backend (f64) behind the same Rust batch API. It is the simulation core of ORB Lab; the task API (`orb-lab`, Rust) comes next.
+`crates/orb-lab-gpu` steps N independent boosters in parallel, either with WGSL compute kernels on the GPU (`wgpu`, f32) or with a rayon CPU backend (f64) behind the same Rust batch API. It is the simulation core of ORB Lab; the task API on top of it is described in [ORB Lab task API](#orb-lab-task-api). The whole stack is Rust only.
 
 ```rust
 let config = BatchConfig::booster_default()?;
@@ -129,15 +129,20 @@ let obs = sim.read_obs()?;                                   // 32 floats per en
 - **Frame and precision.** The frame is the pad-centred ENU frame (x East, y North, z Up, rotating with the Earth). The GPU computes in f32 with compensated (TwoSum) sums for position, velocity and propellant; the CPU backend and the reference simulator use f64.
 - **Guarantees.** Every physics model has a GPU-vs-CPU parity test, and the rollouts are cross-validated against `sim-core` on randomized scenarios. The same machine, build, config, seeds and actions give bit-identical buffers, and the CPU backend gives the same results whatever the rayon thread count. The tolerances are pinned in the tests.
 - **Landing gear.** The gear and contact model mirrors Piano 4 (S1-S9).
+- **Kernel options.** `BatchConfig.kernel` (`KernelOpts { stage_contact_gate, split_schedule }`, both on by default) switches the two speed levers below. Both are bit-identical: every per-env result is the same with them on or off, and tests prove it on both backends.
 
-Benchmark (`--readback none` still waits for the GPU to finish, so it is synchronized GPU-bound throughput without readback; the `obs` rows include the observation readback):
+**Split scheduling and the stage gate.** Near the ground, a booster with its gear locked runs contact sub-steps, which cost many times a free-flight tick. In a steady-state batch about a fifth of the envs are near or on the ground, spread at random over the env ids, so a few percent of near-ground envs already put contact sub-steps into most 32-lane warps, and every lane of such a warp waits for the slowest one (warp divergence). Split scheduling runs a small `classify` kernel before each step chunk: it lists the envs that may need contact sub-steps within the chunk (gear deployed or commanded, and the lowest foot within a speed and spin bound of the 1 m contact gate), and one ordered step dispatch runs the listed envs first and the rest after them, so both groups fill uniform warps. Every env still runs the same step code; the atomics only choose which thread runs which env. The stage gate skips the locked-gear contact in the four RK4 stages when a speed and spin bound proves the foot cannot reach the ground within the tick, where the contact force is exactly zero. Measured with `orb-lab bench --profile` (heuristic flight, N = 65536, stationary window), the GPU `step` pass went from 67.7 ms per policy step without them to 14.7 ms with both (15.4 ms with the split alone); `classify` costs 0.015 ms. In the all-contact scenario every env is listed, and the step stays within 2 % of the unsplit time.
+
+Benchmark (`--readback none` still waits for the GPU to finish, so it is synchronized GPU-bound throughput without readback; the `obs` rows include the observation readback; `--scenario contact` starts every env gear-locked with its feet 0.3 m above the ground, so every tick runs the contact sub-steps; `--profile` times the GPU passes of the timed steps and prints a `# gpu passes` line per row, and since each timed step waits for its timestamps, a profiled row is not a throughput number):
 
 ```
 cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend gpu
+cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend gpu --scenario contact --n 65536
+cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend gpu --n 65536 --profile
 cargo run --release -p orb-lab-gpu --bin orb-lab-bench -- --backend cpu --n 1024,4096 --steps 20
 ```
 
-Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 20 physics ticks per policy step, 200 steps, actions uploaded (`set_actions`) in every policy step, free flight (no contact sub-steps):
+Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 20 physics ticks per policy step, 200 steps, actions uploaded (`set_actions`) in every policy step, free flight (no contact sub-steps) unless the scenario says contact:
 
 | Backend | Readback | N | env-steps/s | physics steps/s |
 |---|---|---|---|---|
@@ -147,8 +152,85 @@ Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 
 | gpu | obs | 65536 | 6.28 M | 126 M |
 | gpu | none | 65536 | 19.6 M | 392 M |
 | gpu | state | 65536 | 3.04 M | 61 M |
+| gpu | obs (contact) | 65536 | 0.76 M | 15 M |
 | cpu | obs | 1024 | 0.22 M | 4.4 M |
 | cpu | obs | 4096 | 0.24 M | 4.8 M |
+
+The contact row (every env in contact sub-steps) is the median of three runs at a power-capped 0.1-0.5 GHz GPU clock; at higher clocks the same scenario measured 1.15 M env-steps/s.
+
+## ORB Lab task API
+
+`crates/orb-lab` turns the batch simulator into vectorized reinforcement-learning environments: a task file, managers for actions, observations, rewards, terminations, events and a curriculum, same-step auto-reset and per-episode records. It is Rust only, like the rest of ORB.
+
+```rust
+use orb_lab::{Backend, Policy, RandomPolicy, StepBuffers, TaskConfig, VecEnv};
+
+let mut env = VecEnv::new(TaskConfig::builtin("Landing-v0")?, 4096, Backend::Auto, 7)?;
+let mut policy = RandomPolicy::new(env.n_envs(), env.act_dim(), 7);
+let mut out = StepBuffers::new(&env);                      // obs, reward, terminated, truncated, info
+let mut actions = vec![0.0f32; env.n_envs() * env.act_dim()];
+env.reset_all(&mut out)?;
+for _ in 0..1000 {
+    policy.act(&out.obs, &mut actions)?;                   // [N·obs_dim] -> [N·act_dim]
+    env.step(&actions, &mut out)?;                         // ended envs are reset in this same step
+    for record in env.ended() { /* reason, landed, return, length, per-term sums */ }
+}
+```
+
+**Tasks.** `orb-lab tasks` lists the built-in tasks; any other task is a TOML file (`--task-file`).
+
+| Task | Envelope | Observation | Faults |
+|---|---|---|---|
+| `Landing-v0` | the M1 campaign envelope (3-6 km, 200-350 m/s descent, 500 m offset, tilt ≤ 10°), sampled the M1 way, with the M1 parameter randomization | history 1, no latency | none |
+| `Landing-Hard-v0` | 2-8 km, 150-400 m/s, 1 km offset, up to 20 m/s lateral speed, tilt ≤ 15°, stronger randomization and sensor noise | history 3, latency up to 2 policy steps | 30 % of the episodes: thrust loss, sensor noise or a gear that fails to lock |
+
+Both run at 1 kHz physics with a 50 Hz policy (decimation 20). The curriculum starts from an easy envelope and widens it as the landing rate rises; `--no-curriculum` samples the full envelope.
+
+**Auto-reset contract.** `step` resets every env whose episode ended in that step, in the same step. `out.obs` is then the first observation of the new episode, and the terminal observation is in `out.info.final_obs`, valid only in the rows where `out.info.final_mask` is 1. `terminated` marks an end by the dynamics (every end reason but Timeout), `truncated` marks the timeout. The flags, the mask and `info.end_reason` are rewritten in every step, so they never carry over. `env.ended()` returns the `EpisodeRecord`s of the episodes that ended in the last step, in env-id order. `reset(mask)` drops the masked envs' episodes without recording them.
+
+| Code | End reason | Kind |
+|---|---|---|
+| 1 | Timeout | truncated |
+| 2 | Settled | terminated (landed when upright, near the pad, legs intact and with propellant left) |
+| 3 | TippedOver | terminated, crash |
+| 4 | LegFailure | terminated, crash |
+| 5 | StructuralImpact | terminated, crash |
+| 6 | SettleTimeout | terminated |
+| 7 | OutOfBounds | terminated |
+| 8 | NonFinite | terminated |
+
+Codes 1-6 are the simulator's end reasons. The simulator's end monitor runs at every physics tick; an env that ends freezes at its end tick, so the terminal observation and the landed verdict use the end-tick state. OutOfBounds (horizontal offset above `oob_offset_m`, altitude above the start plus `oob_alt_margin_m`, or climbing faster than `oob_climb_mps`) and the timeout are checked once per policy step.
+
+**Reward.** Weighted terms (progress, fuel, attitude, angular rate, action rate, invalid observations, touchdown, landed, crash, settle timeout). Progress is potential-based shaping towards a reference descent `vz_ref(h) = min(v_max, v_td + sqrt(2·a_ref·h))`, with the braking law of the scripted baseline, `a_ref = a_ref_frac·(thrust_vac/m − g0)` and `a_ref_frac = 0.7`.
+
+**Where the managers run.** `VecEnvOptions` (passed to `VecEnv::with_options`) chooses `managers`: `Auto` (the default) runs actions, terminations, rewards and observations (scale, clip, history, latency) in WGSL on the GPU backend and in rayon on the CPU backend; `Host` runs the CPU managers on either backend. On the GPU, the host then reads back only the policy observation, the reward and one status word per env. The host managers stay the reference: every device output has a parity test against them on the same physics. `read_signals` (default `true`) also reads the 24 noise-free signals per env every step (`env.signals()`); trainers and the benchmark turn it off. `kernel` holds the `KernelOpts` above. The device verdicts equal the host's f64 threshold comparisons, with two documented residuals: OutOfBounds can differ from the host for an offset within a few ulps of `oob_offset_m`, because WGSL `sqrt` is not correctly rounded, and for an altitude within about `2^-40` relative of the limit when `oob_alt_margin_m` has more than 48 significant bits.
+
+**Command line.**
+
+```bash
+cargo run --release -p orb-lab -- tasks
+cargo run --release -p orb-lab -- rollout [--task Landing-v0 | --task-file <toml>] [--policy heuristic|random] \
+    [--backend gpu|cpu|auto] [--n 1024] [--seed 7] [--no-curriculum] [--max-steps 20000]
+cargo run --release -p orb-lab -- bench [--task Landing-v0] [--policy heuristic|random] [--scenario flight|contact] \
+    [--backend gpu|cpu|auto] [--n 1024,4096,16384,65536] [--warmup auto|<steps>] [--steps 200] [--seed 7] \
+    [--profile] [--managers auto|host|device] [--no-split] [--no-stage-gate] [--read-signals]
+```
+
+`rollout` runs one episode per env and prints the landing rate, the mean return and length, the mean reward terms and the end reasons. `bench` measures env-steps per second through the full `VecEnv` (policy, managers, physics, auto-reset and readback), with `read_signals` off.
+
+**Measured throughput.** The bench measures steady state. With `--warmup auto` it first steps until every env has ended one episode, then staggers the episode starts uniformly over one mean episode length, so ends arrive at a constant rate during the 200 timed steps. After each row it prints a `# steady state` line with the warmup length, the mean episode length, the expected resets `N·steps/mean_len` and the expected contact share (the share of env-steps after first ground contact, from the first episodes). A row counts as steady state only when its `resets` lie within 0.5-1.5 times the expected resets; the contact share is shown next to its expectation. Heuristic policy, full envelope (curriculum off), seed 7, RTX 5050 Laptop GPU, measured 2026-12-08:
+
+| Scenario | N | Runs (env-steps/s) | Median | resets (expected) | contact_share (expected) |
+|---|---|---|---|---|---|
+| flight | 65536 | 1,281,466 · 747,029 · 1,286,901 | **1.28 M** | 7252 (7298) | 0.217 (0.215) |
+
+The warmup was 4,802 policy steps with a mean episode length of 1796.0 (the rollout's 1802.8, −0.4 %), so every row is steady state. **The design target of 2 M env-steps/s (≤ 32.8 ms per policy step) is not met in this measurement.** The GPU passes of one profiled run add up to 18.0 ms per policy step (`actions 0.043 classify 0.255 step 15.843 obs 0.534 task 1.311`), against 51 ms of wall time per step in the median run: the rest is host time and waiting, and the GPU was busy only 20-60 % of the time. During these runs the laptop GPU sat at 0.2-1.6 GHz of its 3.09 GHz (power-capped, `clocks_event_reasons` 0x4) and the host had under 0.5 GB of free memory and was paging, so the numbers move a lot between runs and sessions: earlier runs of the same code on a less loaded machine measured 1.9-2.3 M. The per-lever A/B table (split, gate, device managers) is not reported yet, because it is only meaningful on a machine state where the gate row is reproducible.
+
+**Heuristic baseline.** The scripted heuristic policy (`--policy heuristic`, a stateless PD controller with a constant-deceleration braking law and a lateral position loop) lands `Landing-v0` in 0.608 of the episodes (623/1024) and `Landing-Hard-v0` in 0.080 (82/1024), on the GPU, N = 1024, seed 7, curriculum off (`orb-lab rollout --backend gpu --n 1024 --no-curriculum`). The slow tests that check the CPU backend's rate and its agreement with the GPU (within 0.05) take about five minutes and are left out of the default gate:
+
+```bash
+ORB_REQUIRE_GPU=1 cargo test --release -p orb-lab --test heuristic -- --include-ignored
+```
 
 ## 3D viewer
 
@@ -183,8 +265,10 @@ crates/
   sim-runner/  # command-line runner
   viewer/      # 3D flight viewer (wgpu, egui), reads telemetry only
   orb-lab-gpu/ # ORB Lab batch simulator (wgpu compute and rayon), throughput benchmark
+  orb-lab/     # ORB Lab task API: vectorized environments, managers, rollouts and the orb-lab CLI
 vehicles/      # vehicle definitions (TOML)
 scenarios/     # simulation scenarios and the M1 campaign (TOML)
+tasks/         # ORB Lab task definitions (TOML)
 scripts/       # quality gate, M1 campaign
 ```
 
@@ -202,7 +286,8 @@ This runs formatting, clippy (`-D warnings`), the full test suite, the `no_std` 
 2. **Flight software for milestone M1**: an EKF navigation filter, landing-burn guidance, gimbal attitude control, a mode state machine, fault detection with safe abort, sensor and thrust fault injection, and a Monte Carlo campaign that measures landing rate, fault detection and false aborts. *(done, M1 passed)*
 3. **3D viewer**: a native renderer written from scratch on `wgpu`. *(done)*
 4. **Contact physics**: deployable landing gear, spring-damper legs with friction, structural impacts, end reasons after contact, and the M1 verdict judged on the settled vehicle. *(done, M1 passed)*
-5. **ORB Lab**: GPU-parallel booster simulation for reinforcement learning, with thousands of boosters stepped in parallel on `wgpu` compute shaders, a Rust task API, training examples, and export of a trained policy back into the `no_std` flight software, where it flies the M1 campaign next to the classical GNC. *(next)*
+5. **ORB Lab**: GPU-parallel booster simulation for reinforcement learning, with thousands of boosters stepped in parallel on `wgpu` compute shaders, a Rust task API with vectorized environments, training, and export of a trained policy back into the `no_std` flight software, where it flies the M1 campaign next to the classical GNC. *(5a, 5b done; training next)*
+   - **5c**: PPO in Rust with `burn` on `wgpu`, sharing the simulator's device; a training run on `Landing-v0` to at least 95 % landings; export of the trained MLP to the `no_std` flight software (`fsw::policy`, `--fsw policy:<file>`), flown on the M1 campaign next to the classical GNC.
 6. **Milestone M2**: the full return, from liftoff through boostback to a return to the launch site (RTLS) or a landing on a moving drone ship.
 
 Later: convex-optimization landing guidance (G-FOLD style), active grid fins, ascent and staging, and hardware-in-the-loop.
