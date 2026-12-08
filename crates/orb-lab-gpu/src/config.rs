@@ -331,6 +331,30 @@ impl Randomization {
     }
 }
 
+/// Kernel switches that change how the physics is computed but never its
+/// per-env results: each option on or off gives bit-identical rollouts
+/// (Piano 5b-perf Decision 6). They exist for the bit-identity tests and the
+/// A/B measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelOpts {
+    /// Skip the locked-gear contact in the RK4 stages of a tick when a speed
+    /// and spin bound proves it exactly zero (both backends; the GPU reads it
+    /// from the table as `TAB_STAGE_GATE`).
+    pub stage_contact_gate: bool,
+    /// GPU only: run the envs that may need contact sub-steps at the front of
+    /// the step dispatch. The CPU backend ignores it.
+    pub split_schedule: bool,
+}
+
+impl Default for KernelOpts {
+    fn default() -> Self {
+        KernelOpts {
+            stage_contact_gate: true,
+            split_schedule: true,
+        }
+    }
+}
+
 /// The gear is `vehicle.landing_gear`; there is no separate gear struct.
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
@@ -345,6 +369,8 @@ pub struct BatchConfig {
     pub randomization: Randomization,
     /// Freeze an env at its end tick once the episode monitor latches an end reason.
     pub freeze_on_end: bool,
+    /// Kernel switches; every setting gives the same per-env results.
+    pub kernel: KernelOpts,
 }
 
 impl BatchConfig {
@@ -361,6 +387,7 @@ impl BatchConfig {
             envelope: ResetEnvelope::default(),
             randomization: Randomization::default(),
             freeze_on_end: false,
+            kernel: KernelOpts::default(),
         }
     }
 

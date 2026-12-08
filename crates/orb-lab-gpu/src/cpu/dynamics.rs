@@ -14,8 +14,8 @@ use crate::cpu::actuators::{
 };
 use crate::cpu::aero::{AeroInput, aero_loads_scaled};
 use crate::cpu::contact::{
-    BodyState, ContactModel, EventState, contact_events_locked, gear_contact_locked,
-    lowest_intact_foot_alt,
+    BodyState, ContactModel, EventState, contact_events_locked, foot_lever_max_m,
+    gear_contact_locked, lowest_intact_foot_alt,
 };
 use crate::cpu::env::{atmosphere, earth_rate_body, frame_accel, gravity_enu};
 use crate::cpu::monitor::{MonitorInput, MonitorState, MonitorTicks, monitor_update};
@@ -34,6 +34,23 @@ use sim_models::vehicle::{
 };
 use std::cell::Cell;
 
+/// Constant term of [`stage_gate_margin_m`], m: it covers the acceleration
+/// part `½·a·dt²` of a foot's motion within one tick for `a` up to
+/// 2e4 m/s² at `dt = 1 ms`.
+pub const STAGE_GATE_SLACK_M: f64 = 0.01;
+
+/// The stage contact gate's margin above `CONTACT_SUBSTEP_GATE_M`, m:
+/// `2·dt·(speed + omega·lever) + STAGE_GATE_SLACK_M`. Within one tick a foot
+/// moves at most `dt·(|v| + |ω_rel|·L) + ½·a·dt²`; the factor 2 covers the
+/// change of `|v|` and `|ω_rel|` over the RK4 stages. When the tick-start
+/// lowest intact foot is at least `CONTACT_SUBSTEP_GATE_M` plus this margin
+/// above the ground, no stage state puts a foot below it, so the locked-gear
+/// contact of every stage is exactly zero and the gate may skip it
+/// (Piano 5b-perf Decision 5).
+pub fn stage_gate_margin_m(speed_mps: f64, omega_rel_rad_s: f64, lever_m: f64, dt_s: f64) -> f64 {
+    2.0 * dt_s * (speed_mps + omega_rel_rad_s * lever_m) + STAGE_GATE_SLACK_M
+}
+
 /// Everything the envs of a batch share.
 #[derive(Debug, Clone)]
 pub struct CpuModel {
@@ -47,6 +64,8 @@ pub struct CpuModel {
     pub n_sub: u32,
     /// Settle hold and settle timeout of the episode monitor, ticks.
     pub monitor: MonitorTicks,
+    /// `foot_lever_max_m(&contact)`, the lever of the stage gate's spin term.
+    pub foot_lever_m: f64,
 }
 
 impl CpuModel {
@@ -61,11 +80,13 @@ impl CpuModel {
         let dt = cfg.dt();
         let lambda =
             friction_roll_lambda_max(&cfg.vehicle.landing_gear, cfg.vehicle.mass.dry_inertia[0]);
+        let contact = ContactModel::new(cfg);
         Ok(CpuModel {
             cfg: cfg.clone(),
             aero,
             pad: PadFrame::new(cfg.pad_lat_deg, cfg.pad_lon_deg),
-            contact: ContactModel::new(cfg),
+            foot_lever_m: foot_lever_max_m(&contact),
+            contact,
             dt,
             n_sub: contact_substeps(dt, lambda),
             monitor: MonitorTicks::new(cfg.physics_hz),
@@ -291,7 +312,8 @@ pub struct StageConst {
     pub gear_pos: f64,
     pub gear_aero: GearAero,
     /// The gear is locked after this tick's actuator update (only a locked
-    /// gear pushes).
+    /// gear pushes), and the stage contact gate did not prove its contact
+    /// zero for this tick.
     pub locked: bool,
     /// Env flags at tick start (the failed-leg bits matter).
     pub flags: u32,
@@ -388,7 +410,9 @@ fn is_finite(k: &Kinematics) -> bool {
 /// 6. One RK4 step of `dt`, or `n_sub` steps of `dt / n_sub` when the gear is
 ///    locked and the lowest intact foot of the tick-start state is below
 ///    `CONTACT_SUBSTEP_GATE_M`; stage 1 of the first step gives
-///    `spec_force_b`.
+///    `spec_force_b`. With `kernel.stage_contact_gate`, the stages evaluate
+///    the gear contact only when that foot is also below
+///    `CONTACT_SUBSTEP_GATE_M + stage_gate_margin_m(|v|, |ω_rel|, L, dt)`.
 /// 7. `prop = 0` and `FLAG_PROP_EXHAUSTED` if the tick exhausts it, else
 ///    `max(0, prop)`.
 /// 8. Post-step gear loads (with the CG of the new propellant mass, as
@@ -448,7 +472,30 @@ pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
     );
     let (thrust_f_b, thrust_t_b) = thrust_loads(et.thrust, gimbal, mp.cg_x);
 
-    // (6)
+    // (6) Sub-step gate and stage contact gate, both from the tick-start
+    // lowest intact foot `low`. The stages see the gear as locked only when
+    // `low` is within the gate plus the margin a foot can travel in one
+    // tick; above it their contact is exactly zero, so skipping it adds the
+    // same +0.0 bits (Piano 5b-perf Decision 5).
+    let (n, stage_locked) = if locked {
+        let body = body_at(m, &env.kin, mp.cg_x);
+        let low = lowest_intact_foot_alt(&m.contact, &body, gear_pos, env.ev.flags);
+        let n = if low < CONTACT_SUBSTEP_GATE_M {
+            m.n_sub
+        } else {
+            1
+        };
+        let margin = stage_gate_margin_m(
+            env.kin.vel.norm(),
+            body.omega_rel_b.norm(),
+            m.foot_lever_m,
+            dt,
+        );
+        let gated = m.cfg.kernel.stage_contact_gate;
+        (n, !gated || low < CONTACT_SUBSTEP_GATE_M + margin)
+    } else {
+        (1, false)
+    };
     let k = StageConst {
         mass: mp.mass,
         cg_x: mp.cg_x,
@@ -458,14 +505,9 @@ pub fn substep(m: &CpuModel, env: &mut CpuEnv) {
         mdot: et.mdot,
         gear_pos,
         gear_aero: m.contact.gear.aero(gear_pos),
-        locked,
+        locked: stage_locked,
         flags: env.ev.flags,
     };
-    let near_ground = || {
-        let body = body_at(m, &env.kin, mp.cg_x);
-        lowest_intact_foot_alt(&m.contact, &body, gear_pos, env.ev.flags) < CONTACT_SUBSTEP_GATE_M
-    };
-    let n = if locked && near_ground() { m.n_sub } else { 1 };
     let k0 = &env.kin;
     let mut s = RigidBodyState {
         pos_i: k0.pos,

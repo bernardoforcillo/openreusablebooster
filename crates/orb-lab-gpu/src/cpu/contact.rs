@@ -28,6 +28,13 @@ pub struct ContactModel {
     pub probes: Vec<Vector3<f64>>,
     /// `round(structural_contact_max_s * physics_hz)`.
     pub contact_max_ticks: u32,
+    /// Body-x interval `[lo, hi]` holding every CG the batch can take: the
+    /// whole body `[0, length]`, widened to the nominal dry CG, the tank
+    /// bottom and the propellant centroid of the envelope's largest load.
+    /// The CG is a mass-weighted mean of the dry CG and the propellant
+    /// centroid, so it stays inside for any propellant load that fits in the
+    /// body and any dry CG inside the body.
+    pub cg_x_range: [f64; 2],
 }
 
 impl ContactModel {
@@ -39,13 +46,42 @@ impl ContactModel {
         // `as` saturates; a validated config gives a small positive value.
         let contact_max_ticks =
             (g.structural_contact_max_s * f64::from(cfg.physics_hz)).round() as u32;
+        let mass = &cfg.vehicle.mass;
+        let area = mass.prop_density * std::f64::consts::PI * mass.tank_radius * mass.tank_radius;
+        let xp_env = mass.tank_bottom_x + 0.5 * cfg.envelope.prop_kg[1].max(0.0) / area;
+        let lo = 0f64.min(mass.dry_cg_x).min(mass.tank_bottom_x);
+        let hi = cfg.vehicle.geometry.length.max(mass.dry_cg_x).max(xp_env);
         ContactModel {
             gear,
             params,
             probes,
             contact_max_ticks,
+            cg_x_range: [lo, hi],
         }
     }
+}
+
+/// Slack added to the foot lever bound, m.
+const FOOT_LEVER_SLACK_M: f64 = 0.5;
+
+/// An upper bound on the distance from the CG to any foot, m: the largest
+/// distance from a CG in `m.cg_x_range` (every CG from dry to full
+/// propellant) to a foot at any gear position, plus 0.5 m. A foot lies on
+/// the sphere of radius `leg_length_m` around its hinge, so
+/// `|hinge - cg| + leg_length_m` bounds it for every gear position; the
+/// distance to a segment's point is convex, so the two CG end points give
+/// its maximum. The stage contact gate and the split classifier use it as
+/// the lever of the spin term `|ω|·L`.
+pub fn foot_lever_max_m(m: &ContactModel) -> f64 {
+    let len = m.gear.leg_length_m();
+    let mut lever = 0.0f64;
+    for k in 0..LEGS {
+        let h = m.gear.hinge_body(k);
+        for x in m.cg_x_range {
+            lever = lever.max((h - Vector3::new(x, 0.0, 0.0)).norm() + len);
+        }
+    }
+    lever + FOOT_LEVER_SLACK_M
 }
 
 /// Total gear loads of one evaluation.

@@ -287,6 +287,24 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         // (6) RK4 on tick-local increments: n_sub sub-steps when the gear is
         // locked and the lowest intact foot of the tick-start state is below
         // the gate; stage 1 of the first one gives the specific force.
+        // Stage contact gate (Piano 5b-perf Decision 5,
+        // `cpu::dynamics::stage_gate_margin_m`): with TAB_STAGE_GATE on, the
+        // stages see the gear as locked only when that foot is also below
+        // the gate plus 2·dt·(|v| + |ω_rel|·L) + STAGE_GATE_SLACK_M (0.01 m).
+        // Above it every stage's contact is exactly zero, and the zeroed
+        // ContactOut flows through the same adds.
+        var n = 1u;
+        var stage_locked = false;
+        if (locked) {
+            let b0 = BodyArgs(p, v, q, w - earth_rate_body(q), mp.cg_x);
+            let low = lowest_intact_foot_alt(b0, gear_pos, flags);
+            let gate = tabv(TAB_CONTACT_GATE_M);
+            if (low < gate) {
+                n = u32(tabv(TAB_CONTACT_NSUB));
+            }
+            let margin = 2.0 * dt * (length(v) + length(b0.w_rel_b) * tabv(TAB_FOOT_LEVER_M)) + 0.01;
+            stage_locked = !(tabv(TAB_STAGE_GATE) > 0.5) || low < gate + margin;
+        }
         let k = StageConst(
             mp.mass,
             mp.cg_x,
@@ -295,19 +313,12 @@ fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
             tl.t_b,
             et.y,
             gear_pos,
-            locked,
+            stage_locked,
             flags,
             wind,
             ca_scale,
             cn_scale,
         );
-        var n = 1u;
-        if (locked) {
-            let b0 = BodyArgs(p, v, q, w - earth_rate_body(q), mp.cg_x);
-            if (lowest_intact_foot_alt(b0, gear_pos, flags) < tabv(TAB_CONTACT_GATE_M)) {
-                n = u32(tabv(TAB_CONTACT_NSUB));
-            }
-        }
         let h = dt / f32(n);
         let x0 = Body(p, v, q, w, prop);
         var d: Delta;

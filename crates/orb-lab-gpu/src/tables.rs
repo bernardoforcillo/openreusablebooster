@@ -3,6 +3,7 @@
 //! the aerodynamic tables and the structural probe list.
 
 use crate::config::BatchConfig;
+use crate::cpu::contact::{ContactModel, foot_lever_max_m};
 use crate::error::BatchError;
 use sim_core::contact::{CONTACT_SUBSTEP_GATE_M, contact_substeps, friction_roll_lambda_max};
 use sim_models::env::earth::OMEGA_EARTH;
@@ -60,6 +61,10 @@ tab_consts! {
     // Contact sub-stepping (Decision 17).
     TAB_CONTACT_NSUB = 46;
     TAB_CONTACT_GATE_M = 47;
+    // Stage contact gate (Piano 5b-perf Decision 5): 1.0 on, 0.0 off, and
+    // the foot lever bound of `foot_lever_max_m`, m.
+    TAB_STAGE_GATE = 48;
+    TAB_FOOT_LEVER_M = 49;
     // Always +0.0: the optimization barrier of `opaque()` in common.wgsl.
     TAB_OPAQUE_ZERO = 63;
     // Layout.
@@ -217,6 +222,15 @@ pub fn pack_tables(cfg: &BatchConfig) -> Result<(Vec<f32>, TableLayout), BatchEr
     let n_sub = contact_substeps(cfg.dt(), friction_roll_lambda_max(g, v.mass.dry_inertia[0]));
     put(TAB_CONTACT_NSUB, f64::from(n_sub));
     put(TAB_CONTACT_GATE_M, CONTACT_SUBSTEP_GATE_M);
+    put(
+        TAB_STAGE_GATE,
+        if cfg.kernel.stage_contact_gate {
+            1.0
+        } else {
+            0.0
+        },
+    );
+    put(TAB_FOOT_LEVER_M, foot_lever_max_m(&ContactModel::new(cfg)));
     put(TAB_OPAQUE_ZERO, 0.0);
 
     // US76 layer bases, computed in f64.
@@ -314,6 +328,8 @@ mod tests {
             (TAB_GEAR_AERO_XCP_SHIFT, 1),
             (TAB_CONTACT_NSUB, 1),
             (TAB_CONTACT_GATE_M, 1),
+            (TAB_STAGE_GATE, 1),
+            (TAB_FOOT_LEVER_M, 1),
             (TAB_OPAQUE_ZERO, 1),
         ];
         let mut used = [false; TAB_HEADER_LEN];
