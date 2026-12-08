@@ -76,6 +76,7 @@ fn heuristic_requires_its_terms() {
 }
 
 #[test]
+#[ignore = "slow (~5 min): run with --include-ignored, see readme"]
 fn heuristic_lands_a_meaningful_fraction_cpu() {
     let stats = cpu_stats();
     assert_eq!(stats.episodes, u64::from(N));
@@ -88,6 +89,7 @@ fn heuristic_lands_a_meaningful_fraction_cpu() {
 }
 
 #[test]
+#[ignore = "slow (~5 min): run with --include-ignored, see readme"]
 fn heuristic_gpu_matches_cpu_rate() {
     if !gpu_available() {
         return;
