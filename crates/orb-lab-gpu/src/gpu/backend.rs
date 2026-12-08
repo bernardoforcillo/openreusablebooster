@@ -306,6 +306,53 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// `(binding, is_storage)` of the step bind group layout (`step_bgl`) of
+/// `step_kernel`, `step_sched_kernel` and `classify_kernel`: the uniform,
+/// `sf`, `su`, `pf`, `act`, `tab`, `obs` and `sched` (Piano 5b-perf
+/// Decision 3). Seven storage buffers, within the 8-buffer adapter floor; the
+/// reset inputs 7/8 and the sampler 12 are not bound. Without an active split
+/// the layout leaves out 13.
+pub fn step_layout_bindings() -> &'static [(u32, bool)] {
+    &STEP_LAYOUT
+}
+
+const STEP_LAYOUT: [(u32, bool); 8] = [
+    (0, false),
+    (1, true),
+    (2, true),
+    (3, true),
+    (4, true),
+    (5, true),
+    (6, true),
+    (13, true),
+];
+
+/// The binding of the `sched` buffer (`sched.wgsl`).
+const SCHED_BINDING: u32 = 13;
+
+/// The workgroups of one split step dispatch, `cap/64 + n_envs.div_ceil(64)`
+/// with `cap = n_envs` rounded up to `WORKGROUP_SIZE` (list region, then bulk
+/// region; Decision 3), or `None` when that exceeds `max_groups_per_dim`.
+/// Never a truncating division: the bulk region must cover every env.
+pub fn split_dispatch_groups(n_envs: u32, max_groups_per_dim: u32) -> Option<u32> {
+    let bulk = u64::from(n_envs.div_ceil(WORKGROUP_SIZE));
+    let cap = bulk * u64::from(WORKGROUP_SIZE);
+    let groups = cap / u64::from(WORKGROUP_SIZE) + bulk;
+    u32::try_from(groups)
+        .ok()
+        .filter(|&g| g <= max_groups_per_dim)
+}
+
+/// Split scheduling objects, present only while the split is active: the
+/// `sched` buffer (`[count, pad, list[cap], listed[n_envs]]`), the classify
+/// pipeline and the step dispatch size.
+struct Split {
+    sched: wgpu::Buffer,
+    classify_pipeline: wgpu::ComputePipeline,
+    cap: u32,
+    groups: u32,
+}
+
 /// The accumulated GPU time of one pass label.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PassTime {
@@ -478,7 +525,11 @@ pub struct GpuBackend {
     rin_f: wgpu::Buffer,
     uniform: wgpu::Buffer,
     uniform_stride: u64,
+    /// `step_sched_kernel` while the split is active, else `step_kernel`;
+    /// bound with `step_bind_group`.
     step_pipeline: wgpu::ComputePipeline,
+    step_bind_group: wgpu::BindGroup,
+    split: Option<Split>,
     reset_pipeline: wgpu::ComputePipeline,
     sample_pipeline: wgpu::ComputePipeline,
     params_pipeline: wgpu::ComputePipeline,
@@ -649,11 +700,13 @@ impl GpuBackend {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = |entry: &str| -> Result<wgpu::ComputePipeline, BatchError> {
+        let pipeline_on = |layout: &wgpu::PipelineLayout,
+                           entry: &str|
+         -> Result<wgpu::ComputePipeline, BatchError> {
             let scope = d.push_error_scope(wgpu::ErrorFilter::Validation);
             let p = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&pl),
+                layout: Some(layout),
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
@@ -664,7 +717,111 @@ impl GpuBackend {
                 None => Ok(p),
             }
         };
-        let step_pipeline = pipeline("step_kernel")?;
+        let pipeline = |entry: &str| pipeline_on(&pl, entry);
+
+        // Step layout (Decision 3): its own bind group layout, so `sched`
+        // does not grow the shared one past the storage floor. The split is
+        // active when asked for and its dispatch fits the device limit; only
+        // then do the sched buffer and binding 13 exist.
+        let split_groups =
+            split_dispatch_groups(n_envs, d.limits().max_compute_workgroups_per_dimension)
+                .filter(|_| cfg.kernel.split_schedule);
+        let cap = n_envs.div_ceil(WORKGROUP_SIZE) * WORKGROUP_SIZE;
+        let sched = split_groups.map(|_| {
+            d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sched"),
+                size: 4 * (2 + u64::from(cap) + n),
+                usage,
+                mapped_at_creation: false,
+            })
+        });
+        let step_entries: Vec<wgpu::BindGroupLayoutEntry> = STEP_LAYOUT
+            .iter()
+            .filter(|&&(b, _)| b != SCHED_BINDING || sched.is_some())
+            .map(|&(b, storage)| {
+                if storage {
+                    // `act` and `tab` are read-only in the shader.
+                    storage_entry(b, matches!(b, 4 | 5))
+                } else {
+                    wgpu::BindGroupLayoutEntry {
+                        binding: b,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: wgpu::BufferSize::new(size),
+                        },
+                        count: None,
+                    }
+                }
+            })
+            .collect();
+        let step_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("orb-lab-gpu step"),
+            entries: &step_entries,
+        });
+        let mut step_group_entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: sf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: su.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: pf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: act.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: tab.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: obs.as_entire_binding(),
+            },
+        ];
+        if let Some(s) = &sched {
+            step_group_entries.push(wgpu::BindGroupEntry {
+                binding: SCHED_BINDING,
+                resource: s.as_entire_binding(),
+            });
+        }
+        let step_bind_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("orb-lab-gpu step"),
+            layout: &step_bgl,
+            entries: &step_group_entries,
+        });
+        let step_pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("orb-lab-gpu step"),
+            bind_group_layouts: &[Some(&step_bgl)],
+            immediate_size: 0,
+        });
+        let (step_pipeline, split) = match (sched, split_groups) {
+            (Some(sched), Some(groups)) => (
+                pipeline_on(&step_pl, "step_sched_kernel")?,
+                Some(Split {
+                    sched,
+                    classify_pipeline: pipeline_on(&step_pl, "classify_kernel")?,
+                    cap,
+                    groups,
+                }),
+            ),
+            _ => (pipeline_on(&step_pl, "step_kernel")?, None),
+        };
         let reset_pipeline = pipeline("reset_explicit_kernel")?;
         let sample_pipeline = pipeline("reset_sample_kernel")?;
         let params_pipeline = pipeline("write_params_kernel")?;
@@ -695,6 +852,8 @@ impl GpuBackend {
             uniform,
             uniform_stride,
             step_pipeline,
+            step_bind_group,
+            split,
             reset_pipeline,
             sample_pipeline,
             params_pipeline,
@@ -737,6 +896,33 @@ impl GpuBackend {
             act: &self.act,
             n_envs: self.n,
         }
+    }
+
+    /// Whether `step` runs split scheduling: `kernel.split_schedule` is set
+    /// and the split dispatch fits the device's workgroup limit (decided
+    /// once, at construction).
+    pub fn split_active(&self) -> bool {
+        self.split.is_some()
+    }
+
+    /// The list `count` and the `listed[n_envs]` flags written by the last
+    /// `classify_kernel` (the last chunk of the last `step`). Test hook; an
+    /// `InvalidConfig` error while the split is not active.
+    #[doc(hidden)]
+    pub fn debug_sched(&mut self) -> Result<(u32, Vec<u32>), BatchError> {
+        let s = self
+            .split
+            .as_ref()
+            .ok_or_else(|| BatchError::InvalidConfig("split scheduling is not active".into()))?;
+        let bytes = self.ctx.read_buffer(&s.sched, 0, s.sched.size())?;
+        let w: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let at = 2 + s.cap as usize;
+        Ok((w[0], w[at..at + self.n as usize].to_vec()))
     }
 
     /// The next `step` applies the `act` buffer as new actions, as after
@@ -960,12 +1146,16 @@ impl GpuBackend {
         Ok(())
     }
 
-    /// Advances every env by `n_substeps` ticks: `ceil(n/50)` dispatches in
-    /// one compute pass (`step`), with the new actions applied on the first
-    /// only, then the observation kernel in a second pass (`obs`), both in
-    /// one submit. With pass timing on, both passes are timed and collected
-    /// after the submit. `step(0)` is a no-op, as on the CPU: it encodes
-    /// nothing and pending actions stay pending.
+    /// Advances every env by `n_substeps` ticks in `ceil(n/50)` chunks, with
+    /// the new actions applied on the first only. Unsplit: one `step_kernel`
+    /// dispatch per chunk in one compute pass (`step`). With the split
+    /// active, per chunk: a clear of the sched count, `classify_kernel` in a
+    /// pass (`classify`) and one `step_sched_kernel` dispatch of
+    /// `split_dispatch_groups` workgroups in a pass (`step`). Then the
+    /// observation kernel in a last pass (`obs`), all in one submit. With
+    /// pass timing on, the passes are timed and collected after the submit
+    /// (a label's chunks summed). `step(0)` is a no-op, as on the CPU: it
+    /// encodes nothing and pending actions stay pending.
     pub fn step(&mut self, n_substeps: u32) -> Result<(), BatchError> {
         if n_substeps == 0 {
             return Ok(());
@@ -983,28 +1173,56 @@ impl GpuBackend {
             0,
         );
         let stride = self.uniform_stride as u32;
+        let slot = |c: u32| {
+            if c == 0 {
+                0
+            } else if c + 1 < chunks {
+                1
+            } else {
+                2
+            }
+        };
         let mut enc = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("step"),
             });
-        {
+        let groups = self.groups();
+        if let Some(s) = &self.split {
+            // Per chunk (with that chunk's uniform slot): clear count/pad,
+            // classify every env, then the one ordered step dispatch over
+            // the list and bulk regions (Decision 3). The timer is borrowed
+            // by field, apart from `self.split`.
+            for c in 0..chunks {
+                let offset = [slot(c) * stride];
+                enc.clear_buffer(&s.sched, 0, Some(8));
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("classify_kernel"),
+                        timestamp_writes: self.timer.as_mut().and_then(|t| t.writes("classify")),
+                    });
+                    pass.set_pipeline(&s.classify_pipeline);
+                    pass.set_bind_group(0, &self.step_bind_group, &offset);
+                    pass.dispatch_workgroups(groups, 1, 1);
+                }
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("step_sched_kernel"),
+                    timestamp_writes: self.timer.as_mut().and_then(|t| t.writes("step")),
+                });
+                pass.set_pipeline(&self.step_pipeline);
+                pass.set_bind_group(0, &self.step_bind_group, &offset);
+                pass.dispatch_workgroups(s.groups, 1, 1);
+            }
+        } else {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("step_kernel"),
                 timestamp_writes: self.time_pass("step"),
             });
             pass.set_pipeline(&self.step_pipeline);
             for c in 0..chunks {
-                let slot = if c == 0 {
-                    0
-                } else if c + 1 < chunks {
-                    1
-                } else {
-                    2
-                };
-                pass.set_bind_group(0, &self.bind_group, &[slot * stride]);
-                pass.dispatch_workgroups(self.groups(), 1, 1);
+                pass.set_bind_group(0, &self.step_bind_group, &[slot(c) * stride]);
+                pass.dispatch_workgroups(groups, 1, 1);
             }
         }
         {
@@ -1014,7 +1232,7 @@ impl GpuBackend {
             });
             pass.set_pipeline(&self.obs_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[0]);
-            pass.dispatch_workgroups(self.groups(), 1, 1);
+            pass.dispatch_workgroups(groups, 1, 1);
         }
         self.ctx.queue.submit([enc.finish()]);
         self.actions_pending = false;

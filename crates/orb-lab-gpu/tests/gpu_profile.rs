@@ -49,12 +49,20 @@ fn pass_timing_reports_step_and_obs() {
     run(&mut b, 3);
     let times = b.pass_times();
     println!("pass times after 3 steps: {times:?}");
-    for label in ["step", "obs"] {
+    // With split scheduling (Task 3) a classify pass runs before each step
+    // chunk.
+    let order: &[&str] = if b.split_active() {
+        &["classify", "step", "obs"]
+    } else {
+        &["step", "obs"]
+    };
+    for &label in order {
         let t = find(&times, label);
         assert_eq!(t.count, 3, "{t:?}");
         assert!(t.total_ms > 0.0 && t.total_ms.is_finite(), "{t:?}");
     }
-    assert_eq!(times[0].label, "step", "first-seen order: {times:?}");
+    let seen: Vec<&str> = times.iter().map(|t| t.label).collect();
+    assert_eq!(seen, order, "first-seen order: {times:?}");
     b.clear_pass_times();
     assert!(b.pass_times().is_empty());
     run(&mut b, 1);

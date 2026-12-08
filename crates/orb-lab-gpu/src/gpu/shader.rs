@@ -45,7 +45,7 @@ pub fn monitor_consts() -> String {
 }
 
 /// The model files, in assembly order.
-const FILES: [(&str, &str); 10] = [
+const FILES: [(&str, &str); 11] = [
     ("common", include_str!("../wgsl/common.wgsl")),
     ("philox", include_str!("../wgsl/philox.wgsl")),
     ("env", include_str!("../wgsl/env.wgsl")),
@@ -54,14 +54,20 @@ const FILES: [(&str, &str); 10] = [
     ("contact", include_str!("../wgsl/contact.wgsl")),
     ("monitor", include_str!("../wgsl/monitor.wgsl")),
     ("dynamics", include_str!("../wgsl/dynamics.wgsl")),
+    ("sched", include_str!("../wgsl/sched.wgsl")),
     ("reset", include_str!("../wgsl/reset.wgsl")),
     ("obs", include_str!("../wgsl/obs.wgsl")),
 ];
 
 /// The compute entry points `GpuBackend` builds a pipeline for. The indexed
 /// pair runs over the `SimUniforms.n_rows` compact rows of an indexed reset.
-pub const ENTRY_POINTS: [&str; 8] = [
+/// The step uses `step_kernel`, or `step_sched_kernel` after
+/// `classify_kernel` while split scheduling is active (one or the other is
+/// built).
+pub const ENTRY_POINTS: [&str; 10] = [
     "step_kernel",
+    "step_sched_kernel",
+    "classify_kernel",
     "reset_explicit_kernel",
     "reset_sample_kernel",
     "write_params_kernel",
