@@ -17,6 +17,7 @@ pub enum BatchError {
         max: u32,
     },
     Readback(String),
+    Unsupported(String),
 }
 
 impl fmt::Display for BatchError {
@@ -32,6 +33,7 @@ impl fmt::Display for BatchError {
             } => write!(f, "{what}: expected {expected} values, got {got}"),
             Self::EnvCount { n, max } => write!(f, "n_envs {n} outside 1..={max}"),
             Self::Readback(s) => write!(f, "readback failed: {s}"),
+            Self::Unsupported(s) => write!(f, "unsupported: {s}"),
         }
     }
 }

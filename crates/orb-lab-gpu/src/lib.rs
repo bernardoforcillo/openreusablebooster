@@ -12,6 +12,7 @@ pub mod rng;
 pub mod sim;
 pub mod state;
 pub mod tables;
+pub mod task;
 
 pub use backend::BatchBackend;
 pub use config::*;
