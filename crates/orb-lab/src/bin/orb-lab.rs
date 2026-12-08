@@ -5,19 +5,22 @@ use orb_lab::heuristic::{HeuristicGains, HeuristicPolicy};
 use orb_lab::{
     Backend, EndReason, LabError, Policy, RandomPolicy, StepBuffers, TaskConfig, VecEnv, rollout,
 };
-use orb_lab_gpu::BatchError;
 use orb_lab_gpu::cpu::actuators::mass_props;
 use orb_lab_gpu::layout::{SIG_DIM, SIG_FIRST_CONTACT_T};
+use orb_lab_gpu::rng::{counter, key_from_seed, philox4x32_10};
+use orb_lab_gpu::{BatchError, PassTime};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
 /// Propellant of the contact scenario, kg.
 const CONTACT_PROP_KG: f64 = 4500.0;
-/// Policy steps run after every env has ended an episode, in the auto warmup.
-const WARMUP_EXTRA_STEPS: u32 = 20;
 /// Smallest timed window, policy steps (unless the warmup is a number).
 const MIN_STEPS: u32 = 200;
+/// Philox counter purpose of the auto warmup's stagger draws: outside the
+/// simulator's and the task's `PURPOSE_*` values, so the draws are
+/// independent of every env stream.
+const PURPOSE_STAGGER: u32 = 0x5B;
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BackendArg {
@@ -122,8 +125,9 @@ struct BenchArgs {
     /// Comma-separated env counts.
     #[arg(long, value_delimiter = ',', default_values_t = [1024u32, 4096, 16384, 65536])]
     n: Vec<u32>,
-    /// `auto` (until every env has ended an episode, then 20 more steps) or
-    /// an exact number of steps.
+    /// `auto` (until every env has ended an episode, then episode starts
+    /// staggered over one mean length, so the window is in the steady state;
+    /// prints a `# steady state` line) or an exact number of steps.
     #[arg(long, default_value = "auto")]
     warmup: String,
     /// Timed policy steps (at least 200 unless --warmup is a number).
@@ -131,6 +135,11 @@ struct BenchArgs {
     steps: u32,
     #[arg(long, default_value_t = 7)]
     seed: u64,
+    /// Time the GPU passes of the timed steps and print a `# gpu passes`
+    /// line after each row. Each timed step waits for its timestamps, so
+    /// the row's rate is not a throughput number.
+    #[arg(long)]
+    profile: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -248,23 +257,154 @@ fn scenario_task(name: &str, scenario: Scenario) -> Result<TaskConfig, LabError>
     Ok(t)
 }
 
-/// One policy step of every env: act (untimed), then step (returned seconds).
-fn timed_step(
-    env: &mut VecEnv,
-    policy: &mut dyn Policy,
-    out: &mut StepBuffers,
-    actions: &mut [f32],
-    done: &mut [u8],
-) -> Result<f64, LabError> {
-    policy.act(&out.obs, actions)?;
-    let t = Instant::now();
-    env.step(actions, out)?;
-    let dt = t.elapsed().as_secs_f64();
-    for ((d, &a), &b) in done.iter_mut().zip(&out.terminated).zip(&out.truncated) {
-        *d = a | b;
+/// The loop state of one bench row: the env, the policy and their buffers.
+struct BenchLoop {
+    env: VecEnv,
+    policy: Box<dyn Policy + Send>,
+    out: StepBuffers,
+    actions: Vec<f32>,
+    done: Vec<u8>,
+}
+
+impl BenchLoop {
+    fn new(env: VecEnv, policy: Box<dyn Policy + Send>) -> BenchLoop {
+        let n = env.n_envs();
+        BenchLoop {
+            out: StepBuffers::new(&env),
+            actions: vec![0.0; n * env.act_dim()],
+            done: vec![0; n],
+            env,
+            policy,
+        }
     }
-    policy.reset_envs(done);
-    Ok(dt)
+
+    /// One policy step of every env: act (untimed), then step (returned
+    /// seconds), then the policy's reset of the done envs.
+    fn step(&mut self) -> Result<f64, LabError> {
+        self.policy.act(&self.out.obs, &mut self.actions)?;
+        let t = Instant::now();
+        self.env.step(&self.actions, &mut self.out)?;
+        let dt = t.elapsed().as_secs_f64();
+        for ((d, &a), &b) in self
+            .done
+            .iter_mut()
+            .zip(&self.out.terminated)
+            .zip(&self.out.truncated)
+        {
+            *d = a | b;
+        }
+        self.policy.reset_envs(&self.done);
+        Ok(dt)
+    }
+
+    /// Per env, in order: whether its last signal row shows ground contact.
+    fn contact_rows(&self) -> impl Iterator<Item = bool> + '_ {
+        self.env
+            .signals()
+            .as_chunks::<{ SIG_DIM as usize }>()
+            .0
+            .iter()
+            .map(|row| row[SIG_FIRST_CONTACT_T as usize] >= 0.0)
+    }
+}
+
+/// What the auto warmup measured (Decision 16 of Piano 5b-perf).
+struct SteadyState {
+    /// Policy steps of the whole warmup.
+    warmup: u64,
+    /// Mean first-episode length, policy steps.
+    mean_len: f64,
+    /// Contact env-steps over env-steps of the first episodes.
+    contact_share: f64,
+}
+
+/// The stationary auto warmup.
+///
+/// 1. Steps until every env has ended one episode (at most `timeout`
+///    steps), measuring each env's first episode: its length (the steps
+///    so far for an env still running at the timeout) and its contact
+///    steps.
+/// 2. Draws `u_e` uniform in `[0, ceil(L))` per env (Philox, keyed by
+///    `seed`, purpose `PURPOSE_STAGGER`), `L` the mean first length, and
+///    over the next `L_max` steps (the longest first episode) resets every
+///    env at step `u_e`. The dropped episodes are not recorded.
+///
+/// Every episode running afterwards started at a uniform phase over one
+/// mean length, so episodes end at about `N/L` per step.
+fn stationary_warmup(b: &mut BenchLoop, seed: u64, timeout: u64) -> Result<SteadyState, LabError> {
+    let n = b.env.n_envs();
+    let mut first_len: Vec<Option<u32>> = vec![None; n];
+    let mut contact = vec![0u64; n];
+    let mut remaining = n;
+    let mut steps = 0u64;
+    while remaining > 0 && steps < timeout {
+        b.step()?;
+        steps += 1;
+        // The signal rows are read before the step's resets: an env's
+        // ending step still belongs to its first episode.
+        for ((c, l), touching) in contact.iter_mut().zip(&first_len).zip(b.contact_rows()) {
+            if l.is_none() && touching {
+                *c += 1;
+            }
+        }
+        for r in b.env.ended() {
+            let l = &mut first_len[r.env as usize];
+            if l.is_none() {
+                *l = Some(r.len);
+                remaining -= 1;
+            }
+        }
+    }
+    let lens: Vec<u64> = first_len
+        .iter()
+        .map(|l| l.map_or(steps, u64::from))
+        .collect();
+    let total: u64 = lens.iter().sum();
+    let mean_len = total as f64 / n as f64;
+    let max_len = lens.iter().copied().max().unwrap_or(0);
+    let contact_share = contact.iter().sum::<u64>() as f64 / total.max(1) as f64;
+
+    let span = (mean_len.ceil() as u64).max(1);
+    let key = key_from_seed(seed);
+    let start: Vec<u64> = (0..n as u32)
+        .map(|e| {
+            let w = philox4x32_10(counter(e, 0, 0, PURPOSE_STAGGER, 0), key);
+            (u64::from(w[0]) * span) >> 32
+        })
+        .collect();
+    let mut mask = vec![0u8; n];
+    for k in 0..max_len {
+        let mut any = false;
+        for (m, &u) in mask.iter_mut().zip(&start) {
+            *m = u8::from(u == k);
+            any |= u == k;
+        }
+        if any {
+            b.env.reset(&mask, &mut b.out)?;
+            b.policy.reset_envs(&mask);
+        }
+        b.step()?;
+    }
+    Ok(SteadyState {
+        warmup: steps + max_len,
+        mean_len,
+        contact_share,
+    })
+}
+
+/// The `# gpu passes` line of `n` envs: each label's mean GPU time per
+/// policy step over `steps` steps, in first-seen order, or `unavailable`.
+fn pass_line(n: u32, steps: u32, times: Option<&[PassTime]>) -> String {
+    match times {
+        Some(t) if !t.is_empty() => {
+            let mut s = format!("# gpu passes n={n} ms/step:");
+            for p in t {
+                s += &format!(" {} {:.3}", p.label, p.total_ms / f64::from(steps.max(1)));
+            }
+            s
+        }
+        _ => format!("# gpu passes n={n}: unavailable"),
+    }
 }
 
 fn bench_cmd(a: &BenchArgs) -> Result<(), LabError> {
@@ -280,7 +420,7 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), LabError> {
         let name = task.task.name.clone();
         let decimation = task.sim.decimation;
         let timeout_steps = u64::from(task.max_episode_steps()) + 1;
-        let mut env = VecEnv::new(task, n, a.backend.backend(), a.seed)?;
+        let env = VecEnv::new(task, n, a.backend.backend(), a.seed)?;
         if !header_done {
             let adapter = env.adapter_name().unwrap_or_else(|| "-".to_string());
             println!("adapter: {adapter}");
@@ -289,60 +429,51 @@ fn bench_cmd(a: &BenchArgs) -> Result<(), LabError> {
             );
             header_done = true;
         }
-        let mut policy = make_policy(a.policy, &env, a.seed)?;
-        let nu = n as usize;
-        let mut out = StepBuffers::new(&env);
-        let mut actions = vec![0.0f32; nu * env.act_dim()];
-        let mut done = vec![0u8; nu];
-        env.reset_all(&mut out)?;
-        match warmup {
+        let policy = make_policy(a.policy, &env, a.seed)?;
+        let mut b = BenchLoop::new(env, policy);
+        b.env.reset_all(&mut b.out)?;
+        let steady = match warmup {
             Warmup::Steps(k) => {
                 for _ in 0..k {
-                    timed_step(&mut env, policy.as_mut(), &mut out, &mut actions, &mut done)?;
+                    b.step()?;
                 }
+                None
             }
-            Warmup::Auto => {
-                let mut seen = vec![false; nu];
-                let mut remaining = nu;
-                let mut steps = 0u64;
-                while remaining > 0 && steps < timeout_steps {
-                    timed_step(&mut env, policy.as_mut(), &mut out, &mut actions, &mut done)?;
-                    steps += 1;
-                    for r in env.ended() {
-                        let s = &mut seen[r.env as usize];
-                        if !*s {
-                            *s = true;
-                            remaining -= 1;
-                        }
-                    }
-                }
-                for _ in 0..WARMUP_EXTRA_STEPS {
-                    timed_step(&mut env, policy.as_mut(), &mut out, &mut actions, &mut done)?;
-                }
-            }
-        }
+            Warmup::Auto => Some(stationary_warmup(&mut b, a.seed, timeout_steps)?),
+        };
+        // Timing starts with the window, so no warmup pass is counted.
+        let timing = a.profile && b.env.enable_pass_timing()?;
         let mut seconds = 0.0f64;
         let mut resets = 0u64;
         let mut contact = 0u64;
-        let sig_dim = SIG_DIM as usize;
         for _ in 0..a.steps {
-            seconds += timed_step(&mut env, policy.as_mut(), &mut out, &mut actions, &mut done)?;
-            resets += env.ended().len() as u64;
-            contact += env
-                .signals()
-                .chunks_exact(sig_dim)
-                .filter(|row| row[SIG_FIRST_CONTACT_T as usize] >= 0.0)
-                .count() as u64;
+            seconds += b.step()?;
+            resets += b.env.ended().len() as u64;
+            contact += b.contact_rows().filter(|&c| c).count() as u64;
         }
-        let eps = f64::from(n) * f64::from(a.steps) / seconds;
-        let share = contact as f64 / (f64::from(n) * f64::from(a.steps));
+        let env_steps = f64::from(n) * f64::from(a.steps);
+        let eps = env_steps / seconds;
+        let share = contact as f64 / env_steps;
         println!(
             "{},{name},{},{},{n},{decimation},{},{seconds:.4},{eps:.0},{resets},{share:.3}",
-            env.backend_name(),
+            b.env.backend_name(),
             a.policy.name(),
             a.scenario.name(),
             a.steps
         );
+        if a.profile {
+            let times = b.env.gpu_pass_times();
+            println!("{}", pass_line(n, a.steps, timing.then_some(&times[..])));
+        }
+        if let Some(s) = steady {
+            println!(
+                "# steady state n={n}: warmup {} steps, mean_len {:.1}, expected resets {:.0}, expected contact_share {:.3}",
+                s.warmup,
+                s.mean_len,
+                env_steps / s.mean_len,
+                s.contact_share
+            );
+        }
     }
     Ok(())
 }

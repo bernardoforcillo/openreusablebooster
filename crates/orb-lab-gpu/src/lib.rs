@@ -16,5 +16,6 @@ pub mod tables;
 pub use backend::BatchBackend;
 pub use config::*;
 pub use error::BatchError;
+pub use gpu::backend::PassTime;
 pub use sim::{Backend, BatchSim};
 pub use state::{BatchState, EnvState};

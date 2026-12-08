@@ -151,3 +151,87 @@ fn bad_task_exits_1() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("unknown task \"Nope\""), "{err}");
 }
+
+#[test]
+fn bench_profile_line_cpu() {
+    let o = run(&[
+        "bench",
+        "--backend",
+        "cpu",
+        "--n",
+        "64",
+        "--steps",
+        "5",
+        "--warmup",
+        "1",
+        "--policy",
+        "random",
+        "--profile",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    assert!(
+        lines[2].starts_with("cpu,Landing-v0,random,flight,64,"),
+        "{out}"
+    );
+    assert_eq!(lines[3], "# gpu passes n=64: unavailable", "{out}");
+}
+
+/// The value after `key ` in a `# steady state` line, up to the next comma.
+fn field(line: &str, key: &str) -> f64 {
+    let at = line
+        .find(key)
+        .unwrap_or_else(|| panic!("{key:?} in {line}"))
+        + key.len();
+    line[at..]
+        .trim_start()
+        .split([',', ' '])
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|e| panic!("{key:?} in {line}: {e}"))
+}
+
+/// Format and consistency of the stationary warmup's self-check. Contact
+/// episodes are nearly equal in length (about 100 steps), so this window
+/// would pass even unstaggered; the discriminating check is the 65536-env
+/// heuristic flight measurement of the plan.
+#[test]
+fn bench_auto_warmup_is_stationary_cpu() {
+    let o = run(&[
+        "bench",
+        "--backend",
+        "cpu",
+        "--n",
+        "32",
+        "--policy",
+        "heuristic",
+        "--scenario",
+        "contact",
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    let row: Vec<&str> = lines[2].split(',').collect();
+    let ss = lines[3];
+    assert!(ss.starts_with("# steady state n=32: warmup "), "{out}");
+    let warmup = field(ss, "warmup");
+    let mean_len = field(ss, "mean_len");
+    let expected = field(ss, "expected resets");
+    let share = field(ss, "expected contact_share");
+    assert!(warmup >= mean_len && mean_len > 0.0, "{ss}");
+    assert!((0.0..=1.0).contains(&share), "{ss}");
+    let steps: f64 = row[6].parse().unwrap();
+    assert!(
+        (expected - 32.0 * steps / mean_len).abs() <= 0.5 + 1e-9,
+        "{ss}"
+    );
+    let resets: f64 = row[9].parse().unwrap();
+    assert!(
+        (0.5 * expected..=1.5 * expected).contains(&resets),
+        "resets {resets} vs expected {expected}: {out}"
+    );
+}

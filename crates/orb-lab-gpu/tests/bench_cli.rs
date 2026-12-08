@@ -109,3 +109,31 @@ fn bench_rejects_bad_args() {
     let out = run(&["--scenario", "orbit"], &[]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+#[test]
+fn profile_prints_one_line_per_row_cpu() {
+    let out = run(
+        &[
+            "--backend",
+            "cpu",
+            "--n",
+            "64,128",
+            "--steps",
+            "2",
+            "--warmup",
+            "0",
+            "--profile",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines[1], HEADER);
+    assert!(lines[2].starts_with("cpu,64,20,2,"), "{text}");
+    check_row(lines[2]);
+    assert_eq!(lines[3], "# gpu passes n=64: unavailable", "{text}");
+    assert!(lines[4].starts_with("cpu,128,20,2,"), "{text}");
+    assert_eq!(lines[5], "# gpu passes n=128: unavailable", "{text}");
+}

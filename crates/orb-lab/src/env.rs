@@ -20,7 +20,7 @@ use crate::reward::{
     RewardEnvState, RewardInput, RewardSet, RewardVehicle, reset_reward_state, reward_env,
 };
 use crate::termination::{self, EndReason, Outcome, TermEnvState};
-use orb_lab_gpu::{Backend, BatchSim, EnvInit, layout};
+use orb_lab_gpu::{Backend, BatchSim, EnvInit, PassTime, layout};
 use rayon::prelude::*;
 use std::fmt;
 
@@ -281,6 +281,19 @@ impl VecEnv {
 
     pub fn task(&self) -> &TaskConfig {
         &self.task
+    }
+
+    /// Turns on GPU pass timing for the later steps; `Ok(false)` on the CPU
+    /// backend or without timestamp queries. Results never depend on it,
+    /// but each timed step waits for its timestamps.
+    pub fn enable_pass_timing(&mut self) -> Result<bool, LabError> {
+        Ok(self.sim.enable_pass_timing()?)
+    }
+
+    /// The GPU pass times accumulated since `enable_pass_timing`, in
+    /// first-seen label order (empty while timing is off).
+    pub fn gpu_pass_times(&self) -> Vec<PassTime> {
+        self.sim.pass_times()
     }
 
     pub fn curriculum_level(&self) -> f64 {
