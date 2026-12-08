@@ -1,4 +1,4 @@
-// dynamics: the step kernel. One invocation per env runs U.n_substeps ticks
+// dynamics: the step of one env (`step_env`). One invocation per env runs U.n_substeps ticks
 // of the 11-point algorithm of `cpu::dynamics::substep` (Task 8), holding the
 // sanitized command across them (Decision 11). Each tick integrates
 // tick-local f32 increments with RK4 (n_sub sub-steps in contact ticks,
@@ -145,12 +145,9 @@ fn add_comp3(hi: vec3<f32>, lo: vec3<f32>, d: vec3<f32>) -> Comp3 {
     return Comp3(vec3<f32>(x.x, y.x, z.x), vec3<f32>(x.y, y.y, z.y));
 }
 
-@compute @workgroup_size(64)
-fn step_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let e = gid.x;
-    if (e >= U.n_envs) {
-        return;
-    }
+// One env's U.n_substeps ticks; `e < U.n_envs`. The entry points that call
+// it (`step_kernel`, `step_sched_kernel`) are in `sched.wgsl`.
+fn step_env(e: u32) {
     let dt = U.dt;
 
     // Load.
