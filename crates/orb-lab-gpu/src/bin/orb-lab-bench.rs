@@ -3,7 +3,9 @@
 use clap::{Parser, ValueEnum};
 use orb_lab_gpu::cpu::actuators::mass_props;
 use orb_lab_gpu::layout::ACT_DIM;
-use orb_lab_gpu::{Backend, BatchConfig, BatchError, BatchSim, EnvInit, InitialCondition};
+use orb_lab_gpu::{
+    Backend, BatchConfig, BatchError, BatchSim, EnvInit, InitialCondition, PassTime,
+};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -65,6 +67,26 @@ struct Args {
     /// The flight phase measured.
     #[arg(long, value_enum, default_value = "free")]
     scenario: Scenario,
+    /// Time the GPU passes of the timed steps and print a `# gpu passes`
+    /// line after each row. Each timed step waits for its timestamps, so
+    /// the row's rates are not throughput numbers.
+    #[arg(long)]
+    profile: bool,
+}
+
+/// The `# gpu passes` line of `n` envs: each label's mean GPU time per
+/// policy step over `steps` steps, in first-seen order, or `unavailable`.
+fn pass_line(n: u32, steps: u32, times: Option<&[PassTime]>) -> String {
+    match times {
+        Some(t) if !t.is_empty() => {
+            let mut s = format!("# gpu passes n={n} ms/step:");
+            for p in t {
+                s += &format!(" {} {:.3}", p.label, p.total_ms / f64::from(steps.max(1)));
+            }
+            s
+        }
+        _ => format!("# gpu passes n={n}: unavailable"),
+    }
 }
 
 fn actions(n: u32) -> Vec<f32> {
@@ -170,6 +192,7 @@ fn run(args: &Args) -> Result<(), BatchError> {
             policy_step(&mut sim, &acts, args.substeps, args.readback)?;
         }
         sim.sync()?;
+        let timing = args.profile && sim.enable_pass_timing()?;
         let t0 = Instant::now();
         for _ in 0..args.steps {
             policy_step(&mut sim, &acts, args.substeps, args.readback)?;
@@ -188,6 +211,10 @@ fn run(args: &Args) -> Result<(), BatchError> {
             env_rate * f64::from(args.substeps),
             args.scenario.name()
         );
+        if args.profile {
+            let times = sim.pass_times();
+            println!("{}", pass_line(n, args.steps, timing.then_some(&times[..])));
+        }
     }
     Ok(())
 }

@@ -5,7 +5,7 @@ use crate::backend::BatchBackend;
 use crate::config::{BatchConfig, EnvInit, EnvParams};
 use crate::cpu::backend::CpuBackend;
 use crate::error::BatchError;
-use crate::gpu::backend::GpuBackend;
+use crate::gpu::backend::{GpuBackend, PassTime};
 use crate::state::BatchState;
 use std::fmt;
 
@@ -132,5 +132,26 @@ impl BatchSim {
         sig: &mut [f32],
     ) -> Result<(), BatchError> {
         self.inner.read_rows(ids, obs, sig)
+    }
+
+    /// Turns on GPU pass timing; `Ok(false)` on the CPU backend or without
+    /// `TIMESTAMP_QUERY`. See [`BatchBackend::enable_pass_timing`].
+    pub fn enable_pass_timing(&mut self) -> Result<bool, BatchError> {
+        self.inner.enable_pass_timing()
+    }
+
+    /// The accumulated GPU pass times, in first-seen label order.
+    pub fn pass_times(&self) -> Vec<PassTime> {
+        self.inner.pass_times()
+    }
+
+    pub fn clear_pass_times(&mut self) {
+        self.inner.clear_pass_times()
+    }
+
+    /// The GPU backend, `None` on the CPU.
+    #[allow(dead_code)] // Used by the device task (Piano 5b-perf Task 4).
+    pub(crate) fn as_gpu(&mut self) -> Option<&mut GpuBackend> {
+        self.inner.as_gpu()
     }
 }

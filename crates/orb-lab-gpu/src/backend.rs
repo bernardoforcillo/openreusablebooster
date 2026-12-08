@@ -2,6 +2,7 @@
 
 use crate::config::{EnvInit, EnvParams};
 use crate::error::BatchError;
+use crate::gpu::backend::{GpuBackend, PassTime};
 use crate::state::BatchState;
 
 pub trait BatchBackend {
@@ -46,6 +47,25 @@ pub trait BatchBackend {
         obs: &mut [f32],
         sig: &mut [f32],
     ) -> Result<(), BatchError>;
+    /// Turns on GPU pass timing (timestamp queries around the compute
+    /// passes of every later `step`) and returns whether it is available.
+    /// Results never depend on it, but each timed `step` waits for its
+    /// timestamps, so timed runs do not measure throughput. The CPU
+    /// backend has no passes: `Ok(false)`.
+    fn enable_pass_timing(&mut self) -> Result<bool, BatchError> {
+        Ok(false)
+    }
+    /// The accumulated pass times, in first-seen label order; empty while
+    /// timing is off and on the CPU backend.
+    fn pass_times(&self) -> Vec<PassTime> {
+        Vec::new()
+    }
+    /// Clears the accumulated pass times (timing stays as it is).
+    fn clear_pass_times(&mut self) {}
+    /// The GPU backend behind this trait object, `None` on the CPU.
+    fn as_gpu(&mut self) -> Option<&mut GpuBackend> {
+        None
+    }
 }
 
 /// The error of `reset_indexed` for ids that are not strictly increasing or

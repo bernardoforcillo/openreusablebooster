@@ -306,6 +306,155 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// The accumulated GPU time of one pass label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassTime {
+    pub label: &'static str,
+    /// Sum over the collections that held the label, ms.
+    pub total_ms: f64,
+    /// Collections (one per timed `step`) that held the label; passes of
+    /// the same label within one collection are summed into one.
+    pub count: u32,
+}
+
+/// Timestamp queries of the timed passes: two per pass.
+const TIMER_QUERIES: u32 = 16;
+
+/// Opt-in GPU pass timing: a query set of `TIMER_QUERIES` timestamps, its
+/// resolve buffer and a mappable copy. `writes` hands out the begin/end
+/// pair of the next pass; `collect` resolves the pending pairs after their
+/// submit, waits for them and accumulates per label.
+struct PassTimer {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    period_ns: f64,
+    /// Labels of the passes encoded since the last `collect`, in order.
+    pending: Vec<&'static str>,
+    acc: Vec<PassTime>,
+}
+
+impl PassTimer {
+    fn new(ctx: &GpuContext) -> PassTimer {
+        let d = &ctx.device;
+        let size = 8 * u64::from(TIMER_QUERIES);
+        PassTimer {
+            queries: d.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("pass timer"),
+                ty: wgpu::QueryType::Timestamp,
+                count: TIMER_QUERIES,
+            }),
+            resolve: d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pass timer resolve"),
+                size,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            read: d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pass timer read"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            period_ns: f64::from(ctx.queue.get_timestamp_period()),
+            pending: Vec::new(),
+            acc: Vec::new(),
+        }
+    }
+
+    /// The timestamp writes of the next pass, labelled `label`, or `None`
+    /// when every query of this collection is taken (the pass runs untimed).
+    fn writes(&mut self, label: &'static str) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let i = self.pending.len() as u32;
+        if 2 * i + 2 > TIMER_QUERIES {
+            return None;
+        }
+        self.pending.push(label);
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(2 * i),
+            end_of_pass_write_index: Some(2 * i + 1),
+        })
+    }
+
+    /// Resolves the pending passes (already submitted), waits for them and
+    /// adds each label's time; a label seen twice in one collection counts
+    /// once.
+    fn collect(&mut self, ctx: &GpuContext) -> Result<(), BatchError> {
+        let labels = std::mem::take(&mut self.pending);
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let nq = 2 * labels.len() as u32;
+        let bytes = 8 * u64::from(nq);
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pass timer resolve"),
+            });
+        enc.resolve_query_set(&self.queries, 0..nq, &self.resolve, 0);
+        enc.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, bytes);
+        ctx.queue.submit([enc.finish()]);
+        let slice = self.read.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let polled = ctx
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| BatchError::Device(e.to_string()));
+        if let Some(e) = ctx.take_error() {
+            return Err(BatchError::Device(e));
+        }
+        polled?;
+        rx.recv()
+            .map_err(|_| BatchError::Readback("map_async callback not called".into()))?
+            .map_err(|e| BatchError::Readback(e.to_string()))?;
+        let ticks: Vec<u64> = {
+            let view = slice
+                .get_mapped_range()
+                .map_err(|e| BatchError::Readback(e.to_string()))?;
+            view.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect()
+        };
+        self.read.unmap();
+        let mut seen: Vec<&'static str> = Vec::with_capacity(labels.len());
+        for (i, &label) in labels.iter().enumerate() {
+            let ms = ticks[2 * i + 1].saturating_sub(ticks[2 * i]) as f64 * self.period_ns * 1e-6;
+            let first = !seen.contains(&label);
+            if first {
+                seen.push(label);
+            }
+            match self.acc.iter_mut().find(|a| a.label == label) {
+                Some(a) => {
+                    a.total_ms += ms;
+                    a.count += u32::from(first);
+                }
+                None => self.acc.push(PassTime {
+                    label,
+                    total_ms: ms,
+                    count: 1,
+                }),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The device objects a device-side task module binds next to the backend:
+/// the context, the `[N][OUT_DIM]` output rows and the `[N][ACT_DIM]`
+/// action buffer.
+pub struct GpuHandles<'a> {
+    pub ctx: &'a GpuContext,
+    pub obs: &'a wgpu::Buffer,
+    pub act: &'a wgpu::Buffer,
+    pub n_envs: u32,
+}
+
 /// The wgpu batch backend.
 pub struct GpuBackend {
     ctx: GpuContext,
@@ -339,6 +488,8 @@ pub struct GpuBackend {
     obs_indexed_pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     actions_pending: bool,
+    /// `Some` once `enable_pass_timing` succeeded.
+    timer: Option<PassTimer>,
 }
 
 impl GpuBackend {
@@ -553,6 +704,7 @@ impl GpuBackend {
             obs_indexed_pipeline,
             bind_group,
             actions_pending: false,
+            timer: None,
         };
         b.write_uniforms(&[(0, 0); UNIFORM_SLOTS as usize], 0);
         let seeds: Vec<u64> = (0..n_envs)
@@ -574,6 +726,45 @@ impl GpuBackend {
     /// The device context (for error inspection).
     pub fn context(&self) -> &GpuContext {
         &self.ctx
+    }
+
+    /// The context and the output and action buffers, for a device-side
+    /// task module that reads the output rows and writes the actions.
+    pub fn handles(&self) -> GpuHandles<'_> {
+        GpuHandles {
+            ctx: &self.ctx,
+            obs: &self.obs,
+            act: &self.act,
+            n_envs: self.n,
+        }
+    }
+
+    /// The next `step` applies the `act` buffer as new actions, as after
+    /// `set_actions` (for actions written on the device).
+    pub fn mark_actions_pending(&mut self) {
+        self.actions_pending = true;
+    }
+
+    /// The timestamp writes of a compute pass labelled `label`, or `None`
+    /// while pass timing is off (or every query of this collection is
+    /// taken). A timed pass must be submitted before the next
+    /// `collect_pass_times`; `step` collects its own passes and every pass
+    /// timed since the last collection.
+    pub fn time_pass(
+        &mut self,
+        label: &'static str,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.timer.as_mut()?.writes(label)
+    }
+
+    /// Waits for the timestamps of the passes timed since the last
+    /// collection (already submitted) and adds them to `pass_times`. A no-op
+    /// while timing is off or nothing is pending.
+    pub fn collect_pass_times(&mut self) -> Result<(), BatchError> {
+        match self.timer.as_mut() {
+            Some(t) => t.collect(&self.ctx),
+            None => Ok(()),
+        }
     }
 
     /// Writes the uniform slots, `(n_substeps, new_actions)` each, with
@@ -770,9 +961,11 @@ impl GpuBackend {
     }
 
     /// Advances every env by `n_substeps` ticks: `ceil(n/50)` dispatches in
-    /// one submit, with the new actions applied on the first only, followed
-    /// by the observation kernel. `step(0)` is a no-op, as on the CPU: it
-    /// encodes nothing and pending actions stay pending.
+    /// one compute pass (`step`), with the new actions applied on the first
+    /// only, then the observation kernel in a second pass (`obs`), both in
+    /// one submit. With pass timing on, both passes are timed and collected
+    /// after the submit. `step(0)` is a no-op, as on the CPU: it encodes
+    /// nothing and pending actions stay pending.
     pub fn step(&mut self, n_substeps: u32) -> Result<(), BatchError> {
         if n_substeps == 0 {
             return Ok(());
@@ -799,7 +992,7 @@ impl GpuBackend {
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("step_kernel"),
-                timestamp_writes: None,
+                timestamp_writes: self.time_pass("step"),
             });
             pass.set_pipeline(&self.step_pipeline);
             for c in 0..chunks {
@@ -813,13 +1006,20 @@ impl GpuBackend {
                 pass.set_bind_group(0, &self.bind_group, &[slot * stride]);
                 pass.dispatch_workgroups(self.groups(), 1, 1);
             }
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("obs_kernel"),
+                timestamp_writes: self.time_pass("obs"),
+            });
             pass.set_pipeline(&self.obs_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[0]);
             pass.dispatch_workgroups(self.groups(), 1, 1);
         }
         self.ctx.queue.submit([enc.finish()]);
         self.actions_pending = false;
-        self.check_device()
+        self.check_device()?;
+        self.collect_pass_times()
     }
 
     /// Waits until all submitted work has finished.
@@ -1080,5 +1280,41 @@ impl BatchBackend for GpuBackend {
         sig: &mut [f32],
     ) -> Result<(), BatchError> {
         GpuBackend::read_rows(self, ids, obs, sig)
+    }
+
+    /// `Ok(true)` once a pass timer exists; `Ok(false)` when the device
+    /// lacks `TIMESTAMP_QUERY`.
+    fn enable_pass_timing(&mut self) -> Result<bool, BatchError> {
+        if self.timer.is_none() {
+            if !self
+                .ctx
+                .device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY)
+            {
+                return Ok(false);
+            }
+            let timer = PassTimer::new(&self.ctx);
+            self.check_device()?;
+            self.timer = Some(timer);
+        }
+        Ok(true)
+    }
+
+    fn pass_times(&self) -> Vec<PassTime> {
+        self.timer
+            .as_ref()
+            .map(|t| t.acc.clone())
+            .unwrap_or_default()
+    }
+
+    fn clear_pass_times(&mut self) {
+        if let Some(t) = self.timer.as_mut() {
+            t.acc.clear();
+        }
+    }
+
+    fn as_gpu(&mut self) -> Option<&mut GpuBackend> {
+        Some(self)
     }
 }
