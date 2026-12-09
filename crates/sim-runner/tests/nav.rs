@@ -100,6 +100,7 @@ impl FlightComputer for NavOnly {
                 gimbal_pitch_rad: 0.0,
                 gimbal_yaw_rad: 0.0,
                 gear: GearCommand::Stow,
+                ..CommandFrame::SAFE
             },
             _ => CommandFrame::SAFE,
         };

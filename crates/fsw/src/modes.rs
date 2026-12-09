@@ -30,7 +30,7 @@ pub const RISING_MAX_H: f64 = 5.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModeInputs {
     pub nav_healthy: bool,
-    pub fault_code: u16,
+    pub fault_code: u32,
     /// Estimated height of the base point (foot plane of the deployed
     /// landing gear) above the pad, m.
     pub h: f64,

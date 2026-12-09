@@ -73,6 +73,12 @@ pub fn mode_name(code: u32) -> &'static str {
         2 => "LandingBurn",
         3 => "Touchdown",
         4 => "Abort",
+        5 => "Separation",
+        6 => "Flip",
+        7 => "Boostback",
+        8 => "BallisticCoast",
+        9 => "EntryBurn",
+        10 => "AeroDescent",
         _ => "unknown",
     }
 }
@@ -107,7 +113,7 @@ pub fn fault_names(bits: u32) -> Vec<String> {
         .map(|b| {
             msgs::fault::ALL
                 .iter()
-                .find(|(mask, _)| u32::from(*mask) == 1 << b)
+                .find(|(mask, _)| *mask == 1 << b)
                 .map_or_else(|| format!("bit {b}"), |(_, name)| (*name).to_string())
         })
         .collect()
@@ -474,7 +480,8 @@ mod tests {
         assert_eq!(mode_name(0), "Coast");
         assert_eq!(mode_name(2), "LandingBurn");
         assert_eq!(mode_name(4), "Abort");
-        assert_eq!(mode_name(9), "unknown");
+        assert_eq!(mode_name(9), "EntryBurn");
+        assert_eq!(mode_name(11), "unknown");
     }
 
     #[test]
@@ -486,6 +493,12 @@ mod tests {
             FswMode::LandingBurn,
             FswMode::Touchdown,
             FswMode::Abort,
+            FswMode::Separation,
+            FswMode::Flip,
+            FswMode::Boostback,
+            FswMode::BallisticCoast,
+            FswMode::EntryBurn,
+            FswMode::AeroDescent,
         ] {
             assert_eq!(mode_name(m.code()), format!("{m:?}"));
         }
@@ -498,7 +511,8 @@ mod tests {
             fault_names(0x080 | 0x200),
             ["thrust_deficit", "nav_divergence"]
         );
-        assert_eq!(fault_names(0x800), ["bit 11"]);
+        assert_eq!(fault_names(0x800), ["engine_out"]);
+        assert_eq!(fault_names(0x1_0000), ["bit 16"]);
         assert_eq!(fault_names(0x8000_0001), ["imu_accel_stuck", "bit 31"]);
     }
 

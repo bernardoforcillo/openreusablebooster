@@ -33,7 +33,7 @@ pub struct M1Metrics {
     pub wrong_target_aborts: u32,
     pub rejected_draws: u32,
     /// Nominal false aborts with the bit `fault::ALL[k]` in the final code.
-    pub false_abort_bits: [u32; 11],
+    pub false_abort_bits: [u32; fault::ALL.len()],
     /// Nominal runs whose first contact met the old thresholds.
     pub first_contact_within: u32,
     pub first_contact_within_pct: f64,
@@ -71,7 +71,7 @@ pub fn metrics(records: &[RunRecord], targets: &Targets, tol: &Tolerances) -> M1
         missed_landed: 0,
         wrong_target_aborts: 0,
         rejected_draws: 0,
-        false_abort_bits: [0; 11],
+        false_abort_bits: [0; fault::ALL.len()],
         first_contact_within: 0,
         first_contact_within_pct: 0.0,
         nominal_end_reasons: [0; 6],
@@ -300,7 +300,7 @@ mod tests {
         index: u64,
         outcome: Outcome,
         fault: Option<FaultSpec>,
-        code: u16,
+        code: u32,
         despite: bool,
     ) -> RunRecord {
         let summary = RunSummary {
