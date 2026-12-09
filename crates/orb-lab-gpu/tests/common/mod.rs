@@ -107,6 +107,7 @@ impl FlightComputer for ReplayFsw {
             } else {
                 GearCommand::Stow
             },
+            ..CommandFrame::SAFE
         }
     }
 

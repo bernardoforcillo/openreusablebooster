@@ -93,7 +93,7 @@ fn report(name: &str, r: &RunResult) -> String {
 struct Case {
     name: &'static str,
     fault: FaultSpec,
-    mask: u16,
+    mask: u32,
     max_latency_s: f64,
 }
 

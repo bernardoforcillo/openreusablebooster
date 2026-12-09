@@ -29,10 +29,20 @@ pub struct GearReport {
     pub locked: bool,
 }
 
+/// Grid-fin state report from the simulator (or hardware) to the FSW.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FinReport {
+    /// Deploy fraction: 0 = stowed, 1 = fully deployed.
+    pub deploy: f64,
+    /// Measured fin deflections, rad, fin i at body azimuth 90*i deg.
+    pub deflection_rad: [f64; 4],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct SensorFrame {
     pub imu: Option<ImuSample>,
     pub gnss: Option<GnssFix>,
     pub radar: Option<RadarAltSample>,
     pub gear: Option<GearReport>,
+    pub fins: Option<FinReport>,
 }

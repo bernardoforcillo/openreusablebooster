@@ -310,7 +310,7 @@ fn secs_to_ns(s: f64) -> i128 {
 /// Fault monitors. See the module documentation.
 #[derive(Clone, Debug)]
 pub struct FaultMonitor {
-    code: u16,
+    code: u32,
     ignition_delay_s: f64,
     sigma_prop_kg: f64,
     // IMU.
@@ -368,7 +368,7 @@ impl FaultMonitor {
         }
     }
 
-    fn set(&mut self, bit: u16, cond: bool) {
+    fn set(&mut self, bit: u32, cond: bool) {
         if cond && !self.frozen {
             self.code |= bit;
         }
@@ -510,7 +510,7 @@ impl FaultMonitor {
     }
 
     /// Fault bitmask (latched).
-    pub fn code(&self) -> u16 {
+    pub fn code(&self) -> u32 {
         self.code
     }
 }
@@ -1051,7 +1051,7 @@ mod tests {
 
     #[test]
     fn prop_estimate_exhausted_aborts() {
-        let cases: [(f64, f64, u16); 4] = [
+        let cases: [(f64, f64, u32); 4] = [
             (0.0, 1.0, 0),
             (-149.0, 1.0, 0),
             (-151.0, 1.0, GUIDANCE_INFEASIBLE),

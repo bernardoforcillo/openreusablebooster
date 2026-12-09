@@ -170,6 +170,7 @@ impl GncFsw {
             gimbal_yaw_rad: gimbal[1],
             // Set by `step` from the gear logic.
             gear: GearCommand::Stow,
+            ..CommandFrame::SAFE
         }
     }
 }
@@ -331,10 +332,22 @@ impl FlightComputer for GncFsw {
                 gimbal_pitch_rad: 0.0,
                 gimbal_yaw_rad: 0.0,
                 gear,
+                ..CommandFrame::SAFE
             },
             FswMode::LandingBurn => CommandFrame {
                 gear,
                 ..self.burn_command(&s, mass, drag, p_a)
+            },
+            // RTLS modes: unreachable in the `Landing` profile, whose mode
+            // manager never leaves the M1 modes.
+            FswMode::Separation
+            | FswMode::Flip
+            | FswMode::Boostback
+            | FswMode::BallisticCoast
+            | FswMode::EntryBurn
+            | FswMode::AeroDescent => CommandFrame {
+                gear,
+                ..CommandFrame::SAFE
             },
         };
         self.cmd_prev = cmd;
@@ -348,6 +361,7 @@ impl FlightComputer for GncFsw {
             k_cal: self.drag_cal.k_cal,
             thrust_ratio,
             nav_rejects: self.nav.rejects(),
+            ..FswDebug::default()
         };
         cmd
     }

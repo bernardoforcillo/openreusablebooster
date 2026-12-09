@@ -142,7 +142,7 @@ pub fn classify(r: &RunSummary, fault: Option<&FaultSpec>, tol: &Tolerances) -> 
 /// `fault_code` bits that can be raised by a fault on the target of `f`
 /// (used for fault isolation): IMU `0x0013`, GNSS `0x0024`, radar `0x0048`,
 /// thrust `0x0080`.
-pub fn sensor_bits(f: &FaultSpec) -> u16 {
+pub fn sensor_bits(f: &FaultSpec) -> u32 {
     use msgs::fault::*;
     match f {
         FaultSpec::SensorStuck { sensor, .. } | FaultSpec::SensorNoise { sensor, .. } => {
@@ -228,7 +228,7 @@ mod tests {
         td: Option<TouchdownState>,
         end: EndReason,
         first_abort_t: Option<f64>,
-        fault_code: u16,
+        fault_code: u32,
         fault_onset_t: Option<f64>,
     ) -> RunSummary {
         let mode = if first_abort_t.is_some() {

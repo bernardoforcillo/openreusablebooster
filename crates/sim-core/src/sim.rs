@@ -269,13 +269,40 @@ pub fn thrust_loads(thrust: f64, gimbal: [f64; 2], cg_x: f64) -> (Vector3<f64>, 
     (f, r.cross(&f))
 }
 
-/// Sanitizes an FSW command.
+/// Actuator limits used to sanitize an FSW command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CommandLimits {
+    /// Gimbal limit per axis, rad.
+    pub max_gimbal: f64,
+    /// Engines of the vehicle: `engine_mask` bits at or above it are cleared.
+    pub n_engines: usize,
+    /// RCS thrusters of the vehicle: `rcs_mask` bits at or above it are cleared.
+    pub n_rcs: usize,
+    /// Grid-fin deflection limit, rad (0 without grid fins).
+    pub max_fin_rad: f64,
+}
+
+/// Mask with the `n` lowest of `width` bits set.
+fn low_bits(n: usize, width: u32) -> u32 {
+    if n >= width as usize {
+        u32::MAX >> (32 - width)
+    } else {
+        (1u32 << n) - 1
+    }
+}
+
+/// Sanitizes an FSW command against the actuator limits `lim`.
 ///
 /// - non-finite throttle: engine off, throttle 0, +1 to the counter;
 /// - non-finite gimbal: 0, +1 to the counter per axis;
+/// - non-finite fin deflection: 0, +1 to the counter per fin;
 /// - finite out-of-range values: clamp (throttle in [0, 1], gimbal in
-///   [-max_gimbal, max_gimbal]) without counting.
-pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u32) {
+///   [-max_gimbal, max_gimbal], fins in [-max_fin_rad, max_fin_rad])
+///   without counting;
+/// - engine and RCS bits above the configured counts: cleared without
+///   counting;
+/// - gear and `fins_deploy`: copied.
+pub fn sanitize_command_ext(raw: &CommandFrame, lim: &CommandLimits) -> (CommandFrame, u32) {
     let mut invalid = 0;
     let (engine_on, throttle) = if raw.throttle.is_finite() {
         (raw.engine_on, raw.throttle.clamp(0.0, 1.0))
@@ -283,16 +310,20 @@ pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u
         invalid += 1;
         (false, 0.0)
     };
-    let mut axis = |x: f64| {
+    let mut axis = |x: f64, max: f64| {
         if x.is_finite() {
-            x.clamp(-max_gimbal, max_gimbal)
+            x.clamp(-max, max)
         } else {
             invalid += 1;
             0.0
         }
     };
-    let gimbal_pitch_rad = axis(raw.gimbal_pitch_rad);
-    let gimbal_yaw_rad = axis(raw.gimbal_yaw_rad);
+    let gimbal_pitch_rad = axis(raw.gimbal_pitch_rad, lim.max_gimbal);
+    let gimbal_yaw_rad = axis(raw.gimbal_yaw_rad, lim.max_gimbal);
+    let fin_deflection_rad = raw.fin_deflection_rad.map(|d| axis(d, lim.max_fin_rad));
+    // The masks fit their field: `low_bits(_, 16)` <= u16::MAX, `(_, 8)` <= u8::MAX.
+    let engine_mask = raw.engine_mask & low_bits(lim.n_engines, u16::BITS) as u16;
+    let rcs_mask = raw.rcs_mask & low_bits(lim.n_rcs, u8::BITS) as u8;
     (
         CommandFrame {
             engine_on,
@@ -300,8 +331,31 @@ pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u
             gimbal_pitch_rad,
             gimbal_yaw_rad,
             gear: raw.gear,
+            engine_mask,
+            rcs_mask,
+            fins_deploy: raw.fins_deploy,
+            fin_deflection_rad,
         },
         invalid,
+    )
+}
+
+/// Sanitizes an FSW command for the single-engine M1 vehicle:
+/// [`sanitize_command_ext`] with one engine, no RCS and no grid fins.
+///
+/// - non-finite throttle: engine off, throttle 0, +1 to the counter;
+/// - non-finite gimbal: 0, +1 to the counter per axis;
+/// - finite out-of-range values: clamp (throttle in [0, 1], gimbal in
+///   [-max_gimbal, max_gimbal]) without counting.
+pub fn sanitize_command(raw: &CommandFrame, max_gimbal: f64) -> (CommandFrame, u32) {
+    sanitize_command_ext(
+        raw,
+        &CommandLimits {
+            max_gimbal,
+            n_engines: 1,
+            n_rcs: 0,
+            max_fin_rad: 0.0,
+        },
     )
 }
 
@@ -348,6 +402,9 @@ fn merge(dst: &mut SensorFrame, src: &SensorFrame) {
     }
     if src.gear.is_some() {
         dst.gear = src.gear;
+    }
+    if src.fins.is_some() {
+        dst.fins = src.fins;
     }
 }
 
@@ -902,7 +959,7 @@ impl Simulation {
             gimbal_yaw: ctx.cmd.gimbal_yaw_rad,
             engine_on: ctx.cmd.engine_on,
             mode: ctx.status.mode.code(),
-            fault_code: u32::from(ctx.status.fault_code),
+            fault_code: ctx.status.fault_code,
             fault_active: self
                 .scenario
                 .faults
@@ -1008,6 +1065,13 @@ impl Simulation {
         let mut gear_act = self.vehicle.gear_actuator(self.scenario.initial.gear_pos);
         gear_act.set_lock_failure(self.gear_lock_fails);
         let max_gimbal = gimbal.max_angle;
+        // Single centre engine, no RCS, no grid fins (M1 vehicle).
+        let limits = CommandLimits {
+            max_gimbal,
+            n_engines: 1,
+            n_rcs: 0,
+            max_fin_rad: 0.0,
+        };
         let gear_cfg = &self.vehicle.landing_gear;
         let (leg_max_load, impact_speed) = (
             gear_cfg.leg_max_load_n,
@@ -1126,7 +1190,7 @@ impl Simulation {
             if tick.is_multiple_of(sc.fsw) {
                 let raw = fsw.step(ns_at(tick, sc.hz), &pending);
                 pending = SensorFrame::default();
-                let (c, n) = sanitize_command(&raw, max_gimbal);
+                let (c, n) = sanitize_command_ext(&raw, &limits);
                 ctx.cmd = c;
                 ctx.invalid = ctx.invalid.saturating_add(n);
                 ctx.status = fsw.status();
@@ -1414,6 +1478,7 @@ mod tests {
                 gimbal_pitch_rad: 2.0,
                 gimbal_yaw_rad: -2.0,
                 gear: GearCommand::Stow,
+                ..CommandFrame::SAFE
             },
             max,
         );
@@ -1434,11 +1499,80 @@ mod tests {
                 gimbal_pitch_rad: f64::NAN,
                 gimbal_yaw_rad: f64::NEG_INFINITY,
                 gear: GearCommand::Stow,
+                ..CommandFrame::SAFE
             },
             max,
         );
         assert_eq!(n, 3);
         assert_eq!(c, CommandFrame::SAFE);
+    }
+
+    #[test]
+    fn sanitize_ext_masks_and_clamps_m2_fields() {
+        let lim = CommandLimits {
+            max_gimbal: 0.0873,
+            n_engines: 9,
+            n_rcs: 8,
+            max_fin_rad: 20f64.to_radians(),
+        };
+        let raw = CommandFrame {
+            engine_on: true,
+            throttle: 0.7,
+            engine_mask: 0xFFFF,
+            rcs_mask: 0xFF,
+            fins_deploy: true,
+            fin_deflection_rad: [f64::NAN, 1.0, -1.0, 0.1],
+            ..CommandFrame::SAFE
+        };
+        let (c, n) = sanitize_command_ext(&raw, &lim);
+        assert_eq!(n, 1);
+        assert_eq!(c.engine_mask, 0x01FF);
+        assert_eq!(c.rcs_mask, 0xFF);
+        assert!(c.fins_deploy);
+        let m = 20f64.to_radians();
+        assert_eq!(c.fin_deflection_rad, [0.0, m, -m, 0.1]);
+        assert!((m - 0.3491).abs() < 1e-4);
+        assert_eq!((c.engine_on, c.throttle), (true, 0.7));
+        // Bits above the configured counts are cleared without counting.
+        let (c, n) = sanitize_command_ext(
+            &CommandFrame {
+                engine_mask: 0xFE00,
+                rcs_mask: 0xF0,
+                ..CommandFrame::SAFE
+            },
+            &CommandLimits { n_rcs: 4, ..lim },
+        );
+        assert_eq!((c.engine_mask, c.rcs_mask, n), (0, 0, 0));
+    }
+
+    #[test]
+    fn legacy_sanitize_keeps_centre_engine_only() {
+        let raw = CommandFrame {
+            engine_on: true,
+            throttle: 0.5,
+            gimbal_pitch_rad: 0.01,
+            engine_mask: 0xFFFF,
+            rcs_mask: 0xFF,
+            fins_deploy: true,
+            fin_deflection_rad: [0.1, -0.2, 0.3, -0.4],
+            ..CommandFrame::SAFE
+        };
+        let g = 0.1;
+        let (c, n) = sanitize_command(&raw, g);
+        assert_eq!(n, 0);
+        assert_eq!((c.engine_mask, c.rcs_mask), (1, 0));
+        assert_eq!(c.fin_deflection_rad, [0.0; 4]);
+        assert_eq!(
+            (c.engine_on, c.throttle, c.gimbal_pitch_rad),
+            (true, 0.5, 0.01)
+        );
+        let lim = CommandLimits {
+            max_gimbal: g,
+            n_engines: 1,
+            n_rcs: 0,
+            max_fin_rad: 0.0,
+        };
+        assert_eq!(sanitize_command_ext(&raw, &lim), (c, n));
     }
 
     #[test]
@@ -1518,5 +1652,28 @@ mod tests {
         assert_eq!(dst.gear, Some(gear));
         merge(&mut dst, &SensorFrame::default());
         assert_eq!(dst.gear, Some(gear));
+        assert_eq!(dst.fins, None);
+        let fins = |d| msgs::FinReport {
+            deploy: d,
+            deflection_rad: [0.0, 0.1, -0.1, 0.2],
+        };
+        merge(
+            &mut dst,
+            &SensorFrame {
+                fins: Some(fins(0.5)),
+                ..SensorFrame::default()
+            },
+        );
+        assert_eq!(dst.fins, Some(fins(0.5)));
+        merge(
+            &mut dst,
+            &SensorFrame {
+                fins: Some(fins(1.0)),
+                ..SensorFrame::default()
+            },
+        );
+        assert_eq!(dst.fins, Some(fins(1.0)));
+        merge(&mut dst, &SensorFrame::default());
+        assert_eq!((dst.fins, dst.gear), (Some(fins(1.0)), Some(gear)));
     }
 }
