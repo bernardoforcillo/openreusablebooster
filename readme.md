@@ -152,11 +152,11 @@ Measured on an RTX 5050 Laptop GPU (Vulkan, driver 610.71) and a 16-thread CPU, 
 | gpu | obs | 65536 | 6.28 M | 126 M |
 | gpu | none | 65536 | 19.6 M | 392 M |
 | gpu | state | 65536 | 3.04 M | 61 M |
-| gpu | obs (contact) | 65536 | 1.15 M | 23 M |
+| gpu | obs (contact) | 65536 | 1.06 M | 21 M |
 | cpu | obs | 1024 | 0.22 M | 4.4 M |
 | cpu | obs | 4096 | 0.24 M | 4.8 M |
 
-The contact row runs every env in contact sub-steps in every tick.
+The contact row runs every env in contact sub-steps in every tick; it is the median of 3 unprofiled runs (1.055 M, 1.062 M and 1.086 M env-steps/s).
 
 ## ORB Lab task API
 
@@ -219,6 +219,62 @@ cargo run --release -p orb-lab -- bench [--task Landing-v0] [--policy heuristic|
 `rollout` runs one episode per env and prints the landing rate, the mean return and length, the mean reward terms and the end reasons. `bench` measures env-steps per second through the full `VecEnv` (managers, physics, events, auto-reset and readback; the policy runs outside the timer), with `read_signals` off.
 
 **Measured throughput.** The bench measures steady state. With `--warmup auto` it first steps until every env has ended one episode, then staggers the episode starts uniformly over one mean episode length, so ends arrive at a constant rate during the 200 timed steps. After each row it prints a `# steady state` line with the warmup length, the mean episode length, the expected resets `N·steps/mean_len` and the expected contact share (the share of env-steps after first ground contact, from the first episodes). A row counts as steady state only when its `resets` lie within 0.5-1.5 times the expected resets; the contact share is shown next to its expectation.
+
+The spec target (decision 8) is at least 2 M env-steps/s for `Landing-v0` at N = 65536 on the RTX 5050. Three runs of `orb-lab bench --backend gpu --task Landing-v0 --policy heuristic --scenario flight --n 65536`, back to back, give a median of **2.31 M env-steps/s**:
+
+```
+gpu,Landing-v0,heuristic,flight,65536,20,200,5.8477,2241440,7252,0.217
+# steady state n=65536: warmup 4802 steps, mean_len 1796.0, expected resets 7298, expected contact_share 0.215
+gpu,Landing-v0,heuristic,flight,65536,20,200,5.6734,2310288,7252,0.217
+# steady state n=65536: warmup 4802 steps, mean_len 1796.0, expected resets 7298, expected contact_share 0.215
+gpu,Landing-v0,heuristic,flight,65536,20,200,5.6291,2328479,7252,0.217
+# steady state n=65536: warmup 4802 steps, mean_len 1796.0, expected resets 7298, expected contact_share 0.215
+```
+
+Every row is steady state: 7252 resets against 7298 expected (0.99), a mean episode length of 1796.0 steps against 1802.8 from `orb-lab rollout --backend gpu --n 1024 --no-curriculum` (0.4 % apart), and a contact share of 0.217 against 0.215. The gate is a slow test (about ten minutes, release build and GPU only):
+
+```bash
+ORB_REQUIRE_GPU=1 cargo test --release -p orb-lab --test throughput -- --include-ignored
+```
+
+The RTX 5050 Laptop GPU is power-capped (`nvidia-smi` reports a 24 W limit), so its SM clock moves from run to run: the `nvidia-smi` samples taken between these runs read from 180 MHz to 2145 MHz, against a 3090 MHz maximum. The tables below are medians where they say so, and single runs otherwise.
+
+Per-lever A/B at N = 65536, heuristic flight: each config is the median of 3 runs, interleaved round-robin (round 1 runs every config once, then rounds 2 and 3). The second round ran slower for every config (the reference measured 1.67 M in it, against 2.25 M and 2.22 M in rounds 1 and 3), so the medians mostly come from rounds 1 and 3. Every row is steady state, with the gate rows' resets, mean length and contact share.
+
+| Config | Flags | env-steps/s (median of 3) | vs full |
+|---|---|---|---|
+| full | (default) | 2.22 M | 1.00 |
+| no gate | `--no-stage-gate` | 2.24 M | 1.01 |
+| no split | `--no-split` | 1.10 M | 0.50 |
+| neither | `--no-split --no-stage-gate` | 1.06 M | 0.48 |
+| host managers | `--managers host` | 2.09 M | 0.94 |
+| 5b baseline | `--managers host --no-split --no-stage-gate` | 1.11 M | 0.50 |
+| signals | `--read-signals` | 1.97 M | 0.89 |
+
+Split scheduling doubles the throughput. With the split on, the stage gate makes no measurable difference here, since the split already keeps the contact sub-steps out of the free-flight warps. The device managers gain 6 % over the host managers, and reading the 24 signals every step costs 11 %. In the all-contact scenario (`--scenario contact --n 65536`) the median of 3 is 1.08 M env-steps/s (1081875, 1092994 and 1056258), above the 1.02 M of Piano 5b.
+
+All N, one run each (the 65536 heuristic rows are single runs too, next to the medians above). Expected resets and contact share come from each row's `# steady state` line:
+
+| Policy | Scenario | N | env-steps/s | resets (expected) | contact share (expected) |
+|---|---|---|---|---|---|
+| heuristic | flight | 1024 | 0.23 M | 105 (114) | 0.208 (0.215) |
+| heuristic | flight | 4096 | 0.66 M | 438 (455) | 0.215 (0.215) |
+| heuristic | flight | 16384 | 1.69 M | 1784 (1823) | 0.215 (0.216) |
+| heuristic | flight | 65536 | 2.14 M | 7252 (7298) | 0.217 (0.215) |
+| heuristic | contact | 1024 | 0.21 M | 2048 (2048) | 0.923 (0.923) |
+| heuristic | contact | 4096 | 0.63 M | 8192 (8192) | 0.923 (0.923) |
+| heuristic | contact | 16384 | 0.88 M | 32768 (32768) | 0.923 (0.923) |
+| heuristic | contact | 65536 | 1.07 M | 131072 (131072) | 0.923 (0.923) |
+| random | flight | 1024 | 0.53 M | 175 (173) | 0.001 (0.001) |
+| random | flight | 4096 | 0.90 M | 653 (696) | 0.001 (0.001) |
+| random | flight | 16384 | 2.16 M | 2732 (2794) | 0.001 (0.001) |
+| random | flight | 65536 | 3.51 M | 10802 (11163) | 0.001 (0.001) |
+| random | contact | 1024 | 0.18 M | 18949 (19065) | 0.144 (0.147) |
+| random | contact | 4096 | 0.58 M | 75929 (75876) | 0.145 (0.146) |
+| random | contact | 16384 | 0.81 M | 303846 (303882) | 0.145 (0.145) |
+| random | contact | 65536 | 1.05 M | 1215373 (1214930) | 0.145 (0.145) |
+
+The random policy crashes early (mean length about 1175 steps in flight, 10.8 in contact) and hardly ever reaches contact sub-steps in flight, so its flight rows run faster. On the CPU backend (16 threads, one run each) heuristic flight measures 38,482 env-steps/s at N = 1024 and 38,945 at N = 4096.
 
 **Heuristic baseline.** The scripted heuristic policy (`--policy heuristic`, a stateless PD controller with a constant-deceleration braking law and a lateral position loop) lands `Landing-v0` in 0.608 of the episodes (623/1024) and `Landing-Hard-v0` in 0.080 (82/1024), on the GPU, N = 1024, seed 7, curriculum off (`orb-lab rollout --backend gpu --n 1024 --no-curriculum`). The slow tests that check the CPU backend's rate and its agreement with the GPU (within 0.05) take about five minutes and are left out of the default gate:
 
