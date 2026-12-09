@@ -216,7 +216,7 @@ cargo run --release -p orb-lab -- bench [--task Landing-v0] [--policy heuristic|
     [--profile] [--managers auto|host|device] [--no-split] [--no-stage-gate] [--read-signals]
 ```
 
-`rollout` runs one episode per env and prints the landing rate, the mean return and length, the mean reward terms and the end reasons. `bench` measures env-steps per second through the full `VecEnv` (policy, managers, physics, auto-reset and readback), with `read_signals` off.
+`rollout` runs one episode per env and prints the landing rate, the mean return and length, the mean reward terms and the end reasons. `bench` measures env-steps per second through the full `VecEnv` (managers, physics, events, auto-reset and readback; the policy runs outside the timer), with `read_signals` off.
 
 **Measured throughput.** The bench measures steady state. With `--warmup auto` it first steps until every env has ended one episode, then staggers the episode starts uniformly over one mean episode length, so ends arrive at a constant rate during the 200 timed steps. After each row it prints a `# steady state` line with the warmup length, the mean episode length, the expected resets `N·steps/mean_len` and the expected contact share (the share of env-steps after first ground contact, from the first episodes). A row counts as steady state only when its `resets` lie within 0.5-1.5 times the expected resets; the contact share is shown next to its expectation.
 

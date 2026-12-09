@@ -542,3 +542,47 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Zero actions after a fixed sleep.
+    struct SlowPolicy(Duration);
+
+    impl Policy for SlowPolicy {
+        fn act(&mut self, _obs: &[f32], actions: &mut [f32]) -> Result<(), LabError> {
+            std::thread::sleep(self.0);
+            actions.fill(0.0);
+            Ok(())
+        }
+    }
+
+    /// The bench's env-steps/s exclude the policy: `BenchLoop::step` times
+    /// only `env.step`. With the policy inside the timer the returned
+    /// seconds would include the sleep, and `dt + sleep` would exceed the
+    /// wall time of the whole call.
+    #[test]
+    fn bench_step_times_the_env_step_without_the_policy() {
+        let sleep = Duration::from_millis(50);
+        let env = VecEnv::new(
+            TaskConfig::builtin("Landing-v0").unwrap(),
+            4,
+            Backend::Cpu,
+            7,
+        )
+        .unwrap();
+        let mut b = BenchLoop::new(env, Box::new(SlowPolicy(sleep)));
+        b.env.reset_all(&mut b.out).unwrap();
+        for _ in 0..3 {
+            let t = Instant::now();
+            let dt = b.step().unwrap();
+            let wall = t.elapsed().as_secs_f64();
+            assert!(
+                dt + sleep.as_secs_f64() <= wall,
+                "timed {dt} s of a {wall} s step with a {sleep:?} policy"
+            );
+        }
+    }
+}
