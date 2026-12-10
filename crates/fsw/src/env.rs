@@ -1,8 +1,8 @@
 //! Environment known on board: rotating spherical Earth, J2 gravity, US76
-//! atmosphere in the first 20 km and the pad ENU frame.
+//! atmosphere (to 86 km plus an isothermal tail) and the pad ENU frame.
 //!
 //! The formulas repeat those of the simulator models (`PointMassJ2`,
-//! `UsStd1976`, `earth::enu_basis`): the FSW cannot depend on
+//! `Us76Extended`, `earth::enu_basis`): the FSW cannot depend on
 //! `sim-models`, and Task 5 compares the two sides numerically.
 
 use crate::math::{Mat3, Quat, Vec3};
@@ -26,8 +26,6 @@ const T0: f64 = 288.15;
 const LAPSE0: f64 = -0.0065;
 /// Base of the tropopause (geopotential altitude), m.
 const H_TROPO: f64 = 11_000.0;
-/// Upper limit of the model (geopotential altitude), m.
-const H_MAX: f64 = 20_000.0;
 
 /// Gravity (point mass plus J2) in ECEF, m/s^2. Same formula as
 /// `PointMassJ2::accel_i`: the field is axisymmetric, so it holds in
@@ -60,10 +58,27 @@ pub struct Atmo {
     pub speed_of_sound: f64,
 }
 
+/// Base of the stratosphere layer above the isothermal 11-20 km one
+/// (geopotential altitude), m. The two lower branches end here.
+const H_20: f64 = 20_000.0;
+/// Top of the US76 layers (geopotential altitude, 86 km geometric), m.
+const H_TOP: f64 = 84_852.0;
+/// US76 layers above 20 km: (base geopotential altitude m, lapse rate K/m).
+/// Each layer ends at the base of the next one, the last at `H_TOP`.
+const UPPER_LAYERS: [(f64, f64); 5] = [
+    (20_000.0, 0.001),
+    (32_000.0, 0.0028),
+    (47_000.0, 0.0),
+    (51_000.0, -0.0028),
+    (71_000.0, -0.002),
+];
+
 /// US Standard 1976 atmosphere at the GEOMETRIC altitude `alt_m`, converted to
-/// geopotential with `RE·z/(RE+z)`. Only the 0–11 km and 11–20 km layers
-/// (geopotential): out of range the altitude is saturated at 0 and at 20 km, and NaN gives
-/// 0, so the values are always finite.
+/// geopotential with `RE·z/(RE+z)`. US76 layers up to 84 852 m geopotential
+/// (86 km geometric), then an isothermal exponential tail at the temperature of
+/// the top of the last layer, with scale height `R_AIR·T/G0`. The geometric
+/// altitude is saturated to `[0, 1e7]` m and NaN gives 0, so the values are
+/// always finite.
 pub fn atmosphere(alt_m: f64) -> Atmo {
     let h = if alt_m.is_nan() {
         0.0
@@ -71,16 +86,18 @@ pub fn atmosphere(alt_m: f64) -> Atmo {
         // The geometric altitude is saturated before the conversion, which loses
         // meaning for z <= -RE and gives NaN for infinite z.
         let z = alt_m.clamp(0.0, 1.0e7);
-        (RE * z / (RE + z)).clamp(0.0, H_MAX)
+        (RE * z / (RE + z)).max(0.0)
     };
     let expo = -G0 / (R_AIR * LAPSE0);
     let (temperature, pressure) = if h <= H_TROPO {
         let t = T0 + LAPSE0 * h;
         (t, P0 * libm::pow(t / T0, expo))
-    } else {
+    } else if h <= H_20 {
         let t11 = T0 + LAPSE0 * H_TROPO;
         let p11 = P0 * libm::pow(t11 / T0, expo);
         (t11, p11 * libm::exp(-G0 * (h - H_TROPO) / (R_AIR * t11)))
+    } else {
+        upper_atmosphere(h)
     };
     Atmo {
         pressure,
@@ -88,6 +105,36 @@ pub fn atmosphere(alt_m: f64) -> Atmo {
         temperature,
         speed_of_sound: libm::sqrt(GAMMA * R_AIR * temperature),
     }
+}
+
+/// Temperature and pressure above 20 km geopotential (`h > H_20`). The base
+/// values of each layer are recomputed at every call with the same formulas and
+/// in the same order as the simulator `UsStd1976`; above `H_TOP` the isothermal
+/// tail of `Us76Extended`.
+fn upper_atmosphere(h: f64) -> (f64, f64) {
+    let expo = -G0 / (R_AIR * LAPSE0);
+    let t11 = T0 + LAPSE0 * H_TROPO;
+    let p11 = P0 * libm::pow(t11 / T0, expo);
+    let mut tb = t11;
+    let mut pb = p11 * libm::exp(-G0 * (H_20 - H_TROPO) / (R_AIR * t11));
+    for (i, &(hb, lapse)) in UPPER_LAYERS.iter().enumerate() {
+        let top = UPPER_LAYERS.get(i + 1).map_or(H_TOP, |l| l.0);
+        let dh = top.min(h) - hb;
+        let t_end = tb + lapse * dh;
+        let p_end = if lapse == 0.0 {
+            pb * libm::exp(-G0 * dh / (R_AIR * tb))
+        } else {
+            pb * libm::pow(t_end / tb, -G0 / (R_AIR * lapse))
+        };
+        if h <= top {
+            return (t_end, p_end);
+        }
+        tb = t_end;
+        pb = p_end;
+    }
+    // Isothermal tail above H_TOP: scale height R_AIR * T / G0.
+    let scale_height = R_AIR * tb / G0;
+    (tb, pb * libm::exp(-(h - H_TOP) / scale_height))
 }
 
 /// Pad ENU frame, fixed to the Earth, on the sphere of radius `RE`.
@@ -181,23 +228,107 @@ mod tests {
 
     #[test]
     fn atmosphere_out_of_range_is_finite() {
-        for h in [-500.0, 30_000.0, f64::NAN] {
+        for h in [-500.0, 30_000.0, 2.0e5, 1.0e9, f64::INFINITY, f64::NAN] {
             let a = atmosphere(h);
             assert!(a.pressure.is_finite() && a.density.is_finite() && a.density >= 0.0);
+            assert!(a.temperature.is_finite() && a.speed_of_sound.is_finite());
         }
     }
 
     #[test]
     fn atmosphere_clamps_to_edges() {
         assert_eq!(atmosphere(-500.0), atmosphere(0.0));
-        let top = atmosphere(RE * 20_000.0 / (RE - 20_000.0));
-        for h in [30_000.0, 1e9, f64::INFINITY] {
-            let a = atmosphere(h);
-            assert!((a.pressure / top.pressure - 1.0).abs() < 1e-12);
+        // The geometric altitude is saturated at 1e7 m.
+        for h in [1e9, f64::INFINITY] {
+            assert_eq!(atmosphere(h), atmosphere(1.0e7));
         }
         // US76 at 20 km geopotential: ~5474.9 Pa.
+        let top = atmosphere(RE * 20_000.0 / (RE - 20_000.0));
         assert!((top.pressure / 5474.9 - 1.0).abs() < 5e-4);
         assert_eq!(atmosphere(f64::NAN), atmosphere(0.0));
+    }
+
+    #[test]
+    fn fsw_atmosphere_below_20km_is_unchanged() {
+        // Bits (p, rho, T, a) recorded on the code before the upper layers were added.
+        const GOLDEN: [(f64, [u64; 4]); 5] = [
+            (
+                0.0,
+                [
+                    0x40f8bcd000000000,
+                    0x3ff399999e771772,
+                    0x4072026666666666,
+                    0x407544b42cc9d77c,
+                ],
+            ),
+            (
+                5000.0,
+                [
+                    0x40ea640559ddb11f,
+                    0x3fe790d08a774529,
+                    0x406ff59d597886b6,
+                    0x407408b9c4549364,
+                ],
+            ),
+            (
+                11000.0,
+                [
+                    0x40d62aed67b552c8,
+                    0x3fd758dbb712e41f,
+                    0x406b18bd3b4dc0c6,
+                    0x40727273f5635ac7,
+                ],
+            ),
+            (
+                15000.0,
+                [
+                    0x40c7a7ca83bebb3b,
+                    0x3fc8ed9c09de89f5,
+                    0x406b14cccccccccc,
+                    0x4072711ca539cbf1,
+                ],
+            ),
+            (
+                19999.0,
+                [
+                    0x40b599fc0169644e,
+                    0x3fb6c38352e15e8c,
+                    0x406b14cccccccccc,
+                    0x4072711ca539cbf1,
+                ],
+            ),
+        ];
+        for (z, bits) in GOLDEN {
+            let a = atmosphere(z);
+            let got = [
+                a.pressure.to_bits(),
+                a.density.to_bits(),
+                a.temperature.to_bits(),
+                a.speed_of_sound.to_bits(),
+            ];
+            assert_eq!(got, bits, "z = {z}");
+        }
+    }
+
+    #[test]
+    fn fsw_atmosphere_reaches_the_upper_layers() {
+        let a = atmosphere(50_000.0);
+        assert!(
+            (a.pressure / 79.78 - 1.0).abs() < 5e-3,
+            "p50 = {}",
+            a.pressure
+        );
+        assert!(
+            (a.density / 1.027e-3 - 1.0).abs() < 5e-3,
+            "rho50 = {}",
+            a.density
+        );
+        let a = atmosphere(100_000.0);
+        assert!(
+            (a.density / 5.79e-7 - 1.0).abs() < 1e-2,
+            "rho100 = {}",
+            a.density
+        );
     }
 
     #[test]
