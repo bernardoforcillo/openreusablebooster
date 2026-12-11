@@ -56,26 +56,35 @@
 //!   `-foot_below_nozzle_m`), the FSW landing reference. The radar altimeter
 //!   stays at the nozzle exit and measures its altitude
 //!   (`Truth::nozzle_altitude`).
+//! - Dispersions (`[dispersions]`): `thrust_scale` multiplies the engine
+//!   thrust and flow rate, `aero_scale` the body and gear aerodynamic loads.
+//!   A scale of exactly 1.0 is skipped (no multiplication), so runs without
+//!   dispersions are bit-identical to the unscaled loop.
+//! - Load peaks ([`Peaks`]): dynamic pressure, heating proxy and specific
+//!   force of the true state at the start of every tick, plus the final
+//!   state of the run, so every telemetry row is at or below them.
 
 use crate::contact::{
     CONTACT_SUBSTEP_GATE_M, ContactMonitor, ContactObs, FeetLoads, GearSnapshot, contact_substeps,
     feet_loads, friction_roll_lambda_max, ground_rate_deg_s, ground_speed, probe_check, tilt_deg,
 };
 use crate::dynamics::{Loads, derivatives};
+use crate::initial::{PadGeometry, earth_rate, initial_pose};
 use crate::integrator::rk4_step;
-use crate::scenario::{Scenario, ScenarioError};
+use crate::scenario::{MissionProfileCfg, Scenario, ScenarioError};
 use crate::state::RigidBodyState;
 use crate::telemetry::{Telemetry, TelemetryRow};
 use msgs::{
-    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, NavEstimate, SensorFrame, TimeNs,
+    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, MissionProfile, NavEstimate,
+    SensorFrame, TimeNs,
 };
-use nalgebra::{Matrix3, Quaternion, Rotation3, Unit, UnitQuaternion, Vector3};
+use nalgebra::{Matrix3, Quaternion, Rotation3, UnitQuaternion, Vector3};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use sim_models::env::earth::{
     OMEGA_EARTH, RE, eci_to_ecef, enu_basis, geodetic_to_ecef, geometric_to_geopotential,
 };
-use sim_models::env::{Atmosphere, ConstantWind, Gravity, PointMassJ2, UsStd1976, Vacuum, Wind};
+use sim_models::env::{Atmosphere, ConstantWind, Gravity, PointMassJ2, Us76Extended, Vacuum, Wind};
 use sim_models::faults::{
     DegradedEngine, ExtraNoise, FAULT_NOISE_SEED_ID, FaultSpec, FaultedSensor, SensorFaultMode,
 };
@@ -89,6 +98,39 @@ use std::fmt;
 
 /// Air-relative velocity below which the aerodynamic forces are zero, m/s.
 pub const MIN_AIRSPEED: f64 = 1e-3;
+
+/// Sutton-Graves stagnation heating constant for air, SI units
+/// (`q = K sqrt(rho / R_n) v^3`, W/m^2).
+pub const HEAT_K_SUTTON_GRAVES: f64 = 1.7415e-4;
+/// Nose radius of the heating proxy, m.
+pub const HEAT_NOSE_RADIUS_M: f64 = 1.0;
+
+/// Sutton-Graves stagnation heating proxy, W/m^2, at density `density`
+/// (kg/m^3) and air-relative speed `speed` (m/s).
+pub fn heat_proxy(density: f64, speed: f64) -> f64 {
+    HEAT_K_SUTTON_GRAVES * (density / HEAT_NOSE_RADIUS_M).sqrt() * speed * speed * speed
+}
+
+/// Largest loads of a run, from the true state (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Peaks {
+    /// Dynamic pressure `0.5 rho |v_air|^2`, Pa.
+    pub max_q_pa: f64,
+    /// Heating proxy ([`heat_proxy`]), W/m^2.
+    pub max_heat_w_m2: f64,
+    /// Norm of the specific force (non-gravitational forces / mass), m/s^2.
+    pub max_specific_force_mps2: f64,
+}
+
+impl Peaks {
+    /// Folds in the loads `fz` and the specific force norm of one state.
+    /// NaN values are ignored (`f64::max`).
+    fn update(&mut self, fz: &TickForces, specific_force: f64) {
+        self.max_q_pa = self.max_q_pa.max(fz.q_pa);
+        self.max_heat_w_m2 = self.max_heat_w_m2.max(fz.heat_w_m2);
+        self.max_specific_force_mps2 = self.max_specific_force_mps2.max(specific_force);
+    }
+}
 
 #[derive(Debug)]
 pub enum SimError {
@@ -194,6 +236,8 @@ pub struct RunResult {
     /// Minimum `onset_s` among the faults with `onset_s` <= the final time of the run.
     pub fault_onset_t: Option<f64>,
     pub end_state: EndState,
+    /// Largest loads of the run.
+    pub peaks: Peaks,
 }
 
 /// Aerodynamic loads in body axes.
@@ -423,12 +467,14 @@ pub struct SimModels {
 
 impl SimModels {
     /// Default models: mass, engine, aerodynamics and sensors from the vehicle;
-    /// US76 atmosphere (vacuum if `env.atmosphere = false`), J2 gravity and
-    /// constant wind from the scenario.
+    /// US76 atmosphere with the isothermal tail above 86 km
+    /// ([`Us76Extended`], identical to `UsStd1976` below it; vacuum if
+    /// `env.atmosphere = false`), J2 gravity and constant wind from the
+    /// scenario.
     pub fn from_config(vehicle: &VehicleConfig, scenario: &Scenario) -> Result<Self, SimError> {
         let aero = vehicle.aero().map_err(SimError::InvalidVehicle)?;
         let atmosphere: Box<dyn Atmosphere> = if scenario.env.atmosphere {
-            Box::new(UsStd1976)
+            Box::new(Us76Extended)
         } else {
             Box::new(Vacuum)
         };
@@ -535,6 +581,12 @@ struct TickForces {
     mach: f64,
     /// The tick's flow rate exhausts the propellant.
     exhausts: bool,
+    /// Dynamic pressure of the state, Pa.
+    q_pa: f64,
+    /// Total angle of attack of the state, deg (0 below `MIN_AIRSPEED`).
+    aoa_deg: f64,
+    /// Heating proxy of the state, W/m^2.
+    heat_w_m2: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -729,34 +781,22 @@ impl Simulation {
         std::array::from_fn(|i| self.point_altitude(s, cg_x, &self.gear.foot_body(i, pos)))
     }
 
-    /// Initial state in ECI (= ECEF at t = 0).
+    /// Initial state in ECI (= ECEF at t = 0), from [`initial_pose`].
     ///
-    /// Attitude: at tilt 0 the body has +x = Up, +y = East, +z = North; the nose is
-    /// then tilted by `tilt_deg` towards the azimuth `tilt_azimuth_deg` (from north
-    /// towards east). `omega_b` is taken as is, as the inertial
+    /// Attitude `tilt`: at tilt 0 the body has +x = Up, +y = East, +z = North;
+    /// the nose is then tilted by `tilt_deg` towards the azimuth
+    /// `tilt_azimuth_deg` (from north towards east). `prograde`/`retrograde`:
+    /// body +x along/against the air-relative velocity. `frame` selects the
+    /// pad or the local ENU basis. `omega_b` is taken as is, as the inertial
     /// angular velocity.
     pub fn initial_state(&self) -> RigidBodyState {
         let i = &self.scenario.initial;
-        let b = enu_basis(self.pad_lat, self.pad_lon);
-        let (e, n, u) = (
-            b.column(0).into_owned(),
-            b.column(1).into_owned(),
-            b.column(2).into_owned(),
-        );
-        let pos = if i.offset_en_m == [0.0, 0.0] {
-            geodetic_to_ecef(self.pad_lat, self.pad_lon, i.alt_m)
-        } else {
-            let [de, dn] = i.offset_en_m;
-            (self.pad_origin + e * de + n * dn).normalize() * (RE + i.alt_m)
+        let pad = PadGeometry {
+            lat: self.pad_lat,
+            lon: self.pad_lon,
+            origin_ecef: self.pad_origin,
         };
-        let vel = b * Vector3::from(i.vel_enu_mps) + earth_rate().cross(&pos);
-        let q0 = UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(
-            Matrix3::from_columns(&[u, e, n]),
-        ));
-        let az = i.tilt_azimuth_deg.to_radians();
-        let h = n * az.cos() + e * az.sin();
-        let axis = Unit::new_normalize(u.cross(&h));
-        let att = UnitQuaternion::from_axis_angle(&axis, i.tilt_deg.to_radians()) * q0;
+        let (pos, vel, att) = initial_pose(i, self.scenario.env.wind_enu_mps, &pad);
         RigidBodyState {
             pos_i: pos,
             vel_i: vel,
@@ -797,7 +837,7 @@ impl Simulation {
                 aoa: 0.0,
             };
         }
-        aero_loads(
+        let mut a = aero_loads(
             self.models.aero.as_ref(),
             gear,
             &v_rel_b,
@@ -805,7 +845,29 @@ impl Simulation {
             air.speed_of_sound,
             self.vehicle.geometry.ref_area,
             cg_x,
-        )
+        );
+        let k = self.scenario.dispersions.aero_scale;
+        if k != 1.0 {
+            // Body and gear aero together: the gear increment is in `a`.
+            a.force_b *= k;
+            a.torque_b *= k;
+        }
+        a
+    }
+
+    /// Dynamic pressure (Pa), total angle of attack (deg) and heating proxy
+    /// (W/m^2) of state `s` in the air `air`, unscaled by the dispersions.
+    fn flight_loads(s: &RigidBodyState, air: &Air) -> (f64, f64, f64) {
+        let v = air.v_rel_i.norm();
+        let q = 0.5 * air.density * v * v;
+        let aoa_deg = if v >= MIN_AIRSPEED && v.is_finite() {
+            // atan2 keeps full precision near 0 and 180 deg.
+            let vb = s.att_ib.inverse_transform_vector(&air.v_rel_i);
+            vb.y.hypot(vb.z).atan2(vb.x).to_degrees()
+        } else {
+            0.0
+        };
+        (q, aoa_deg, heat_proxy(air.density, v))
     }
 
     /// Loads with the actual throttle `throttle` (0 = off) and the gear
@@ -827,6 +889,12 @@ impl Simulation {
             .engine
             .output_at(t, throttle, air.pressure, s.prop_mass);
         let (mut thrust, mut mdot) = (out.thrust.max(0.0), out.mdot.max(0.0));
+        let ks = self.scenario.dispersions.thrust_scale;
+        if ks != 1.0 {
+            // Engine 0 dispersion: thrust and flow rate together (same Isp).
+            thrust *= ks;
+            mdot *= ks;
+        }
         let prop = s.prop_mass.max(0.0);
         let exhausts = mdot > 0.0 && mdot * dt >= prop;
         if exhausts {
@@ -838,6 +906,7 @@ impl Simulation {
         let (thrust_f_b, thrust_t_b) = thrust_loads(thrust, gimbal, mp.cg_x);
         let a = self.aero_at(s, &air, mp.cg_x, &self.gear.aero(gear.pos));
         let feet = feet_loads(s, mp.cg_x, &self.gear, gear);
+        let (q_pa, aoa_deg, heat_w_m2) = Self::flight_loads(s, &air);
         TickForces {
             nongrav_b: thrust_f_b + a.force_b + feet.force_b,
             feet,
@@ -847,6 +916,9 @@ impl Simulation {
             thrust,
             mach: a.mach,
             exhausts,
+            q_pa,
+            aoa_deg,
+            heat_w_m2,
         }
     }
 
@@ -934,6 +1006,14 @@ impl Simulation {
         (p, v, q)
     }
 
+    /// Mission profile flown by the scenario.
+    fn mission_profile(&self) -> MissionProfile {
+        match self.scenario.mission.profile {
+            MissionProfileCfg::Landing => MissionProfile::Landing,
+            MissionProfileCfg::Rtls => MissionProfile::Rtls,
+        }
+    }
+
     fn row(&self, t: f64, s: &RigidBodyState, ctx: &LogCtx, fz: &TickForces) -> TelemetryRow {
         let (p, v) = self.enu(t, s);
         let q_ecef_eci = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), -OMEGA_EARTH * t);
@@ -996,6 +1076,26 @@ impl Simulation {
                 .iter()
                 .copied()
                 .fold(f64::INFINITY, f64::min),
+            mission_profile: self.mission_profile().code(),
+            // Single centre engine (bit 0); RCS and grid-fin columns keep
+            // their stowed defaults.
+            engine_mask_cmd: if ctx.cmd.engine_on {
+                u32::from(ctx.cmd.engine_mask)
+            } else {
+                0
+            },
+            engine_lit_mask: u32::from(fz.thrust > 0.0),
+            q_dyn: fz.q_pa,
+            aoa_deg: fz.aoa_deg,
+            heat_proxy: fz.heat_w_m2,
+            downrange_m: p.x.hypot(p.y),
+            dbg_target_e: ctx.debug.target_en_m[0],
+            dbg_target_n: ctx.debug.target_en_m[1],
+            dbg_impact_e: ctx.debug.impact_en_m[0],
+            dbg_impact_n: ctx.debug.impact_en_m[1],
+            dbg_q_peak_pred: ctx.debug.q_peak_pred_pa,
+            dbg_dv_go: ctx.debug.dv_go_mps,
+            dbg_committed: ctx.debug.committed,
             end_reason: 0,
             ..TelemetryRow::default()
         };
@@ -1097,6 +1197,7 @@ impl Simulation {
             peak_leg_load_n: 0.0,
         };
         let mut first_abort_t: Option<f64> = None;
+        let mut peaks = Peaks::default();
         let mut pending = SensorFrame::default();
         let mut rows = Vec::new();
         let mut tick: u64 = 0;
@@ -1128,6 +1229,7 @@ impl Simulation {
                     EndReason::StructuralImpact,
                     &cr,
                     first_abort_t,
+                    peaks,
                 );
             }
         }
@@ -1155,6 +1257,7 @@ impl Simulation {
                     EndReason::Timeout,
                     &cr,
                     first_abort_t,
+                    peaks,
                 );
             }
 
@@ -1170,6 +1273,7 @@ impl Simulation {
                 &ctx.snapshot(),
             );
             let truth = self.truth(t, &st, fz.nongrav_b / mp.mass, ctx.gear);
+            peaks.update(&fz, truth.specific_force_b.norm());
             for (m, run) in self.models.sensors.iter_mut().zip(&mut sensors) {
                 if tick.is_multiple_of(run.slot.every) {
                     let mut f = SensorFrame::default();
@@ -1325,7 +1429,17 @@ impl Simulation {
                     t_next,
                     &ctx.snapshot(),
                 );
-                return self.finish(t_next, &next, &ctx, &fz_n, rows, reason, &cr, first_abort_t);
+                return self.finish(
+                    t_next,
+                    &next,
+                    &ctx,
+                    &fz_n,
+                    rows,
+                    reason,
+                    &cr,
+                    first_abort_t,
+                    peaks,
+                );
             }
 
             st = next;
@@ -1358,7 +1472,7 @@ impl Simulation {
     }
 
     /// Ends the run in state `s` at time `t`: final telemetry row carrying the
-    /// end reason, end state.
+    /// end reason, end state, peaks with the final state folded in.
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
@@ -1370,7 +1484,10 @@ impl Simulation {
         end: EndReason,
         cr: &ContactRun,
         first_abort_t: Option<f64>,
+        mut peaks: Peaks,
     ) -> RunResult {
+        let mass = self.models.mass.properties(s.prop_mass).mass;
+        peaks.update(fz, (fz.nongrav_b / mass).norm());
         let mut row = self.row(t, s, ctx, fz);
         row.end_reason = end.code();
         rows.push(row);
@@ -1395,6 +1512,7 @@ impl Simulation {
                 speed_mps: ground_speed(s),
                 rate_deg_s: ground_rate_deg_s(s),
             },
+            peaks,
         }
     }
 
@@ -1412,10 +1530,6 @@ impl Simulation {
 /// Largest leg normal load, N.
 fn max_load(f: &FeetLoads) -> f64 {
     f.normal_n.iter().copied().fold(0.0, f64::max)
-}
-
-fn earth_rate() -> Vector3<f64> {
-    Vector3::new(0.0, 0.0, OMEGA_EARTH)
 }
 
 /// Linear interpolation between two states (attitude with nlerp).

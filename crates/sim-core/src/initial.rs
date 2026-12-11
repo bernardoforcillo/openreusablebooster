@@ -14,7 +14,8 @@ pub struct PadGeometry {
     pub origin_ecef: Vector3<f64>,
 }
 
-fn earth_rate() -> Vector3<f64> {
+/// Earth rotation vector in ECI/ECEF, rad/s.
+pub(crate) fn earth_rate() -> Vector3<f64> {
     Vector3::new(0.0, 0.0, OMEGA_EARTH)
 }
 
