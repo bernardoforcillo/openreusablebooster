@@ -528,7 +528,7 @@ fn persist(since: &mut Option<TimeNs>, cond: bool, now: TimeNs) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LateralLaw, booster};
+    use crate::config::{LateralLaw, MissionConfig, booster};
     use msgs::NavInit;
     use msgs::fault::*;
     use rand::SeedableRng;
@@ -558,6 +558,7 @@ mod tests {
                 sigma_prop_kg: 50.0,
             },
             lateral: LateralLaw::Cascade,
+            mission: MissionConfig::LANDING,
         }
     }
 
