@@ -12,6 +12,139 @@ use core::fmt;
 /// Maximum number of points of the `ca0(Mach)` table.
 pub const MAX_AERO_POINTS: usize = 16;
 
+/// Maximum number of points of the grid-fin effectiveness table.
+pub const MAX_FIN_EFF_POINTS: usize = 8;
+
+/// Maximum number of engines of the cluster (one bit of the engine mask each).
+pub const MAX_ENGINES: usize = msgs::MAX_ENGINES;
+
+/// Engine set: the centre engine only (engine 0).
+pub const ENGINES_CENTRE: u16 = 0x001;
+/// Engine set: the centre engine plus the outer pair at 0 and 180 deg
+/// (engines 0, 1 and 5), with no net torque.
+pub const ENGINES_THREE: u16 = 0x023;
+/// Engine set: all nine engines (unused by the RTLS plan).
+pub const ENGINES_ALL: u16 = 0x1FF;
+
+/// Engine cluster known on board: engine 0 is the centre engine (on the
+/// axis, the only gimballed one), engines `1..count` sit on the outer ring.
+/// Without a `[cluster]` the vehicle has the single centre engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClusterParams {
+    /// Number of engines, centre included (`1..=MAX_ENGINES`).
+    pub count: usize,
+    /// `(y, z)` of each engine at the nozzle exit plane, body axes, m. The
+    /// first `count` are valid.
+    pub mount_yz: [[f64; 2]; MAX_ENGINES],
+}
+
+impl ClusterParams {
+    /// The single centre engine (a vehicle without `[cluster]`).
+    pub const SINGLE: ClusterParams = ClusterParams {
+        count: 1,
+        mount_yz: [[0.0; 2]; MAX_ENGINES],
+    };
+}
+
+/// One cold-gas RCS thruster: position and unit force direction in body
+/// axes, thrust in N.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RcsThrusterParams {
+    pub pos_b: [f64; 3],
+    pub dir_b: [f64; 3],
+    pub thrust_n: f64,
+}
+
+impl RcsThrusterParams {
+    /// An unused slot.
+    pub const NONE: RcsThrusterParams = RcsThrusterParams {
+        pos_b: [0.0; 3],
+        dir_b: [0.0; 3],
+        thrust_n: 0.0,
+    };
+}
+
+/// Cold-gas RCS: bit `j` of the valve mask is thruster `j`; the first
+/// `count` thrusters are valid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RcsParams {
+    pub thrusters: [RcsThrusterParams; msgs::MAX_RCS_THRUSTERS],
+    pub count: usize,
+    /// Specific impulse of the gas, s.
+    pub isp_s: f64,
+    /// Usable gas at start, kg (counted inside the dry mass).
+    pub gas_kg: f64,
+}
+
+/// Four grid fins at azimuths 0, 90, 180 and 270 deg (from body +y towards
+/// +z). SI units, angles in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FinParams {
+    /// Hinge station from the nozzle, m.
+    pub hinge_x_m: f64,
+    /// Radius of each fin's centre of pressure, m.
+    pub span_radius_m: f64,
+    /// Area of one fin, m^2.
+    pub area_m2: f64,
+    /// Normal-force slope per rad of deflection.
+    pub cn_delta_per_rad: f64,
+    /// Deflection limit, rad.
+    pub max_rad: f64,
+    /// Deflection rate limit, rad/s.
+    pub rate_rad_s: f64,
+    /// First-order time constant of the actuator, s.
+    pub tau_s: f64,
+    /// Duration of the linear deploy latch, s.
+    pub deploy_s: f64,
+    /// Axial drag area of one fully deployed fin, m^2.
+    pub drag_area_m2: f64,
+    /// Mach nodes of the effectiveness table (increasing); the first
+    /// `eff_len` are valid.
+    pub eff_mach: [f64; MAX_FIN_EFF_POINTS],
+    /// Effectiveness at the `eff_mach` nodes.
+    pub eff: [f64; MAX_FIN_EFF_POINTS],
+    pub eff_len: usize,
+}
+
+/// Mission flown by the FSW and its targets, from the scenario `[mission]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MissionConfig {
+    pub profile: msgs::MissionProfile,
+    /// Sea point (east, north) from the pad, m: the aim before commit and
+    /// the divert target.
+    pub target_sea_en_m: [f64; 2],
+    /// Altitude below which the descending vehicle may commit to the pad, m.
+    pub commit_alt_m: f64,
+}
+
+impl MissionConfig {
+    /// M1 landing (the scenario default).
+    pub const LANDING: MissionConfig = MissionConfig {
+        profile: msgs::MissionProfile::Landing,
+        target_sea_en_m: [1000.0, 0.0],
+        commit_alt_m: 60000.0,
+    };
+}
+
+/// Linear interpolation of `(xs, ys)` saturated at the end nodes; NaN gives
+/// the first node, an empty table 0. Same formula as the simulator's
+/// `GridFins::effectiveness`.
+fn interp_sat(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
+        return 0.0;
+    }
+    if x.is_nan() || x <= xs[0] {
+        return ys[0];
+    }
+    if x >= xs[n - 1] {
+        return ys[n - 1];
+    }
+    let i = xs[..n].partition_point(|&v| v <= x).clamp(1, n - 1);
+    let (x0, x1, y0, y1) = (xs[i - 1], xs[i], ys[i - 1], ys[i]);
+    y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+}
+
 /// Vehicle data known on board. SI units, angles in radians; body axis +x
 /// towards the nose, x = 0 at the nozzle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +191,17 @@ pub struct VehicleParams {
     /// Axial drag area of the fully deployed landing gear, m^2: the gear
     /// adds `gear_pos·gear_drag_area_m2·q` to the drag (engine-first descent).
     pub gear_drag_area_m2: f64,
+    /// Engine cluster (`ClusterParams::SINGLE` without `[cluster]`).
+    pub cluster: ClusterParams,
+    /// Cold-gas RCS, if the vehicle has one.
+    pub rcs: Option<RcsParams>,
+    /// Grid fins, if the vehicle has them.
+    pub fins: Option<FinParams>,
+    /// Normal-force slope near aoa = 180 deg, per rad:
+    /// `cn(M = 0, 165 deg) / (15 deg in rad)` of the aero table.
+    pub cn_slope_180: f64,
+    /// Centre of pressure at aoa = 180 deg (M = 0), m from the nozzle.
+    pub xcp_180_m: f64,
 }
 
 /// Mass, center of gravity and transverse inertia with a given propellant load.
@@ -145,6 +289,42 @@ impl VehicleParams {
         thr * self.thrust_vac / (self.isp_vac * G0)
     }
 
+    /// Thrust of `n_lit` engines at the same actual throttle `level`, N:
+    /// `n_lit * thrust(level, p_amb)`. `n_lit = 1` is bit-identical to
+    /// [`Self::thrust`].
+    pub fn thrust_set(&self, level: f64, p_amb: f64, n_lit: u32) -> f64 {
+        f64::from(n_lit) * self.thrust(level, p_amb)
+    }
+
+    /// Propellant flow of `n_lit` engines at the actual throttle `level`,
+    /// kg/s: `n_lit * mdot(level)`.
+    pub fn mdot_set(&self, level: f64, n_lit: u32) -> f64 {
+        f64::from(n_lit) * self.mdot(level)
+    }
+
+    /// Grid-fin effectiveness at `mach` by linear interpolation, saturated at
+    /// the end nodes (NaN gives the first node, as the simulator). 0 without
+    /// fins.
+    pub fn fin_eff(&self, mach: f64) -> f64 {
+        match &self.fins {
+            Some(f) => {
+                let n = f.eff_len.min(MAX_FIN_EFF_POINTS);
+                interp_sat(&f.eff_mach[..n], &f.eff[..n], mach)
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Fin-trim factor of the glide with the centre of gravity at `cg_x`:
+    /// `1 - (xcp_180 - cg_x)/(hinge_x - cg_x)`, the share of the body normal
+    /// force left once the fins hold the glide angle. 1.0 without fins.
+    pub fn fin_trim_eta(&self, cg_x: f64) -> f64 {
+        match &self.fins {
+            Some(f) => 1.0 - (self.xcp_180_m - cg_x) / (f.hinge_x_m - cg_x),
+            None => 1.0,
+        }
+    }
+
     /// `throttle` limited to `[min_throttle, max_throttle]`. Unlike
     /// `f64::clamp` it never panics, whatever the bounds (a configuration
     /// that skipped [`FswConfig::validate`]): the maximum wins.
@@ -153,7 +333,9 @@ impl VehicleParams {
     }
 
     /// Checks every parameter: finite, positive where it divides or scales a
-    /// physical quantity, throttle bounds ordered, `ca0` table usable.
+    /// physical quantity, throttle bounds ordered, `ca0` table usable, and the
+    /// cluster, RCS and grid-fin data (counts within the fixed arrays, unit
+    /// RCS directions, fin limit below pi/2, increasing effectiveness nodes).
     pub fn validate(&self) -> Result<(), ConfigError> {
         positive("vehicle.dry_mass", self.dry_mass)?;
         positive("vehicle.dry_cg_x", self.dry_cg_x)?;
@@ -196,6 +378,76 @@ impl VehicleParams {
         }
         non_negative("vehicle.foot_offset_m", self.foot_offset_m)?;
         non_negative("vehicle.gear_drag_area_m2", self.gear_drag_area_m2)?;
+        let c = &self.cluster;
+        if !(1..=MAX_ENGINES).contains(&c.count) {
+            return Err(ConfigError {
+                field: "vehicle.cluster.count",
+                rule: "must be in 1..=MAX_ENGINES",
+            });
+        }
+        for yz in &c.mount_yz[..c.count] {
+            finite("vehicle.cluster.mount_yz", yz[0])?;
+            finite("vehicle.cluster.mount_yz", yz[1])?;
+        }
+        if let Some(r) = &self.rcs {
+            if r.count > msgs::MAX_RCS_THRUSTERS {
+                return Err(ConfigError {
+                    field: "vehicle.rcs.count",
+                    rule: "must not exceed MAX_RCS_THRUSTERS",
+                });
+            }
+            positive("vehicle.rcs.isp_s", r.isp_s)?;
+            non_negative("vehicle.rcs.gas_kg", r.gas_kg)?;
+            for t in &r.thrusters[..r.count] {
+                for p in t.pos_b {
+                    finite("vehicle.rcs.pos_b", p)?;
+                }
+                let d = t.dir_b;
+                let n = libm::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if !(n.is_finite() && (n - 1.0).abs() <= 1e-9) {
+                    return Err(ConfigError {
+                        field: "vehicle.rcs.dir_b",
+                        rule: "must be a unit vector (+-1e-9)",
+                    });
+                }
+                positive("vehicle.rcs.thrust_n", t.thrust_n)?;
+            }
+        }
+        if let Some(f) = &self.fins {
+            positive("vehicle.fins.hinge_x_m", f.hinge_x_m)?;
+            positive("vehicle.fins.span_radius_m", f.span_radius_m)?;
+            positive("vehicle.fins.area_m2", f.area_m2)?;
+            positive("vehicle.fins.cn_delta_per_rad", f.cn_delta_per_rad)?;
+            positive("vehicle.fins.max_rad", f.max_rad)?;
+            if f.max_rad >= FRAC_PI_2 {
+                return Err(ConfigError {
+                    field: "vehicle.fins.max_rad",
+                    rule: "must be below pi/2",
+                });
+            }
+            positive("vehicle.fins.rate_rad_s", f.rate_rad_s)?;
+            non_negative("vehicle.fins.tau_s", f.tau_s)?;
+            positive("vehicle.fins.deploy_s", f.deploy_s)?;
+            non_negative("vehicle.fins.drag_area_m2", f.drag_area_m2)?;
+            if !(1..=MAX_FIN_EFF_POINTS).contains(&f.eff_len) {
+                return Err(ConfigError {
+                    field: "vehicle.fins.eff_len",
+                    rule: "must be in 1..=MAX_FIN_EFF_POINTS",
+                });
+            }
+            for i in 0..f.eff_len {
+                finite("vehicle.fins.eff_mach", f.eff_mach[i])?;
+                non_negative("vehicle.fins.eff", f.eff[i])?;
+                if i > 0 && f.eff_mach[i] <= f.eff_mach[i - 1] {
+                    return Err(ConfigError {
+                        field: "vehicle.fins.eff_mach",
+                        rule: "must be strictly increasing",
+                    });
+                }
+            }
+        }
+        non_negative("vehicle.cn_slope_180", self.cn_slope_180)?;
+        finite("vehicle.xcp_180_m", self.xcp_180_m)?;
         Ok(())
     }
 }
@@ -283,6 +535,72 @@ pub(crate) fn booster() -> VehicleParams {
         ca0_len: 12,
         foot_offset_m: 0.5,
         gear_drag_area_m2: 6.0,
+        cluster: booster_cluster(),
+        rcs: Some(booster_rcs()),
+        fins: Some(booster_fins()),
+        cn_slope_180: 0.6005 / 15.0f64.to_radians(),
+        xcp_180_m: 24.0,
+    }
+}
+
+/// `[cluster]` of `vehicles/booster.toml`: centre engine plus 8 engines on
+/// radius 1.25 m at azimuths 0, 45, ..., 315 deg.
+#[cfg(test)]
+pub(crate) fn booster_cluster() -> ClusterParams {
+    let mut mount_yz = [[0.0; 2]; MAX_ENGINES];
+    for (i, yz) in mount_yz.iter_mut().enumerate().skip(1).take(8) {
+        let az = ((i - 1) as f64 * 45.0).to_radians();
+        let (s, c) = (libm::sin(az), libm::cos(az));
+        *yz = [1.25 * c, 1.25 * s];
+    }
+    ClusterParams { count: 9, mount_yz }
+}
+
+/// `[rcs]` of `vehicles/booster.toml`.
+#[cfg(test)]
+pub(crate) fn booster_rcs() -> RcsParams {
+    let t = |pos_b: [f64; 3], dir_b: [f64; 3], thrust_n: f64| RcsThrusterParams {
+        pos_b,
+        dir_b,
+        thrust_n,
+    };
+    RcsParams {
+        thrusters: [
+            t([39.0, 1.83, 0.0], [0.0, -1.0, 0.0], 2000.0),
+            t([39.0, 0.0, 1.83], [0.0, 0.0, -1.0], 2000.0),
+            t([39.0, -1.83, 0.0], [0.0, 1.0, 0.0], 2000.0),
+            t([39.0, 0.0, -1.83], [0.0, 0.0, 1.0], 2000.0),
+            t([39.0, 1.83, 0.0], [0.0, 0.0, 1.0], 1000.0),
+            t([39.0, -1.83, 0.0], [0.0, 0.0, -1.0], 1000.0),
+            t([39.0, 1.83, 0.0], [0.0, 0.0, -1.0], 1000.0),
+            t([39.0, -1.83, 0.0], [0.0, 0.0, 1.0], 1000.0),
+        ],
+        count: 8,
+        isp_s: 70.0,
+        gas_kg: 300.0,
+    }
+}
+
+/// `[grid_fins]` of `vehicles/booster.toml`, angles in radians.
+#[cfg(test)]
+pub(crate) fn booster_fins() -> FinParams {
+    let mut eff_mach = [0.0; MAX_FIN_EFF_POINTS];
+    let mut eff = [0.0; MAX_FIN_EFF_POINTS];
+    eff_mach[..6].copy_from_slice(&[0.0, 0.8, 1.0, 1.4, 2.0, 7.0]);
+    eff[..6].copy_from_slice(&[1.0, 1.0, 0.5, 0.5, 0.8, 0.6]);
+    FinParams {
+        hinge_x_m: 38.5,
+        span_radius_m: 2.6,
+        area_m2: 1.5,
+        cn_delta_per_rad: 2.5,
+        max_rad: 20.0f64.to_radians(),
+        rate_rad_s: 35.0f64.to_radians(),
+        tau_s: 0.05,
+        deploy_s: 1.0,
+        drag_area_m2: 1.58,
+        eff_mach,
+        eff,
+        eff_len: 6,
     }
 }
 
@@ -306,14 +624,18 @@ pub struct FswConfig {
     /// Navigation handover state.
     pub init: msgs::NavInit,
     pub lateral: LateralLaw,
+    /// Mission profile and targets.
+    pub mission: MissionConfig,
 }
 
 impl FswConfig {
     /// Checks the whole boot configuration before the FSW is built: the
     /// vehicle (`VehicleParams::validate`), the pad coordinates and the
     /// navigation handover (finite state, non-degenerate quaternion,
-    /// non-negative sigmas). The FSW itself never validates: the composition
-    /// root calls this and refuses to fly an invalid configuration.
+    /// non-negative sigmas) and the mission (finite sea target, commit
+    /// altitude > 0, RCS and grid fins present for the RTLS profile). The FSW
+    /// itself never validates: the composition root calls this and refuses to
+    /// fly an invalid configuration.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.vehicle.validate()?;
         finite("pad_lat_rad", self.pad_lat_rad)?;
@@ -346,6 +668,19 @@ impl FswConfig {
         non_negative("init.sigma_vel_mps", i.sigma_vel_mps)?;
         non_negative("init.sigma_att_rad", i.sigma_att_rad)?;
         non_negative("init.sigma_prop_kg", i.sigma_prop_kg)?;
+        let m = &self.mission;
+        for v in m.target_sea_en_m {
+            finite("mission.target_sea_en_m", v)?;
+        }
+        positive("mission.commit_alt_m", m.commit_alt_m)?;
+        if m.profile == msgs::MissionProfile::Rtls
+            && (self.vehicle.rcs.is_none() || self.vehicle.fins.is_none())
+        {
+            return Err(ConfigError {
+                field: "mission.profile",
+                rule: "rtls needs the RCS and the grid fins",
+            });
+        }
         Ok(())
     }
 }
@@ -423,6 +758,7 @@ mod tests {
                 sigma_prop_kg: 50.0,
             },
             lateral: LateralLaw::Cascade,
+            mission: MissionConfig::LANDING,
         }
     }
 
@@ -526,5 +862,184 @@ mod tests {
         assert!((v.mdot(1.0) - 914e3 / (311.0 * G0)).abs() < 1e-9);
         // Never negative.
         assert_eq!(v.thrust(0.4, 1e7), 0.0);
+    }
+
+    #[test]
+    fn thrust_set_one_engine_is_bit_identical() {
+        let v = booster();
+        let levels = [0.0, 0.1, 0.4, 0.55, 0.7, 0.8, 0.95, 1.0, 1.2, f64::NAN];
+        let pressures = [0.0, 101325.0];
+        let mut n = 0;
+        for l in levels {
+            for p in pressures {
+                assert_eq!(
+                    v.thrust_set(l, p, 1).to_bits(),
+                    v.thrust(l, p).to_bits(),
+                    "level {l}, p {p}"
+                );
+                assert_eq!(v.mdot_set(l, 1).to_bits(), v.mdot(l).to_bits());
+                n += 1;
+            }
+        }
+        assert_eq!(n, 20);
+    }
+
+    #[test]
+    fn thrust_set_scales_with_engine_count() {
+        let v = booster();
+        for (l, p) in [(0.4, 0.0), (0.7, 2000.0), (1.0, 101325.0)] {
+            assert_eq!(v.thrust_set(l, p, 3), 3.0 * v.thrust(l, p));
+            assert_eq!(v.mdot_set(l, 3), 3.0 * v.mdot(l));
+        }
+        assert_eq!(v.thrust_set(1.0, 0.0, 0), 0.0);
+    }
+
+    #[test]
+    fn fin_eff_interpolates_and_clamps() {
+        let v = booster();
+        assert!((v.fin_eff(0.9) - 0.75).abs() < 1e-12, "{}", v.fin_eff(0.9));
+        assert_eq!(v.fin_eff(10.0), 0.6);
+        assert_eq!(v.fin_eff(7.0), 0.6);
+        assert_eq!(v.fin_eff(0.5), 1.0);
+        assert_eq!(v.fin_eff(-1.0), 1.0);
+        assert_eq!(v.fin_eff(1.2), 0.5);
+        assert!((v.fin_eff(1.7) - 0.65).abs() < 1e-12);
+        let mut none = v;
+        none.fins = None;
+        assert_eq!(none.fin_eff(0.9), 0.0);
+    }
+
+    #[test]
+    fn fin_trim_eta_value() {
+        let v = booster();
+        let eta = v.fin_trim_eta(14.0);
+        assert!((eta - (1.0 - 10.0 / 24.5)).abs() < 1e-12);
+        assert!((eta - 0.591837).abs() < 1e-6, "{eta}");
+        let mut none = v;
+        none.fins = None;
+        assert_eq!(none.fin_trim_eta(14.0), 1.0);
+    }
+
+    #[test]
+    fn ca0_saturates_above_last_node() {
+        // The flat extension above Mach 5 that replaces a Mach 7 row.
+        let v = booster();
+        assert_eq!(v.ca0_at(7.0), v.ca0_at(5.0));
+        assert_eq!(v.ca0_at(20.0), v.ca0_at(5.0));
+        assert_eq!(v.ca0_at(5.0), 0.35);
+    }
+
+    #[test]
+    fn booster_fixture_validates() {
+        let v = booster();
+        assert_eq!(v.validate(), Ok(()));
+        assert!((v.cn_slope_180 - 2.2938).abs() < 1e-4, "{}", v.cn_slope_180);
+        let mut single = v;
+        single.cluster = ClusterParams::SINGLE;
+        single.rcs = None;
+        single.fins = None;
+        assert_eq!(single.validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_bad_cluster_rcs_fins() {
+        type Breaker = fn(&mut VehicleParams);
+        fn rcs(v: &mut VehicleParams) -> &mut RcsParams {
+            v.rcs.as_mut().unwrap()
+        }
+        fn fins(v: &mut VehicleParams) -> &mut FinParams {
+            v.fins.as_mut().unwrap()
+        }
+        let cases: [(Breaker, &str); 22] = [
+            (|v| v.cluster.count = 0, "vehicle.cluster.count"),
+            (
+                |v| v.cluster.count = MAX_ENGINES + 1,
+                "vehicle.cluster.count",
+            ),
+            (
+                |v| v.cluster.mount_yz[8][1] = f64::NAN,
+                "vehicle.cluster.mount_yz",
+            ),
+            (|v| rcs(v).count = 9, "vehicle.rcs.count"),
+            (|v| rcs(v).isp_s = 0.0, "vehicle.rcs.isp_s"),
+            (|v| rcs(v).gas_kg = -1.0, "vehicle.rcs.gas_kg"),
+            (
+                |v| rcs(v).thrusters[3].pos_b[0] = f64::INFINITY,
+                "vehicle.rcs.pos_b",
+            ),
+            (
+                |v| rcs(v).thrusters[2].dir_b = [0.0, 2.0, 0.0],
+                "vehicle.rcs.dir_b",
+            ),
+            (
+                |v| rcs(v).thrusters[7].thrust_n = 0.0,
+                "vehicle.rcs.thrust_n",
+            ),
+            (|v| fins(v).hinge_x_m = 0.0, "vehicle.fins.hinge_x_m"),
+            (|v| fins(v).area_m2 = f64::NAN, "vehicle.fins.area_m2"),
+            (
+                |v| fins(v).cn_delta_per_rad = -2.5,
+                "vehicle.fins.cn_delta_per_rad",
+            ),
+            (|v| fins(v).max_rad = 0.0, "vehicle.fins.max_rad"),
+            (|v| fins(v).max_rad = FRAC_PI_2, "vehicle.fins.max_rad"),
+            (|v| fins(v).rate_rad_s = 0.0, "vehicle.fins.rate_rad_s"),
+            (|v| fins(v).deploy_s = 0.0, "vehicle.fins.deploy_s"),
+            (|v| fins(v).eff_len = 0, "vehicle.fins.eff_len"),
+            (
+                |v| fins(v).eff_len = MAX_FIN_EFF_POINTS + 1,
+                "vehicle.fins.eff_len",
+            ),
+            (|v| fins(v).eff_mach[2] = 0.5, "vehicle.fins.eff_mach"),
+            (|v| fins(v).eff[1] = -0.1, "vehicle.fins.eff"),
+            (|v| v.cn_slope_180 = f64::NAN, "vehicle.cn_slope_180"),
+            (|v| v.xcp_180_m = f64::INFINITY, "vehicle.xcp_180_m"),
+        ];
+        for (i, (break_it, field)) in cases.iter().enumerate() {
+            let mut v = booster();
+            break_it(&mut v);
+            let Err(e) = v.validate() else {
+                panic!("case {i} must be rejected");
+            };
+            assert_eq!(e.field, *field, "case {i}: {e}");
+        }
+        // Slots past `count` are not checked.
+        let mut v = booster();
+        v.cluster.count = 1;
+        v.cluster.mount_yz[3] = [f64::NAN; 2];
+        rcs(&mut v).count = 2;
+        rcs(&mut v).thrusters[5] = RcsThrusterParams::NONE;
+        assert_eq!(v.validate(), Ok(()));
+    }
+
+    #[test]
+    fn mission_config_is_validated() {
+        assert_eq!(config().mission, MissionConfig::LANDING);
+        assert_eq!(
+            MissionConfig::LANDING.profile,
+            msgs::MissionProfile::Landing
+        );
+        assert_eq!(MissionConfig::LANDING.target_sea_en_m, [1000.0, 0.0]);
+        assert_eq!(MissionConfig::LANDING.commit_alt_m, 60000.0);
+        let mut c = config();
+        c.mission.profile = msgs::MissionProfile::Rtls;
+        assert_eq!(c.validate(), Ok(()));
+        c.vehicle.rcs = None;
+        assert_eq!(c.validate().unwrap_err().field, "mission.profile");
+        let mut c = config();
+        c.mission.profile = msgs::MissionProfile::Rtls;
+        c.vehicle.fins = None;
+        assert_eq!(c.validate().unwrap_err().field, "mission.profile");
+        let mut c = config();
+        c.mission.commit_alt_m = 0.0;
+        assert_eq!(c.validate().unwrap_err().field, "mission.commit_alt_m");
+        let mut c = config();
+        c.mission.target_sea_en_m[1] = f64::NAN;
+        assert_eq!(c.validate().unwrap_err().field, "mission.target_sea_en_m");
+        // The Landing profile flies without RCS or fins (M1 vehicles).
+        let mut c = config();
+        c.vehicle.rcs = None;
+        c.vehicle.fins = None;
+        assert_eq!(c.validate(), Ok(()));
     }
 }
