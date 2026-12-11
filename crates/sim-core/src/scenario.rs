@@ -46,6 +46,86 @@ pub struct InitialConfig {
     /// Initial gear position in [0, 1] (0 = stowed, default); 1 starts locked.
     #[serde(default)]
     pub gear_pos: f64,
+    /// ENU frame in which `vel_enu_mps` and the tilt are expressed.
+    #[serde(default)]
+    pub frame: InitFrame,
+    /// How the initial attitude is built.
+    #[serde(default)]
+    pub attitude: InitAttitude,
+}
+
+/// ENU frame of the initial velocity and attitude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitFrame {
+    /// The pad's ENU frame (legacy behaviour).
+    #[default]
+    Pad,
+    /// The ENU frame at the start point (spherical latitude and longitude of
+    /// the initial position).
+    Local,
+}
+
+/// Initial attitude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitAttitude {
+    /// Nose up, tilted by `tilt_deg` towards `tilt_azimuth_deg` (legacy).
+    #[default]
+    Tilt,
+    /// Nose along the air-relative velocity `vel_enu_mps - wind_enu_mps`.
+    Prograde,
+    /// Nose against the air-relative velocity.
+    Retrograde,
+}
+
+/// Mission profile flown by the FSW.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionProfileCfg {
+    #[default]
+    Landing,
+    Rtls,
+}
+
+/// `[mission]` section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissionConfig {
+    pub profile: MissionProfileCfg,
+    /// Sea target (E, N) metres from the pad.
+    pub target_sea_en_m: [f64; 2],
+    /// Altitude of the commit decision, m. Must be > 0.
+    pub commit_alt_m: f64,
+}
+
+impl Default for MissionConfig {
+    fn default() -> Self {
+        Self {
+            profile: MissionProfileCfg::Landing,
+            target_sea_en_m: [1000.0, 0.0],
+            commit_alt_m: 60000.0,
+        }
+    }
+}
+
+/// `[dispersions]` section: truth-model scale factors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DispersionsConfig {
+    /// Aerodynamic force scale, in (0.5, 2.0].
+    pub aero_scale: f64,
+    /// Engine thrust scale, in (0.8, 1.2].
+    pub thrust_scale: f64,
+}
+
+impl Default for DispersionsConfig {
+    fn default() -> Self {
+        Self {
+            aero_scale: 1.0,
+            thrust_scale: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +172,10 @@ pub struct Scenario {
     /// Injected faults (at most one per target).
     #[serde(default)]
     pub faults: Vec<FaultSpec>,
+    #[serde(default)]
+    pub mission: MissionConfig,
+    #[serde(default)]
+    pub dispersions: DispersionsConfig,
 }
 
 impl Scenario {
@@ -145,6 +229,31 @@ impl Scenario {
         self.validate_faults()?;
         for v in self.env.wind_enu_mps {
             finite("env.wind_enu_mps", v)?;
+        }
+        if i.attitude != InitAttitude::Tilt {
+            let [vx, vy, vz] = i.vel_enu_mps;
+            let [wx, wy, wz] = self.env.wind_enu_mps;
+            let air = (vx - wx).hypot(vy - wy).hypot(vz - wz);
+            if air.is_nan() || air < 1.0 {
+                return bad(
+                    "initial.attitude",
+                    "prograde/retrograde need |vel_enu_mps - wind_enu_mps| >= 1 m/s",
+                );
+            }
+        }
+        let m = &self.mission;
+        if !(m.commit_alt_m.is_finite() && m.commit_alt_m > 0.0) {
+            return bad("mission.commit_alt_m", "must be finite and > 0");
+        }
+        for v in m.target_sea_en_m {
+            finite("mission.target_sea_en_m", v)?;
+        }
+        let d = &self.dispersions;
+        if !(d.aero_scale.is_finite() && d.aero_scale > 0.5 && d.aero_scale <= 2.0) {
+            return bad("dispersions.aero_scale", "must be in (0.5, 2.0]");
+        }
+        if !(d.thrust_scale.is_finite() && d.thrust_scale > 0.8 && d.thrust_scale <= 1.2) {
+            return bad("dispersions.thrust_scale", "must be in (0.8, 1.2]");
         }
         let r = &self.rates;
         if r.physics_hz == 0 || r.physics_hz > 1_000_000_000 {
@@ -315,9 +424,121 @@ mod tests {
                 assert_eq!(s.initial.offset_en_m, [0.0, 0.0]);
                 assert_eq!(s.initial.gear_pos, 0.0);
                 assert!(s.faults.is_empty());
+                assert_eq!(s.initial.frame, InitFrame::Pad);
+                assert_eq!(s.initial.attitude, InitAttitude::Tilt);
+                assert_eq!(s.mission.profile, MissionProfileCfg::Landing);
+                assert_eq!(s.dispersions.aero_scale, 1.0);
+                assert_eq!(s.dispersions.thrust_scale, 1.0);
                 n += 1;
             }
         }
         assert!(n >= 2);
+    }
+
+    #[test]
+    fn mission_section_parses_and_validates() {
+        let text = format!(
+            "{DROP}\n[mission]\nprofile = \"rtls\"\ntarget_sea_en_m = [1000.0, 0.0]\ncommit_alt_m = 60000.0\n"
+        );
+        let s: Scenario = text.parse().unwrap();
+        assert_eq!(s.mission.profile, MissionProfileCfg::Rtls);
+        assert_eq!(s.mission.target_sea_en_m, [1000.0, 0.0]);
+        assert_eq!(s.mission.commit_alt_m, 60000.0);
+
+        // Absent section: defaults.
+        let s: Scenario = DROP.parse().unwrap();
+        assert_eq!(s.mission, MissionConfig::default());
+        assert_eq!(s.mission.profile, MissionProfileCfg::Landing);
+        assert_eq!(s.mission.target_sea_en_m, [1000.0, 0.0]);
+        assert_eq!(s.mission.commit_alt_m, 60000.0);
+        // A partial section fills the missing keys with the defaults.
+        let s: Scenario = format!("{DROP}\n[mission]\nprofile = \"rtls\"\n")
+            .parse()
+            .unwrap();
+        assert_eq!(s.mission.profile, MissionProfileCfg::Rtls);
+        assert_eq!(s.mission.commit_alt_m, 60000.0);
+
+        let zero = format!("{DROP}\n[mission]\ncommit_alt_m = 0.0\n");
+        let err = zero.parse::<Scenario>().expect_err("accepted").to_string();
+        assert!(err.contains("commit_alt_m"), "{err}");
+
+        let mut s: Scenario = DROP.parse().unwrap();
+        s.mission.target_sea_en_m = [f64::NAN, 0.0];
+        let err = s.validate().expect_err("accepted").to_string();
+        assert!(err.contains("target_sea_en_m"), "{err}");
+
+        let unknown = format!("{DROP}\n[mission]\nprofile = \"rtls\"\ncomit_alt_m = 5.0\n");
+        let err = unknown
+            .parse::<Scenario>()
+            .expect_err("accepted")
+            .to_string();
+        assert!(err.contains("comit_alt_m"), "{err}");
+        let unknown = format!("{DROP}\n[dispersions]\naero = 1.1\n");
+        let err = unknown
+            .parse::<Scenario>()
+            .expect_err("accepted")
+            .to_string();
+        assert!(err.contains("aero"), "{err}");
+    }
+
+    #[test]
+    fn dispersion_bounds_are_validated() {
+        let mut s: Scenario = DROP.parse().unwrap();
+        for ok in [0.5 + 1e-9, 1.0, 2.0] {
+            s.dispersions.aero_scale = ok;
+            assert!(s.validate().is_ok(), "aero {ok}");
+        }
+        for bad in [0.5, 0.0, 2.0 + 1e-9, f64::NAN, f64::INFINITY] {
+            s.dispersions.aero_scale = bad;
+            let err = s.validate().expect_err("accepted").to_string();
+            assert!(err.contains("aero_scale"), "{err}");
+        }
+        s.dispersions.aero_scale = 1.0;
+        for ok in [0.8 + 1e-9, 1.0, 1.2] {
+            s.dispersions.thrust_scale = ok;
+            assert!(s.validate().is_ok(), "thrust {ok}");
+        }
+        for bad in [0.8, 0.0, 1.2 + 1e-9, f64::NAN, f64::NEG_INFINITY] {
+            s.dispersions.thrust_scale = bad;
+            let err = s.validate().expect_err("accepted").to_string();
+            assert!(err.contains("thrust_scale"), "{err}");
+        }
+        // Parsed from TOML.
+        let s: Scenario = format!("{DROP}\n[dispersions]\naero_scale = 1.3\n")
+            .parse()
+            .unwrap();
+        assert_eq!(s.dispersions.aero_scale, 1.3);
+        assert_eq!(s.dispersions.thrust_scale, 1.0);
+    }
+
+    #[test]
+    fn frame_and_attitude_parse_and_aligned_attitude_needs_airspeed() {
+        let text = DROP
+            .replace(
+                "[initial]",
+                "[initial]\nframe = \"local\"\nattitude = \"prograde\"",
+            )
+            .replace(
+                "vel_enu_mps = [0.0, 0.0, 0.0]",
+                "vel_enu_mps = [0.0, 0.0, -5.0]",
+            );
+        assert!(text.contains("-5.0"));
+        let s: Scenario = text.parse().unwrap();
+        assert_eq!(s.initial.frame, InitFrame::Local);
+        assert_eq!(s.initial.attitude, InitAttitude::Prograde);
+
+        let mut s: Scenario = DROP.parse().unwrap();
+        s.initial.attitude = InitAttitude::Retrograde;
+        s.initial.vel_enu_mps = [3.0, 0.0, 0.0];
+        s.env.wind_enu_mps = [2.5, 0.0, 0.0];
+        let err = s.validate().expect_err("accepted").to_string();
+        assert!(err.contains("initial.attitude"), "{err}");
+        s.env.wind_enu_mps = [2.0, 0.0, 0.0];
+        assert!(s.validate().is_ok());
+        // Tilt does not need an air velocity.
+        s.initial.attitude = InitAttitude::Tilt;
+        s.initial.vel_enu_mps = [0.0; 3];
+        s.env.wind_enu_mps = [0.0; 3];
+        assert!(s.validate().is_ok());
     }
 }
