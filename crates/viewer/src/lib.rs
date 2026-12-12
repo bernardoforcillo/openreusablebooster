@@ -3,6 +3,7 @@
 pub mod app;
 pub mod camera;
 pub mod charts;
+pub mod fins;
 pub mod flight;
 pub mod frame;
 pub mod gear;

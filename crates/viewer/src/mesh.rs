@@ -4,7 +4,8 @@
 //! telemetry gives the CG position); terrain and platform
 //! are unit shapes that the scene scales.
 
-use crate::palette::{BOOSTER_BODY, BOOSTER_DARK, GROUND, PAD, PLUME};
+use crate::fins::{FIN_PLATE_CHORD_M, FIN_PLATE_SPAN_M, RCS_PUFF_LENGTH_M};
+use crate::palette::{BOOSTER_BODY, BOOSTER_DARK, FIN, GROUND, PAD, PLUME, RCS_PUFF};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::f32::consts::TAU;
@@ -34,6 +35,12 @@ const PLUME_TIP_RADIUS: f32 = 0.15;
 
 /// Half side of the square section of a leg.
 const LEG_HALF_SIDE_M: f32 = 0.2;
+
+/// Thickness of a drawn grid-fin plate.
+const FIN_PLATE_THICKNESS_M: f32 = 0.15;
+/// Radii of an RCS puff at the thruster and at its far end.
+const RCS_PUFF_BASE_RADIUS_M: f32 = 0.15;
+const RCS_PUFF_TIP_RADIUS_M: f32 = 0.8;
 
 /// Vertex for the mesh pipeline.
 #[repr(C)]
@@ -158,12 +165,22 @@ pub fn leg_mesh() -> Mesh {
     m
 }
 
+/// Earth radius of the curved ground: the spherical Earth of the
+/// simulator (`sim_models::env::earth`, WGS-84 equatorial radius).
+pub const EARTH_RADIUS_M: f64 = 6_378_137.0;
+
+/// Ground drop below the pad tangent plane at horizontal distance `d`:
+/// `d^2 / (2 RE)` (the sphere to second order; 158.7 m at 45 km).
+pub fn ground_drop_m(d: f64) -> f64 {
+    d * d / (2.0 * EARTH_RADIUS_M)
+}
+
 /// Half side of the ground square, in metres.
-pub const GROUND_HALF_M: f32 = 100_000.0;
+pub const GROUND_HALF_M: f32 = 200_000.0;
 
 /// Tile edges of the ground from its centre outwards, in metres: tiles
 /// double in size with distance, from 50 m up to `GROUND_HALF_M`.
-const GROUND_EDGES_M: [f32; 13] = [
+const GROUND_EDGES_M: [f32; 14] = [
     0.0,
     50.0,
     100.0,
@@ -176,12 +193,16 @@ const GROUND_EDGES_M: [f32; 13] = [
     12800.0,
     25600.0,
     51200.0,
+    102400.0,
     GROUND_HALF_M,
 ];
 
-/// Ground square of side `2·GROUND_HALF_M` in the plane z = 0, centred on
-/// the origin, normal +z, split into tiles that grow with the distance from
-/// the centre (the scene centres it under the eye).
+/// Ground square of side `2·GROUND_HALF_M` centred on the origin, split
+/// into tiles that grow with the distance from the centre (the scene
+/// centres it under the eye). Curved ground: every vertex is dropped by
+/// `ground_drop_m` of its distance from the centre, with the matching
+/// sphere normal; the scene adds the drop and tilt of the centre itself
+/// relative to the pad (`scene::ground_model`).
 ///
 /// A single huge quad would cross the near plane: once clipped, the depth
 /// interpolated across it is too coarse to keep the grid, 0.1 m above,
@@ -197,11 +218,110 @@ pub fn ground_mesh() -> Mesh {
         .collect();
     for (x0, x1) in coords.iter().zip(&coords[1..]) {
         for (y0, y1) in coords.iter().zip(&coords[1..]) {
-            let p =
-                [(*x0, *y0), (*x1, *y0), (*x1, *y1), (*x0, *y1)].map(|(x, y)| Vec3::new(x, y, 0.0));
-            m.quad(p, Vec3::Z, GROUND);
+            let i = [(*x0, *y0), (*x1, *y0), (*x1, *y1), (*x0, *y1)].map(|(x, y)| {
+                let (x, y) = (f64::from(x), f64::from(y));
+                let z = -ground_drop_m(x.hypot(y));
+                let normal = Vec3::new(
+                    (x / EARTH_RADIUS_M) as f32,
+                    (y / EARTH_RADIUS_M) as f32,
+                    1.0,
+                );
+                m.vertex(Vec3::new(x as f32, y as f32, z as f32), normal, GROUND)
+            });
+            m.tri(i[0], i[1], i[2]);
+            m.tri(i[0], i[2], i[3]);
         }
     }
+    m
+}
+
+/// Grid-fin plate: span along +x from 0 (hinge) to `FIN_PLATE_SPAN_M`,
+/// chord along y (centred), `FIN_PLATE_THICKNESS_M` thick along z. The scene
+/// maps x/y/z to the fin's span/chord/normal axes (`fins::fin_axes`).
+pub fn fin_mesh() -> Mesh {
+    let mut m = Mesh::default();
+    let (l, c, t) = (
+        FIN_PLATE_SPAN_M as f32,
+        (FIN_PLATE_CHORD_M / 2.0) as f32,
+        FIN_PLATE_THICKNESS_M / 2.0,
+    );
+    let corner = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+    // Six faces of the box.
+    for (normal, p) in [
+        (
+            Vec3::Z,
+            [
+                corner(0.0, -c, t),
+                corner(l, -c, t),
+                corner(l, c, t),
+                corner(0.0, c, t),
+            ],
+        ),
+        (
+            -Vec3::Z,
+            [
+                corner(0.0, -c, -t),
+                corner(l, -c, -t),
+                corner(l, c, -t),
+                corner(0.0, c, -t),
+            ],
+        ),
+        (
+            Vec3::Y,
+            [
+                corner(0.0, c, -t),
+                corner(l, c, -t),
+                corner(l, c, t),
+                corner(0.0, c, t),
+            ],
+        ),
+        (
+            -Vec3::Y,
+            [
+                corner(0.0, -c, -t),
+                corner(l, -c, -t),
+                corner(l, -c, t),
+                corner(0.0, -c, t),
+            ],
+        ),
+        (
+            Vec3::X,
+            [
+                corner(l, -c, -t),
+                corner(l, c, -t),
+                corner(l, c, t),
+                corner(l, -c, t),
+            ],
+        ),
+        (
+            -Vec3::X,
+            [
+                corner(0.0, -c, -t),
+                corner(0.0, c, -t),
+                corner(0.0, c, t),
+                corner(0.0, -c, t),
+            ],
+        ),
+    ] {
+        m.quad(p, normal, FIN);
+    }
+    m
+}
+
+/// RCS puff: cone along +x from radius `RCS_PUFF_BASE_RADIUS_M` at the
+/// thruster (x = 0) to `RCS_PUFF_TIP_RADIUS_M` at `RCS_PUFF_LENGTH_M`, closed
+/// at the far end. Drawn unlit; the scene points it along `-dir`.
+pub fn rcs_puff_mesh() -> Mesh {
+    let mut m = Mesh::default();
+    let len = RCS_PUFF_LENGTH_M as f32;
+    m.frustum(
+        0.0,
+        RCS_PUFF_BASE_RADIUS_M,
+        len,
+        RCS_PUFF_TIP_RADIUS_M,
+        RCS_PUFF,
+    );
+    m.cap_x(len, RCS_PUFF_TIP_RADIUS_M, 1.0, RCS_PUFF);
     m
 }
 
@@ -270,6 +390,34 @@ mod tests {
     }
 
     #[test]
+    fn ground_drop_matches_sphere() {
+        assert!((ground_drop_m(45_000.0) - 158.75).abs() < 0.5);
+        assert!((ground_drop_m(100_000.0) - 783.9).abs() < 0.5);
+        assert_eq!(ground_drop_m(0.0), 0.0);
+        // Against the sphere itself: RE - sqrt(RE^2 - d^2) to 1e-4 at 200 km.
+        let d: f64 = 200_000.0;
+        let exact = EARTH_RADIUS_M - (EARTH_RADIUS_M * EARTH_RADIUS_M - d * d).sqrt();
+        assert!((ground_drop_m(d) / exact - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fin_and_rcs_meshes() {
+        let f = fin_mesh();
+        check_well_formed(&f);
+        assert!(f.vertices.iter().all(|v| v.color == FIN));
+        for v in &f.vertices {
+            let [x, y, z] = v.pos;
+            assert!((0.0..=1.5).contains(&x) && y.abs() <= 0.5 && z.abs() <= 0.1);
+        }
+        let p = rcs_puff_mesh();
+        check_well_formed(&p);
+        assert!(p.vertices.iter().all(|v| v.color == RCS_PUFF));
+        let max_x = p.vertices.iter().map(|v| v.pos[0]).fold(0.0_f32, f32::max);
+        let min_x = p.vertices.iter().map(|v| v.pos[0]).fold(1.0_f32, f32::min);
+        assert_eq!((min_x, max_x), (0.0, 3.0));
+    }
+
+    #[test]
     fn leg_mesh_is_a_white_unit_prism_along_x() {
         let m = leg_mesh();
         check_well_formed(&m);
@@ -309,18 +457,34 @@ mod tests {
         let g = ground_mesh();
         check_well_formed(&g);
         let h = GROUND_HALF_M;
-        assert!(g.vertices.iter().all(|v| v.pos[2] == 0.0
-            && v.pos[0].abs() <= h
-            && v.pos[1].abs() <= h
-            && v.normal == [0.0, 0.0, 1.0]));
-        // The tiles cover the square exactly once.
+        for v in &g.vertices {
+            let [x, y, z] = v.pos.map(f64::from);
+            let drop = ground_drop_m(x.hypot(y));
+            assert!((z + drop).abs() <= 1e-6 * drop.max(1.0), "{:?}", v.pos);
+            assert!(x.abs() <= f64::from(h) && y.abs() <= f64::from(h));
+            // Sphere normal: tilted outwards by d / RE.
+            let n = Vec3::from_array(v.normal).as_dvec3();
+            let want = glam::DVec3::new(x / EARTH_RADIUS_M, y / EARTH_RADIUS_M, 1.0).normalize();
+            assert!((n - want).length() < 1e-6, "{n}");
+        }
+        // The far corner is 6.27 km below the centre.
+        let corner = g
+            .vertices
+            .iter()
+            .map(|v| v.pos[2])
+            .fold(f32::INFINITY, f32::min);
+        assert!((f64::from(corner) + 6271.0).abs() < 1.0, "{corner}");
+        // The tiles cover the square exactly once (area projected on xy).
         let area: f64 = g
             .indices
             .as_chunks::<3>()
             .0
             .iter()
             .map(|t| {
-                let p = t.map(|i| Vec3::from_array(g.vertices[i as usize].pos).as_dvec3());
+                let p = t.map(|i| {
+                    let v = Vec3::from_array(g.vertices[i as usize].pos).as_dvec3();
+                    v.with_z(0.0)
+                });
                 (p[1] - p[0]).cross(p[2] - p[0]).length() / 2.0
             })
             .sum();

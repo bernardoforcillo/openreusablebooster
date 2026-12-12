@@ -55,5 +55,30 @@ pub const LEG_WARN: [f32; 4] = [0.90, 0.35, 0.01, 1.0];
 /// Leg at 90 % of the failure load or more. sRGB ≈ (243, 30, 30).
 pub const LEG_OVER: [f32; 4] = [0.90, 0.01, 0.01, 1.0];
 
+/// Grid fin (dark titanium grey). sRGB ≈ (124, 124, 130).
+pub const FIN: [f32; 4] = [0.20, 0.20, 0.22, 1.0];
+
+/// RCS puff (unlit, pale blue-white). sRGB ≈ (231, 239, 255).
+pub const RCS_PUFF: [f32; 4] = [0.80, 0.86, 1.0, 1.0];
+
+/// Trail colour per FSW mode code 0-10 (`ui::mode_name`), linear RGB.
+/// `LandingBurn` (2) keeps the M1 true-trajectory yellow (`TRUE_TRAJ`).
+pub const PHASE_COLORS: [[f32; 3]; 11] = [
+    [0.45, 0.45, 0.45], // 0 Coast: grey
+    [1.0, 0.40, 0.0],   // 1 Ignition: orange
+    [1.0, 0.85, 0.10],  // 2 LandingBurn: yellow
+    [0.05, 0.75, 0.05], // 3 Touchdown: green
+    [0.90, 0.01, 0.01], // 4 Abort: red
+    [1.0, 1.0, 1.0],    // 5 Separation: white
+    [0.45, 0.05, 0.90], // 6 Flip: violet
+    [0.02, 0.25, 1.0],  // 7 Boostback: blue
+    [0.05, 0.70, 0.70], // 8 BallisticCoast: teal
+    [1.0, 0.10, 0.45],  // 9 EntryBurn: pink
+    [0.55, 0.85, 0.15], // 10 AeroDescent: lime
+];
+
+/// Trail colour of an unknown mode code.
+pub const PHASE_UNKNOWN: [f32; 3] = [0.15, 0.15, 0.15];
+
 /// Failed leg. sRGB ≈ (255, 0, 160).
 pub const LEG_FAILED: [f32; 4] = [1.0, 0.0, 0.35, 1.0];

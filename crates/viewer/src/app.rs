@@ -215,9 +215,10 @@ impl App {
                 let last = self.cursor.replace(*position);
                 match last {
                     Some(last) if self.dragging => {
+                        let sample = self.flight.sample(self.state.playback.t);
                         self.state
                             .camera
-                            .active_mut()
+                            .active_mut_at(&sample)
                             .rotate(position.x - last.x, position.y - last.y);
                         true
                     }
@@ -232,7 +233,8 @@ impl App {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
                     MouseScrollDelta::PixelDelta(p) => p.y / PIXELS_PER_WHEEL_LINE,
                 };
-                self.state.camera.active_mut().zoom(lines);
+                let sample = self.flight.sample(self.state.playback.t);
+                self.state.camera.active_mut_at(&sample).zoom(lines);
                 true
             }
             _ => false,

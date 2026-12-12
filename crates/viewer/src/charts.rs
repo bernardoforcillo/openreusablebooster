@@ -18,6 +18,23 @@ pub struct ChartSeries {
     pub est_error: Option<Vec<[f64; 2]>>,
     /// `3·dbg_pos_sigma`, in metres, when the column is present.
     pub pos_sigma3: Option<Vec<[f64; 2]>>,
+    /// Dynamic pressure `q_dyn`, in kPa, when the column is present (v6).
+    pub q_dyn_kpa: Option<Vec<[f64; 2]>>,
+    /// Total angle of attack `aoa_deg`, in degrees, when present (v6).
+    pub aoa_deg: Option<Vec<[f64; 2]>>,
+    /// Heating proxy `heat_proxy`, in kW/m^2, when present (v6).
+    pub heat_kw_m2: Option<Vec<[f64; 2]>>,
+}
+
+impl ChartSeries {
+    /// Number of charts shown: the four of M1 plus one per v6 series
+    /// present.
+    pub fn chart_count(&self) -> usize {
+        4 + [&self.q_dyn_kpa, &self.aoa_deg, &self.heat_kw_m2]
+            .iter()
+            .filter(|s| s.is_some())
+            .count()
+    }
 }
 
 /// Rows kept by the decimation: every `ceil(len / max_points)`-th row, plus
@@ -86,6 +103,18 @@ pub fn chart_series(flight: &Flight, max_points: usize) -> ChartSeries {
             .pos_sigma
             .as_ref()
             .and_then(|v| non_empty(series(&|i| Some(3.0 * v[i])))),
+        q_dyn_kpa: flight
+            .q_dyn
+            .as_ref()
+            .and_then(|v| non_empty(series(&|i| Some(v[i] / 1000.0)))),
+        aoa_deg: flight
+            .aoa_deg
+            .as_ref()
+            .and_then(|v| non_empty(series(&|i| Some(v[i])))),
+        heat_kw_m2: flight
+            .heat_proxy
+            .as_ref()
+            .and_then(|v| non_empty(series(&|i| Some(v[i] / 1000.0)))),
     }
 }
 
@@ -156,6 +185,26 @@ mod tests {
         assert_eq!(c.altitude.len(), 9);
         assert!(c.altitude.iter().all(|p| p[1].is_finite()));
         assert!(c.pos_sigma3.is_none(), "all-NaN sigma column");
+    }
+
+    #[test]
+    fn v6_aero_series_in_display_units() {
+        let c = chart_series(&SynthFlight::descent(11).flight(), 100);
+        assert!(c.q_dyn_kpa.is_none() && c.aoa_deg.is_none() && c.heat_kw_m2.is_none());
+        assert_eq!(c.chart_count(), 4);
+
+        let mut s = SynthFlight::descent(11);
+        s.set("q_dyn", Col::F64(vec![25_000.0; 11]))
+            .set("aoa_deg", Col::F64(vec![172.0; 11]))
+            .set("heat_proxy", Col::F64(vec![f64::NAN; 11]));
+        let c = chart_series(&s.flight(), 100);
+        assert!(c.q_dyn_kpa.as_ref().unwrap().iter().all(|p| p[1] == 25.0));
+        assert!(c.aoa_deg.as_ref().unwrap().iter().all(|p| p[1] == 172.0));
+        assert!(c.heat_kw_m2.is_none(), "all-NaN column");
+        assert_eq!(c.chart_count(), 6);
+        s.set("heat_proxy", Col::F64(vec![1.5e5; 11]));
+        let c = chart_series(&s.flight(), 100);
+        assert!(c.heat_kw_m2.unwrap().iter().all(|p| p[1] == 150.0));
     }
 
     #[test]

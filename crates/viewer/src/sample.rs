@@ -1,5 +1,6 @@
 //! Sampling a `Flight` at any instant of the timeline.
 
+use crate::fins::FINS;
 use crate::flight::Flight;
 use crate::gear::LEGS;
 use glam::{DQuat, DVec3};
@@ -41,6 +42,13 @@ pub struct Sample {
     pub leg_failed: [bool; LEGS],
     /// End reason code (`Flight::end_reason`).
     pub end_reason: Option<u32>,
+    /// Grid-fin deploy position in [0, 1], interpolated; `None` without
+    /// grid-fin columns (no fins drawn).
+    pub fins_deploy: Option<f64>,
+    /// Grid-fin deflections, rad, interpolated; 0 when absent.
+    pub fin_act: [f64; FINS],
+    /// RCS valve mask, held; 0 when absent.
+    pub rcs_cmd: u32,
 }
 
 /// Plume level (Decision 5): 0 without thrust; otherwise the
@@ -128,6 +136,12 @@ impl Flight {
                 .map_or([0.0; LEGS], |v| lerp_legs(v[i], v[j], w)),
             leg_failed: self.leg_failed.as_ref().map_or([false; LEGS], |v| v[i]),
             end_reason: self.end_reason,
+            fins_deploy: self.fins_deploy.as_ref().map(|v| lerp(v[i], v[j], w)),
+            fin_act: self
+                .fin_act
+                .as_ref()
+                .map_or([0.0; FINS], |v| lerp_legs(v[i], v[j], w)),
+            rcs_cmd: self.rcs_cmd.as_ref().map_or(0, |v| v[i]),
         }
     }
 
