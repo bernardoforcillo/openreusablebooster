@@ -4,7 +4,7 @@
 
 use msgs::FswStatus;
 use serde::Deserialize;
-use sim_core::sim::{EndReason, EndState, RunResult, TouchdownState};
+use sim_core::sim::{EndReason, EndState, Peaks, RunResult, TouchdownState};
 use sim_models::faults::{FaultSpec, SensorId};
 
 /// Landing tolerances. The first five are evaluated at the first ground
@@ -92,6 +92,10 @@ pub struct RunSummary {
     pub first_abort_t: Option<f64>,
     pub fault_onset_t: Option<f64>,
     pub end_state: EndState,
+    /// Largest loads of the run.
+    pub peaks: Peaks,
+    /// Propellant at the first ground contact, kg (`None` without contact).
+    pub prop_at_contact_kg: Option<f64>,
 }
 
 impl RunSummary {
@@ -103,6 +107,8 @@ impl RunSummary {
             first_abort_t: r.first_abort_t,
             fault_onset_t: r.fault_onset_t,
             end_state: r.end_state,
+            peaks: r.peaks,
+            prop_at_contact_kg: r.touchdown.map(|td| td.prop_mass),
         }
     }
 }
@@ -266,6 +272,8 @@ mod tests {
                 failed_legs: 0,
                 ..EndState::default()
             },
+            peaks: Peaks::default(),
+            prop_at_contact_kg: Some(100.0),
         }
     }
 

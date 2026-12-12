@@ -205,6 +205,8 @@ mod tests {
                 foot_offset_m: 2.0,
                 ..EndState::default()
             },
+            peaks: Default::default(),
+            prop_at_contact_kg: Some(50.0),
         }
     }
 

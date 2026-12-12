@@ -11,7 +11,12 @@ use sim_core::sim::{EndReason, RunResult, Simulation};
 use sim_models::vehicle::VehicleConfig;
 use sim_runner::campaign::config::{LateralCfg, load};
 use sim_runner::campaign::report::{M1Metrics, metrics, write_outputs};
+use sim_runner::campaign::rtls::{
+    Pct, RtlsMetrics, load_rtls, prepare_output, rtls_metrics, run_rtls_campaign,
+    write_rtls_outputs,
+};
 use sim_runner::campaign::runner::run_campaign;
+use sim_runner::campaign::{CampaignKind, campaign_kind};
 use sim_runner::fsw_stubs::FswChoice;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -72,7 +77,7 @@ struct CampaignArgs {
     /// Lateral guidance law (replaces the campaign file).
     #[arg(long, value_parser = parse_lateral)]
     lateral: Option<LateralCfg>,
-    /// Exit with code 3 if the M1 targets are not met.
+    /// Exit with code 3 if the targets of the campaign are not met.
     #[arg(long)]
     require_pass: bool,
     /// Output folder (summary.csv, metrics.txt, failures/).
@@ -206,7 +211,11 @@ first abort: {}
 }
 
 fn campaign(args: &CampaignArgs) -> ExitCode {
-    match run_campaign_cli(args) {
+    let result = campaign_kind(&args.campaign).and_then(|kind| match kind {
+        CampaignKind::M1 => run_campaign_cli(args),
+        CampaignKind::Rtls => run_rtls_cli(args),
+    });
+    match result {
         Ok((text, passed)) => {
             print!("{text}");
             if args.require_pass && !passed {
@@ -250,6 +259,65 @@ fn run_campaign_cli(args: &CampaignArgs) -> Result<(String, bool), String> {
     text += &metrics_report(&m);
     text += &format!("output: {}\n", args.out.display());
     Ok((text, m.passed))
+}
+
+fn run_rtls_cli(args: &CampaignArgs) -> Result<(String, bool), String> {
+    let vehicle = VehicleConfig::load(&args.vehicle).map_err(|e| with_path(&args.vehicle, e))?;
+    let (mut cfg, base) = load_rtls(&args.campaign)?;
+    if let Some(runs) = args.runs {
+        cfg.runs = runs;
+    }
+    if let Some(seed) = args.seed {
+        cfg.seed = seed;
+    }
+    cfg.validate().map_err(|e| format!("campaign: {e}"))?;
+    let lateral = args.lateral.unwrap_or(LateralCfg::Cascade);
+    let threads = args
+        .threads
+        .or_else(|| std::thread::available_parallelism().ok().map(Into::into))
+        .unwrap_or(1)
+        .max(1);
+    let failures = prepare_output(&args.out).map_err(|e| with_path(&args.out, e))?;
+    let records = run_rtls_campaign(
+        &cfg,
+        &vehicle,
+        &base,
+        lateral.into(),
+        threads,
+        Some(&failures),
+    )?;
+    let m = rtls_metrics(&records, &cfg.targets);
+    write_rtls_outputs(&args.out, cfg.seed, &records, &m, &cfg.targets)
+        .map_err(|e| with_path(&args.out, e))?;
+    let mut text = format!(
+        "campaign: {} (rtls)\nruns: {}\nseed: {}\nthreads: {threads}\nlateral law: {lateral:?}\n",
+        cfg.name, cfg.runs, cfg.seed
+    );
+    text += &rtls_report(&m, cfg.targets.min_landing_pct);
+    text += &format!("output: {}\n", args.out.display());
+    Ok((text, m.pass))
+}
+
+fn rtls_report(m: &RtlsMetrics, min_landing_pct: f64) -> String {
+    let p = |name: &str, unit: &str, s: &Pct| {
+        format!(
+            "{name} ({unit}): min {:.1}, p5 {:.1}, p50 {:.1}, p95 {:.1}, max {:.1}\n",
+            s.min, s.p5, s.p50, s.p95, s.max
+        )
+    };
+    format!(
+        "landed: {:.2} % (target {min_landing_pct:.2} %)\ndiverted: {}\naborted: {}\n\
+         runs with a fault bit: {}\ncommitted: {:.2} %\n{}{}{}RTLS: {}\n",
+        m.landed_pct,
+        m.diverted,
+        m.aborted,
+        m.false_fault_runs,
+        m.committed_pct,
+        p("propellant at contact", "kg", &m.prop_at_contact_kg),
+        p("max q", "Pa", &m.max_q_pa),
+        p("max heating", "W/m^2", &m.max_heat_w_m2),
+        if m.pass { "PASSED" } else { "NOT PASSED" }
+    )
 }
 
 fn metrics_report(m: &M1Metrics) -> String {
