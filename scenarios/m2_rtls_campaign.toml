@@ -1,0 +1,32 @@
+# M2 RTLS dispersion campaign (plan 2026-12-08, Task 14): a separation-state
+# envelope around rtls_nominal, no injected faults. The success tolerances
+# and the target are fixed here before any measurement. Seed 2027 is the
+# measurement seed, run once (Task 16); every earlier run uses --seed 1.
+kind = "rtls"
+name = "m2_rtls"
+base_scenario = "rtls_nominal.toml"   # relative to this file
+runs = 100
+seed = 2027
+
+[envelope]
+alt_m = [58000.0, 66000.0]
+downrange_m = [45000.0, 55000.0]      # east of the pad
+crossrange_m = [-2000.0, 2000.0]      # north of the pad
+speed_mps = [1350.0, 1500.0]          # ground-relative
+fpa_deg = [35.0, 45.0]                # above the local horizontal
+prop_kg = [38000.0, 42000.0]
+aero_scale = [0.8, 1.2]
+thrust_scale = [0.97, 1.03]
+wind_max_mps = 10.0                   # horizontal, direction uniform
+
+[success]
+max_vertical_speed_mps = 3.0
+max_horizontal_speed_mps = 1.5
+max_tilt_deg = 5.0
+max_rate_deg_s = 5.0
+max_offset_m = 10.0
+# M1 verdict (Piano 4): settled on intact legs, tilt < 10 deg, foot-plane centre within max_offset_m; the first five values are reported at first contact only.
+max_settled_tilt_deg = 10.0
+
+[targets]
+min_landing_pct = 90.0

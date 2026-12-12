@@ -92,6 +92,9 @@ pub struct Targets {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignConfig {
+    /// Campaign kind: absent or `"m1"` (see [`crate::campaign::campaign_kind`]).
+    #[serde(default)]
+    pub kind: Option<String>,
     pub name: String,
     /// Base scenario, relative to the folder of the campaign file.
     pub base_scenario: PathBuf,
@@ -123,6 +126,9 @@ impl CampaignConfig {
         }
         if self.runs == 0 {
             return Err("runs: must be > 0".into());
+        }
+        if self.kind.as_deref().is_some_and(|k| k != "m1") {
+            return Err(format!("kind: expected \"m1\", found {:?}", self.kind));
         }
         range("fault_fraction", [self.fault_fraction; 2], 0.0, 1.0)?;
         let e = &self.envelope;
