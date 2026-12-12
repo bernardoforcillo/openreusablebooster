@@ -117,7 +117,6 @@ impl RtlsModeManager {
             return self.mode;
         }
         let coast_done = i.time_in_mode_s >= SEP_COAST_S && i.nav_healthy;
-        let peak_high = unpowered_peak_high(i.q_peak_unpowered_pa, i.heat_peak_unpowered);
         self.mode = match self.mode {
             Separation if coast_done && !i.aero_branch && i.q_pa <= Q_FLIP_MAX_PA => Flip,
             Separation
@@ -150,7 +149,8 @@ impl RtlsModeManager {
             BallisticCoast
                 if i.v_up < 0.0
                     && i.q_pa >= Q_AERO_PA
-                    && (!peak_high || i.altitude_m < ENTRY_MIN_ALT_M) =>
+                    && (unpowered_peak_low(i.q_peak_unpowered_pa, i.heat_peak_unpowered)
+                        || i.altitude_m < ENTRY_MIN_ALT_M) =>
             {
                 AeroDescent
             }
@@ -178,6 +178,14 @@ fn landed(i: &RtlsModeInputs) -> bool {
 /// The unpowered prediction exceeds a start threshold of the entry burn.
 fn unpowered_peak_high(q_peak_unpowered: f64, heat_peak_unpowered: f64) -> bool {
     q_peak_unpowered > Q_ENTRY_START_PA || heat_peak_unpowered > HEAT_ENTRY_START_W_M2
+}
+
+/// The unpowered prediction is at or below both start thresholds of the
+/// entry burn. Not the negation of [`unpowered_peak_high`]: a NaN peak (a
+/// failed or not yet run prediction) is neither high nor low, so it never
+/// lets the coast skip the entry burn.
+fn unpowered_peak_low(q_peak_unpowered: f64, heat_peak_unpowered: f64) -> bool {
+    q_peak_unpowered <= Q_ENTRY_START_PA && heat_peak_unpowered <= HEAT_ENTRY_START_W_M2
 }
 
 /// A fault code with any navigation-class bit (`NAV_CLASS`): `Abort`.
@@ -590,6 +598,20 @@ mod tests {
             ..low_peak
         };
         assert_eq!(step(BallisticCoast, &in_window), AeroDescent);
+        // A NaN peak (failed or not yet run prediction) inside the window is
+        // not a low peak: hold the coast rather than skip the entry burn.
+        for (q_peak, heat_peak) in [
+            (f64::NAN, f64::NAN),
+            (f64::NAN, HEAT_ENTRY_START_W_M2),
+            (Q_ENTRY_START_PA, f64::NAN),
+        ] {
+            let i = RtlsModeInputs {
+                q_peak_unpowered_pa: q_peak,
+                heat_peak_unpowered: heat_peak,
+                ..in_window
+            };
+            assert_eq!(step(BallisticCoast, &i), BallisticCoast, "{i:?}");
+        }
         // Needs descent and q >= Q_AERO_PA.
         for i in [
             RtlsModeInputs {
@@ -762,6 +784,138 @@ mod tests {
         assert!(!entry_should_start(nan, -1.0, 9e4, 2e5));
         assert!(!entry_should_start(40_000.0, nan, 9e4, 2e5));
         assert!(!entry_should_start(40_000.0, -1.0, nan, nan));
+    }
+
+    /// Sets one f64 field of `i` to NaN by name.
+    fn with_nan(i: RtlsModeInputs, field: &str) -> RtlsModeInputs {
+        let mut i = i;
+        let nan = f64::NAN;
+        match field {
+            "time_in_mode_s" => i.time_in_mode_s = nan,
+            "altitude_m" => i.altitude_m = nan,
+            "v_up" => i.v_up = nan,
+            "h" => i.h = nan,
+            "v_d" => i.v_d = nan,
+            "h_stop_design" => i.h_stop_design = nan,
+            "att_err_rad" => i.att_err_rad = nan,
+            "omega_rad_s" => i.omega_rad_s = nan,
+            "q_pa" => i.q_pa = nan,
+            "q_peak_unpowered_pa" => i.q_peak_unpowered_pa = nan,
+            "heat_peak_unpowered" => i.heat_peak_unpowered = nan,
+            "speed_air" => i.speed_air = nan,
+            "aoa_rad" => i.aoa_rad = nan,
+            "miss_m" => i.miss_m = nan,
+            "reach_m" => i.reach_m = nan,
+            _ => panic!("unknown field {field}"),
+        }
+        i
+    }
+
+    #[test]
+    fn single_nan_field_never_transitions() {
+        // For each transition: a base that takes it, and the f64 fields its
+        // rule depends on (none of them backed up by another true disjunct).
+        // NaN in any one of them must hold the mode.
+        let vacuum_flip = RtlsModeInputs {
+            time_in_mode_s: SEP_COAST_S,
+            q_pa: Q_FLIP_MAX_PA,
+            ..quiet()
+        };
+        let aero_descending = RtlsModeInputs {
+            v_up: -10.0,
+            ..aero_sep()
+        };
+        let peak_low_in_window = RtlsModeInputs {
+            altitude_m: 40_000.0,
+            v_up: -300.0,
+            q_pa: Q_AERO_PA,
+            q_peak_unpowered_pa: Q_ENTRY_START_PA,
+            heat_peak_unpowered: HEAT_ENTRY_START_W_M2,
+            ..quiet()
+        };
+        let below_window = RtlsModeInputs {
+            altitude_m: ENTRY_MIN_ALT_M - 1.0,
+            q_pa: Q_AERO_PA,
+            ..coast_high_peak()
+        };
+        let at_floor = RtlsModeInputs {
+            speed_air: ENTRY_V_FLOOR_MPS,
+            ..quiet()
+        };
+        let stopped = RtlsModeInputs {
+            h: 0.8,
+            v_d: 0.1,
+            ..descent_ready()
+        };
+        let cases: [(FswMode, RtlsModeInputs, FswMode, &[&str]); 9] = [
+            (Separation, vacuum_flip, Flip, &["time_in_mode_s", "q_pa"]),
+            (
+                Separation,
+                aero_sep(),
+                Boostback,
+                &[
+                    "time_in_mode_s",
+                    "v_up",
+                    "att_err_rad",
+                    "omega_rad_s",
+                    "miss_m",
+                    "reach_m",
+                ],
+            ),
+            (
+                Separation,
+                aero_descending,
+                BallisticCoast,
+                &["time_in_mode_s", "v_up"],
+            ),
+            (
+                Flip,
+                RtlsModeInputs {
+                    att_err_rad: BB_IGNITE_ERR_RAD,
+                    ..quiet()
+                },
+                Boostback,
+                &["att_err_rad"],
+            ),
+            (
+                BallisticCoast,
+                coast_high_peak(),
+                EntryBurn,
+                &["altitude_m", "v_up", "q_peak_unpowered_pa", "att_err_rad"],
+            ),
+            (
+                BallisticCoast,
+                peak_low_in_window,
+                AeroDescent,
+                &["v_up", "q_pa", "q_peak_unpowered_pa", "heat_peak_unpowered"],
+            ),
+            (
+                BallisticCoast,
+                below_window,
+                AeroDescent,
+                &["altitude_m", "v_up", "q_pa"],
+            ),
+            (EntryBurn, at_floor, AeroDescent, &["speed_air"]),
+            (
+                AeroDescent,
+                descent_ready(),
+                Ignition,
+                &["h_stop_design", "v_d", "aoa_rad"],
+            ),
+        ];
+        for (from, base, to, fields) in cases {
+            assert_eq!(step(from, &base), to, "{from:?} base");
+            for field in fields {
+                let i = with_nan(base, field);
+                assert_eq!(step(from, &i), from, "{from:?}, NaN {field}");
+            }
+        }
+        // Touchdown: NaN in either h or v_d holds the landing burn.
+        assert_eq!(step(LandingBurn, &stopped), Touchdown);
+        for field in ["h", "v_d"] {
+            let i = with_nan(stopped, field);
+            assert_eq!(step(LandingBurn, &i), LandingBurn, "NaN {field}");
+        }
     }
 
     #[test]
