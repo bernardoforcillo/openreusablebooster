@@ -38,6 +38,7 @@ fn full_thrust() -> ConstFsw {
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
         gear: GearCommand::Stow,
+        ..CommandFrame::SAFE
     })
 }
 

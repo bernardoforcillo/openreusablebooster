@@ -1,0 +1,37 @@
+# Return to launch site from stage separation (guidance case B). Approximate.
+# Downrange 50 km at 62 km, flying 1100 m/s east and 900 m/s up, nose along
+# the air velocity. Vacuum branch: RCS flip, three-engine boostback towards
+# the sea point 1 km offshore, commit to the pad below 60 km, steered entry
+# burn, grid-fin descent and a landing burn on the centre engine.
+# Run with --fsw gnc.
+name = "rtls_nominal"
+seed = 42
+duration_s = 450.0
+pad_lat_deg = 28.5
+pad_lon_deg = -80.6
+
+[initial]
+alt_m = 62000.0
+offset_en_m = [50000.0, 0.0]
+vel_enu_mps = [1100.0, 0.0, 900.0]
+tilt_deg = 0.0
+tilt_azimuth_deg = 0.0
+prop_mass_kg = 40000.0
+omega_b = [0.0, 0.0, 0.0]
+gear_pos = 0.0
+frame = "local"
+attitude = "prograde"
+
+[env]
+atmosphere = true
+wind_enu_mps = [0.0, 0.0, 0.0]
+
+[rates]
+physics_hz = 1000
+fsw_hz = 100
+telemetry_hz = 100
+
+[mission]
+profile = "rtls"
+target_sea_en_m = [1000.0, 0.0]
+commit_alt_m = 60000.0

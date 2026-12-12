@@ -8,7 +8,10 @@
 //! `DRAW_STRIDE`).
 
 use crate::gpu::{DEPTH_FORMAT, Gpu};
-use crate::mesh::{Mesh, Vertex, booster_mesh, ground_mesh, leg_mesh, pad_mesh, plume_mesh};
+use crate::mesh::{
+    Mesh, Vertex, booster_mesh, fin_mesh, ground_mesh, leg_mesh, pad_mesh, plume_mesh,
+    rcs_puff_mesh,
+};
 use crate::palette::{AMBIENT, LIGHT_DIR, SKY};
 use crate::scene::{LineVertex, MeshKind, SceneFrame};
 use bytemuck::{Pod, Zeroable};
@@ -17,12 +20,12 @@ use std::mem::size_of;
 use wgpu::util::DeviceExt;
 
 /// Maximum number of meshes drawn in a frame; any extra ones are ignored.
-pub const MAX_DRAWS: usize = 16;
+pub const MAX_DRAWS: usize = 32;
 /// Stride between per-draw uniforms (a multiple of the minimum dynamic
 /// offset alignment, which wgpu caps at 256).
 const DRAW_STRIDE: u64 = 256;
 /// Size of the per-draw uniform buffer.
-const DRAW_BUFFER_SIZE: u64 = 4096;
+const DRAW_BUFFER_SIZE: u64 = 8192;
 const _: () = assert!(MAX_DRAWS as u64 * DRAW_STRIDE <= DRAW_BUFFER_SIZE);
 
 /// Rectangle of the target the scene is drawn into, in pixels.
@@ -157,6 +160,8 @@ pub struct SceneRenderer {
     pad: GpuMesh,
     plume: GpuMesh,
     leg: GpuMesh,
+    fin: GpuMesh,
+    rcs_puff: GpuMesh,
     depth: Option<(wgpu::TextureView, [u32; 2])>,
 }
 
@@ -356,6 +361,8 @@ impl SceneRenderer {
             pad: GpuMesh::new(device, &pad_mesh(), "pad"),
             plume: GpuMesh::new(device, &plume_mesh(), "plume"),
             leg: GpuMesh::new(device, &leg_mesh(), "leg"),
+            fin: GpuMesh::new(device, &fin_mesh(), "fin"),
+            rcs_puff: GpuMesh::new(device, &rcs_puff_mesh(), "rcs_puff"),
             depth: None,
         }
     }
@@ -367,6 +374,8 @@ impl SceneRenderer {
             MeshKind::Pad => &self.pad,
             MeshKind::Plume => &self.plume,
             MeshKind::Leg => &self.leg,
+            MeshKind::GridFin => &self.fin,
+            MeshKind::RcsPuff => &self.rcs_puff,
         }
     }
 

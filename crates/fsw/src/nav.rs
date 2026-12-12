@@ -23,7 +23,7 @@
 use crate::config::FswConfig;
 use crate::env::PadFrame;
 use crate::math::{Mat3, Quat, Vec3};
-use msgs::{GnssFix, ImuSample, NavEstimate, RadarAltSample, TimeNs};
+use msgs::{GnssFix, ImuSample, MissionProfile, NavEstimate, RadarAltSample, TimeNs};
 
 /// Size of the error state.
 const N: usize = 15;
@@ -78,7 +78,14 @@ const MAX_EXTRAPOLATION_NS: u64 = 50_000_000;
 /// Health limits: position sigma (m), attitude sigma (deg) and speed (m/s).
 pub const HEALTHY_MAX_POS_SIGMA: f64 = 20.0;
 pub const HEALTHY_MAX_ATT_SIGMA_DEG: f64 = 3.0;
+/// Speed limit of the `Landing` profile (M1), m/s.
 pub const HEALTHY_MAX_SPEED: f64 = 2000.0;
+/// Speed limit of the `Rtls` profile (separation at up to about 1.4 km/s,
+/// entry interface faster), m/s.
+pub const HEALTHY_MAX_SPEED_RTLS: f64 = 3000.0;
+/// Fraction of a marked specific-force step used as the velocity process
+/// noise of the next sample (`mark_thrust_step`).
+const THRUST_STEP_NOISE_FRAC: f64 = 0.2;
 
 /// Navigation solution.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +169,11 @@ pub struct Navigator {
     burning: bool,
     /// The next propagation follows a change of `burning`.
     burn_step: bool,
+    /// Velocity process noise of the next propagation after
+    /// `mark_thrust_step`, m/s^2 (0 = none pending).
+    thrust_step_q: f64,
+    /// Health speed limit of the mission profile, m/s.
+    max_speed: f64,
     rejects: u32,
     /// Distance of the CG from the nozzle exit plane (radar mount) along
     /// body +x, m.
@@ -210,6 +222,11 @@ impl Navigator {
             omega_body: Vec3::ZERO,
             burning: false,
             burn_step: false,
+            thrust_step_q: 0.0,
+            max_speed: match cfg.mission.profile {
+                MissionProfile::Landing => HEALTHY_MAX_SPEED,
+                MissionProfile::Rtls => HEALTHY_MAX_SPEED_RTLS,
+            },
             rejects: 0,
             cg_x: cfg.vehicle.mass_props(init.prop_mass_kg).cg_x,
             foot_offset: cfg.vehicle.foot_offset_m,
@@ -270,14 +287,9 @@ impl Navigator {
         add_block(&mut phi, ITH, IBG, c_nb, -dt);
         let mut p = mul_abt(&mul(&phi, &self.p), &phi);
 
-        let q_a = if self.burn_step {
-            Q_ACCEL_STEP
-        } else if self.burning {
-            Q_ACCEL_BURN
-        } else {
-            Q_ACCEL_COAST
-        };
+        let q_a = self.accel_process_noise();
         self.burn_step = false;
+        self.thrust_step_q = 0.0;
         let q = [
             (IV, (q_a * dt) * (q_a * dt)),
             (ITH, (Q_ATT * dt) * (Q_ATT * dt)),
@@ -440,6 +452,31 @@ impl Navigator {
         }
     }
 
+    /// A change of the expected specific force by `df_mps2` (RTLS engine-set
+    /// changes, from 1 to 3 engines and back): the next IMU sample uses the
+    /// velocity process noise `max(Q_ACCEL_STEP, 0.2 |df|)`. Several marks
+    /// before one sample keep the largest; a NaN step counts as
+    /// `Q_ACCEL_STEP`. Never called in the `Landing` profile.
+    pub fn mark_thrust_step(&mut self, df_mps2: f64) {
+        let q = (THRUST_STEP_NOISE_FRAC * df_mps2.abs()).max(Q_ACCEL_STEP);
+        self.thrust_step_q = self.thrust_step_q.max(q);
+    }
+
+    /// Velocity process noise of the next propagation, m/s^2: a marked
+    /// thrust step, else `Q_ACCEL_STEP` after a change of `burning`, else
+    /// the burn or coast value.
+    fn accel_process_noise(&self) -> f64 {
+        if self.thrust_step_q > 0.0 {
+            self.thrust_step_q
+        } else if self.burn_step {
+            Q_ACCEL_STEP
+        } else if self.burning {
+            Q_ACCEL_BURN
+        } else {
+            Q_ACCEL_COAST
+        }
+    }
+
     /// State at the instant of the last IMU sample.
     pub fn state(&self) -> NavState {
         NavState {
@@ -500,7 +537,9 @@ impl Navigator {
     }
 
     /// False if the state is not finite, `pos_sigma > 20 m`,
-    /// `att_sigma > 3°` or `|v| > 2000 m/s`.
+    /// `att_sigma > 3°` or `|v|` above the profile limit (`Landing`:
+    /// `HEALTHY_MAX_SPEED` = 2000 m/s, `Rtls`: `HEALTHY_MAX_SPEED_RTLS` =
+    /// 3000 m/s).
     pub fn healthy(&self) -> bool {
         let s = self.state();
         let finite = [s.pos, s.vel, s.accel_bias, s.gyro_bias]
@@ -512,7 +551,7 @@ impl Navigator {
         finite
             && s.pos_sigma <= HEALTHY_MAX_POS_SIGMA
             && s.att_sigma <= HEALTHY_MAX_ATT_SIGMA_DEG.to_radians()
-            && s.vel.norm() <= HEALTHY_MAX_SPEED
+            && s.vel.norm() <= self.max_speed
     }
 
     /// Scalar updates rejected by the NIS gate since start.
@@ -597,7 +636,7 @@ fn symmetrize(p: &mut Cov) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LateralLaw, booster};
+    use crate::config::{LateralLaw, MissionConfig, booster};
     use msgs::NavInit;
 
     const DEG: f64 = core::f64::consts::PI / 180.0;
@@ -624,6 +663,11 @@ mod tests {
     /// Navigator from an exact handover at `p`, `v`, `q_nb` (ENU), at t = 1 s,
     /// with sigmas 3 m, 0.3 m/s and 0.5°.
     fn nav_at(p: Vec3, v: Vec3, q_nb: Quat) -> Navigator {
+        nav_profile(p, v, q_nb, MissionProfile::Landing)
+    }
+
+    /// `nav_at` flying the mission profile `profile`.
+    fn nav_profile(p: Vec3, v: Vec3, q_nb: Quat, profile: MissionProfile) -> Navigator {
         let pad = pad();
         let init = NavInit {
             t: TimeNs(T0_NS),
@@ -642,6 +686,10 @@ mod tests {
             pad_lon_rad: -80.6 * DEG,
             init,
             lateral: LateralLaw::Cascade,
+            mission: MissionConfig {
+                profile,
+                ..MissionConfig::LANDING
+            },
         })
     }
 
@@ -1041,6 +1089,80 @@ mod tests {
         let mut nan = nav.clone();
         nan.pos.y = f64::NAN;
         assert!(!nan.healthy());
+    }
+
+    #[test]
+    fn healthy_speed_limit_is_per_profile() {
+        let p = Vec3::new(0.0, 0.0, 50000.0);
+        let v = Vec3::new(-1500.0, 0.0, 2000.0);
+        assert_eq!(v.norm(), 2500.0);
+        let landing = nav_profile(p, v, up_q(), MissionProfile::Landing);
+        let rtls = nav_profile(p, v, up_q(), MissionProfile::Rtls);
+        assert!(!landing.healthy());
+        assert!(rtls.healthy());
+        // Both limits are inclusive and NaN still fails.
+        let mut at = nav_profile(
+            p,
+            Vec3::new(0.0, 0.0, 2000.0),
+            up_q(),
+            MissionProfile::Landing,
+        );
+        assert!(at.healthy());
+        at.vel.z = 2000.5;
+        assert!(!at.healthy());
+        let mut r = rtls.clone();
+        r.vel = Vec3::new(0.0, 0.0, HEALTHY_MAX_SPEED_RTLS);
+        assert!(r.healthy());
+        r.vel.z = 3000.5;
+        assert!(!r.healthy());
+        r.vel.z = f64::NAN;
+        assert!(!r.healthy());
+        assert_eq!(HEALTHY_MAX_SPEED, 2000.0);
+        assert_eq!(HEALTHY_MAX_SPEED_RTLS, 3000.0);
+    }
+
+    #[test]
+    fn thrust_step_noise_scales() {
+        // As `thrust_change_inflates_velocity_noise_once`: the difference of
+        // the velocity variances of two filters is the process noise alone.
+        let p = Vec3::new(0.0, 0.0, 1000.0);
+        let mut a = nav_at(p, Vec3::ZERO, up_q());
+        let mut b = a.clone();
+        let pad = *a.pad();
+        let dt: f64 = 0.01;
+        let q = |qa: f64| (qa * dt) * (qa * dt);
+        let mut k = 0u64;
+        let mut step = |a: &mut Navigator, b: &mut Navigator| {
+            k += 1;
+            let s = imu_for(&pad, TimeNs(T0_NS + k * 10_000_000), up_q(), p, Vec3::ZERO);
+            let d0 = b.p[IV][IV] - a.p[IV][IV];
+            assert!(a.on_imu(&s).used && b.on_imu(&s).used);
+            b.p[IV][IV] - a.p[IV][IV] - d0
+        };
+        b.mark_thrust_step(48.0);
+        assert!((b.accel_process_noise() - 9.6).abs() < 1e-12);
+        let big = step(&mut a, &mut b);
+        assert!((big - (q(9.6) - q(0.05))).abs() < 1e-12, "{big}");
+        // Used once.
+        assert_eq!(b.accel_process_noise(), Q_ACCEL_COAST);
+        let none = step(&mut a, &mut b);
+        assert!(none.abs() < 1e-12, "{none}");
+        // Small steps use the Q_ACCEL_STEP floor, the sign does not matter.
+        b.mark_thrust_step(-5.0);
+        assert_eq!(b.accel_process_noise(), 3.0);
+        let small = step(&mut a, &mut b);
+        assert!((small - (q(3.0) - q(0.05))).abs() < 1e-12, "{small}");
+        // The largest of several marks wins; NaN counts as the floor.
+        b.mark_thrust_step(f64::NAN);
+        assert_eq!(b.accel_process_noise(), 3.0);
+        b.mark_thrust_step(48.0);
+        b.mark_thrust_step(5.0);
+        assert!((b.accel_process_noise() - 9.6).abs() < 1e-12);
+        // A marked step also covers a simultaneous change of `burning`.
+        b.set_burning(true);
+        assert!((b.accel_process_noise() - 9.6).abs() < 1e-12);
+        step(&mut a, &mut b);
+        assert_eq!(b.accel_process_noise(), Q_ACCEL_BURN);
     }
 
     /// cg_x of the handover propellant of `nav_at` (4000 kg).

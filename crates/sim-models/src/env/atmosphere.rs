@@ -1,11 +1,14 @@
-//! US Standard Atmosphere 1976.
+//! US Standard Atmosphere 1976 (`UsStd1976`) and its extension above 86 km
+//! (`Us76Extended`).
 //!
 //! The input of `Atmosphere::sample` is the GEOPOTENTIAL altitude in metres, not
 //! the geometric one: the tabulated US76 values (e.g. 11000 m -> 216.65 K) are
 //! geopotential. Anyone starting from a geometric altitude must convert it with
 //! `earth::geometric_to_geopotential`. Valid from 0 to 84852 m geopotential
 //! (= 86 km geometric); outside the range the altitude is clamped to the edges, so
-//! values stay finite even at negative altitude or above 86 km.
+//! values stay finite even at negative altitude or above 86 km. `Us76Extended`
+//! is identical up to 84852 m and continues above it with an isothermal
+//! exponential tail.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtmoSample {
@@ -98,6 +101,49 @@ impl Atmosphere for UsStd1976 {
     }
 }
 
+/// Temperature of the 71-84.852 km layer at `H_MAX` [K] (186.946 K), the
+/// constant temperature of the isothermal tail. The expression repeats, in the
+/// same order, the per-layer sums that `UsStd1976::sample` performs, so it is
+/// bit-identical to `UsStd1976.sample(H_MAX).temperature`.
+pub const TAIL_T_K: f64 = T0
+    + LAYERS[0].1 * (LAYERS[1].0 - LAYERS[0].0)
+    + LAYERS[1].1 * (LAYERS[2].0 - LAYERS[1].0)
+    + LAYERS[2].1 * (LAYERS[3].0 - LAYERS[2].0)
+    + LAYERS[3].1 * (LAYERS[4].0 - LAYERS[3].0)
+    + LAYERS[4].1 * (LAYERS[5].0 - LAYERS[4].0)
+    + LAYERS[5].1 * (LAYERS[6].0 - LAYERS[5].0)
+    + LAYERS[6].1 * (H_MAX - LAYERS[6].0);
+
+/// Scale height of the isothermal tail, `R_AIR * TAIL_T_K / G0` [m] (5472.1 m).
+pub fn tail_scale_height_m() -> f64 {
+    R_AIR * TAIL_T_K / G0
+}
+
+/// US76 extended above 86 km. At or below `H_MAX` (84 852 m geopotential) it
+/// delegates to `UsStd1976` and is bit-identical to it (NaN and negative
+/// altitudes included); above it the atmosphere is isothermal at `TAIL_T_K`
+/// with pressure `p_top * exp(-(h - H_MAX) / H_S)`, `H_S = tail_scale_height_m()`.
+/// `UsStd1976` keeps its clamp (GPU twin parity).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Us76Extended;
+
+impl Atmosphere for Us76Extended {
+    fn sample(&self, geopotential_alt_m: f64) -> AtmoSample {
+        if geopotential_alt_m.is_nan() || geopotential_alt_m <= H_MAX {
+            return UsStd1976.sample(geopotential_alt_m);
+        }
+        let p_top = UsStd1976.sample(H_MAX).pressure;
+        let temperature = TAIL_T_K;
+        let pressure = p_top * (-(geopotential_alt_m - H_MAX) / tail_scale_height_m()).exp();
+        AtmoSample {
+            density: pressure / (R_AIR * temperature),
+            pressure,
+            temperature,
+            speed_of_sound: (GAMMA * R_AIR * temperature).sqrt(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +209,73 @@ mod tests {
             186.87,
             max_relative = 1e-3
         );
+    }
+
+    use crate::env::earth::geometric_to_geopotential;
+
+    #[test]
+    fn extended_matches_us76_up_to_h_max() {
+        let mut hs: Vec<f64> = (0..=84).map(|k| k as f64 * 1000.0).collect();
+        hs.push(H_MAX);
+        for h in hs {
+            let a = Us76Extended.sample(h);
+            let b = UsStd1976.sample(h);
+            for (x, y) in [
+                (a.density, b.density),
+                (a.pressure, b.pressure),
+                (a.temperature, b.temperature),
+                (a.speed_of_sound, b.speed_of_sound),
+            ] {
+                assert_eq!(x.to_bits(), y.to_bits(), "h = {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn tail_is_continuous_and_isothermal() {
+        let top = Us76Extended.sample(H_MAX);
+        assert_eq!(top.temperature.to_bits(), TAIL_T_K.to_bits());
+        let a = Us76Extended.sample(H_MAX + 1e-6);
+        assert!((a.pressure / top.pressure - 1.0).abs() < 1e-9);
+        assert!((a.density / top.density - 1.0).abs() < 1e-9);
+        for h in [H_MAX + 1e-6, 90_000.0, 150_000.0, 1e6] {
+            assert_eq!(Us76Extended.sample(h).temperature, TAIL_T_K);
+        }
+        assert_relative_eq!(TAIL_T_K, 186.946, max_relative = 1e-9);
+        assert_relative_eq!(top.speed_of_sound, 274.1, max_relative = 1e-3);
+    }
+
+    #[test]
+    fn density_at_100km_geometric() {
+        let rho = Us76Extended
+            .sample(geometric_to_geopotential(100_000.0))
+            .density;
+        assert_relative_eq!(rho, 5.79e-7, max_relative = 1e-2);
+    }
+
+    #[test]
+    fn tail_monotonic_and_finite_to_1000km() {
+        let mut prev = f64::INFINITY;
+        for k in 85..=200 {
+            let rho = Us76Extended.sample(k as f64 * 1000.0).density;
+            assert!(rho < prev, "k = {k}");
+            prev = rho;
+        }
+        let mut h = 0.0;
+        while h <= 1e6 {
+            let a = Us76Extended.sample(h);
+            assert!(a.density.is_finite() && a.density >= 0.0, "h = {h}");
+            assert!(a.pressure.is_finite() && a.pressure >= 0.0, "h = {h}");
+            h += 1000.0;
+        }
+        for h in [f64::NAN, f64::INFINITY, -500.0] {
+            let a = Us76Extended.sample(h);
+            assert!(a.density.is_finite() && a.density >= 0.0, "h = {h}");
+        }
+    }
+
+    #[test]
+    fn tail_scale_height() {
+        assert!((tail_scale_height_m() - 5472.1).abs() < 0.1);
     }
 }

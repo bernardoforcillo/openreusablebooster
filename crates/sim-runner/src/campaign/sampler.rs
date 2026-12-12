@@ -292,6 +292,11 @@ mod tests {
                         assert!(range.contains(factor), "{fault:?}");
                     }
                     FaultSpec::SensorStuck { .. } => {}
+                    FaultSpec::EngineOut { .. }
+                    | FaultSpec::RcsStuckOff { .. }
+                    | FaultSpec::FinStuck { .. } => {
+                        panic!("the M1 sampler never draws {fault:?}")
+                    }
                 }
             }
         }
@@ -343,6 +348,9 @@ mod tests {
                 FaultSpec::SensorStuck { sensor, .. } => format!("stuck_{}", sensor.name()),
                 FaultSpec::SensorNoise { sensor, .. } => format!("noise_{}", sensor.name()),
                 FaultSpec::ThrustLoss { .. } => "thrust_loss".to_string(),
+                FaultSpec::EngineOut { .. }
+                | FaultSpec::RcsStuckOff { .. }
+                | FaultSpec::FinStuck { .. } => panic!("the M1 sampler never draws {fault:?}"),
             };
             if !kinds.contains(&k) {
                 kinds.push(k);

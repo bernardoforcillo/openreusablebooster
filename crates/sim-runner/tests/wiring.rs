@@ -1,7 +1,7 @@
 //! Cross-check between the FSW and the simulator models, and generation of the
 //! navigation handover state (Plan 2, Task 5).
 
-use fsw::config::{LateralLaw, MAX_AERO_POINTS};
+use fsw::config::{ClusterParams, LateralLaw, MAX_AERO_POINTS, MissionConfig};
 use fsw::engine::ThrottleModel;
 use fsw::env::{PadFrame, atmosphere, gravity_ecef};
 use fsw::math::{Quat, Vec3};
@@ -12,7 +12,7 @@ use sim_models::env::earth::{enu_basis, geodetic_to_ecef, geometric_to_geopotent
 use sim_models::env::gravity::{Gravity, PointMassJ2};
 use sim_models::vehicle::VehicleConfig;
 use sim_models::vehicle::engine::Engine;
-use sim_runner::wiring::{HANDOVER_SEED_ID, fsw_config, nav_init, vehicle_params};
+use sim_runner::wiring::{HANDOVER_SEED_ID, fsw_config, mission_config, nav_init, vehicle_params};
 
 const VEHICLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vehicles/booster.toml");
 
@@ -337,4 +337,123 @@ fn oversized_aero_grid_is_rejected() {
     assert!(e.to_lowercase().contains("mach"), "{e}");
     let e = fsw_config(&v, &sim(1), LateralLaw::Cascade).unwrap_err();
     assert!(e.to_lowercase().contains("mach"), "{e}");
+}
+
+#[test]
+fn wiring_mirrors_cluster_rcs_fins() {
+    let v = vehicle();
+    let p = vehicle_params(&v).unwrap();
+
+    let c = v.cluster.as_ref().unwrap();
+    assert_eq!(p.cluster.count, c.count);
+    assert_eq!(p.cluster.count, 9);
+    assert_eq!(p.cluster.mount_yz[0], [0.0, 0.0]);
+    for (i, az) in c.outer_azimuths_deg.iter().enumerate() {
+        let (s, co) = az.to_radians().sin_cos();
+        let yz = p.cluster.mount_yz[i + 1];
+        assert_eq!(
+            yz,
+            [c.outer_radius_m * co, c.outer_radius_m * s],
+            "engine {}",
+            i + 1
+        );
+    }
+    for yz in &p.cluster.mount_yz[9..] {
+        assert_eq!(*yz, [0.0, 0.0]);
+    }
+
+    let r = v.rcs.as_ref().unwrap();
+    let pr = p.rcs.unwrap();
+    assert_eq!(pr.count, r.thrusters.len());
+    assert_eq!(pr.count, 8);
+    assert_eq!(pr.isp_s, r.isp_s);
+    assert_eq!(pr.gas_kg, r.gas_mass_kg);
+    for (j, (t, pt)) in r.thrusters.iter().zip(&pr.thrusters).enumerate() {
+        assert_eq!(pt.pos_b, t.pos_m, "thruster {j}");
+        assert_eq!(pt.dir_b, t.dir, "thruster {j}");
+        assert_eq!(pt.thrust_n, t.thrust_n, "thruster {j}");
+    }
+
+    let g = v.grid_fins.as_ref().unwrap();
+    let f = p.fins.unwrap();
+    assert_eq!(f.hinge_x_m, g.hinge_x_m);
+    assert_eq!(f.span_radius_m, g.span_radius_m);
+    assert_eq!(f.area_m2, g.area_m2);
+    assert_eq!(f.cn_delta_per_rad, g.cn_delta_per_rad);
+    assert_eq!(f.max_rad, g.max_deflection_deg.to_radians());
+    assert_eq!(f.rate_rad_s, g.max_rate_deg_s.to_radians());
+    assert!((f.max_rad - 20f64.to_radians()).abs() < 1e-15);
+    assert!((f.rate_rad_s - 35f64.to_radians()).abs() < 1e-15);
+    assert_eq!(f.tau_s, g.tau_s);
+    assert_eq!(f.deploy_s, g.deploy_s);
+    assert_eq!(f.drag_area_m2, g.drag_area_m2);
+    assert_eq!(f.eff_len, g.eff_mach.len());
+    assert_eq!(&f.eff_mach[..f.eff_len], &g.eff_mach[..]);
+    assert_eq!(&f.eff[..f.eff_len], &g.eff[..]);
+    // The FSW effectiveness equals the simulator's at every Mach.
+    let fins = v.grid_fins().unwrap();
+    for m in [0.0, 0.5, 0.9, 1.0, 1.2, 1.7, 3.0, 7.0, 10.0, f64::NAN] {
+        assert_eq!(p.fin_eff(m), fins.effectiveness(m), "mach {m}");
+    }
+
+    assert!((p.cn_slope_180 - 2.2938).abs() < 1e-4, "{}", p.cn_slope_180);
+    assert_eq!(p.xcp_180_m, 24.0);
+    assert_eq!(p.validate(), Ok(()));
+}
+
+#[test]
+fn mission_config_maps_profile() {
+    let s = scenario(1);
+    let m = mission_config(&s);
+    assert_eq!(m.profile, msgs::MissionProfile::Landing);
+    assert_eq!(m, MissionConfig::LANDING);
+    let c = fsw_config(&vehicle(), &sim(1), LateralLaw::Cascade).unwrap();
+    assert_eq!(c.mission, MissionConfig::LANDING);
+
+    let rtls: Scenario = format!(
+        "{SCENARIO}\n[mission]\nprofile = \"rtls\"\ntarget_sea_en_m = [1000.0, 0.0]\ncommit_alt_m = 60000.0\n"
+    )
+    .parse()
+    .unwrap();
+    let m = mission_config(&rtls);
+    assert_eq!(m.profile, msgs::MissionProfile::Rtls);
+    assert_eq!(m.target_sea_en_m, [1000.0, 0.0]);
+    assert_eq!(m.commit_alt_m, 60000.0);
+    let s = Simulation::new(vehicle(), rtls).unwrap();
+    let c = fsw_config(&vehicle(), &s, LateralLaw::Cascade).unwrap();
+    assert_eq!(c.mission, m);
+}
+
+#[test]
+fn rtls_profile_requires_rcs_and_fins() {
+    let rtls: Scenario = format!("{SCENARIO}\n[mission]\nprofile = \"rtls\"\n")
+        .parse()
+        .unwrap();
+    let want = "rtls profile needs [cluster], [rcs] and [grid_fins] in the vehicle";
+    type Strip = fn(&mut VehicleConfig);
+    let strips: [Strip; 3] = [
+        |v| v.rcs = None,
+        |v| v.grid_fins = None,
+        |v| v.cluster = None,
+    ];
+    for (i, strip) in strips.iter().enumerate() {
+        let mut v = vehicle();
+        strip(&mut v);
+        let s = Simulation::new(v.clone(), rtls.clone()).unwrap();
+        let e = fsw_config(&v, &s, LateralLaw::Cascade).unwrap_err();
+        assert_eq!(e, want, "case {i}");
+        // The Landing profile still flies that vehicle.
+        let s = Simulation::new(v.clone(), scenario(1)).unwrap();
+        assert!(fsw_config(&v, &s, LateralLaw::Cascade).is_ok(), "case {i}");
+    }
+    // A vehicle without the M2 sections mirrors to a single engine, no RCS
+    // and no fins.
+    let mut v = vehicle();
+    v.cluster = None;
+    v.rcs = None;
+    v.grid_fins = None;
+    let p = vehicle_params(&v).unwrap();
+    assert_eq!(p.cluster, ClusterParams::SINGLE);
+    assert_eq!(p.rcs, None);
+    assert_eq!(p.fins, None);
 }

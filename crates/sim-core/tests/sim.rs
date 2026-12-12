@@ -208,6 +208,7 @@ fn nan_command_is_engine_off_and_counted() {
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
         gear: GearCommand::Stow,
+        ..CommandFrame::SAFE
     });
     let r = run(
         scenario(|s| {
@@ -237,6 +238,7 @@ fn nan_and_infinite_gimbal_and_throttle_are_counted() {
         gimbal_pitch_rad: f64::NAN,
         gimbal_yaw_rad: 0.01,
         gear: GearCommand::Stow,
+        ..CommandFrame::SAFE
     });
     let r = run(scenario(|s| s.duration_s = 0.1), &mut fsw);
     let last = r.telemetry.rows.last().unwrap();
@@ -255,6 +257,7 @@ fn out_of_range_commands_are_clamped_not_counted() {
         gimbal_pitch_rad: 1.0,
         gimbal_yaw_rad: -1.0,
         gear: GearCommand::Stow,
+        ..CommandFrame::SAFE
     });
     let r = run(
         scenario(|s| {
@@ -284,6 +287,7 @@ fn full_burn_runs_out_of_propellant() {
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
         gear: GearCommand::Stow,
+        ..CommandFrame::SAFE
     });
     let r = run(
         scenario(|s| {
@@ -940,6 +944,7 @@ fn throttle_response_follows_ignition_delay_and_first_order_lag() {
         gimbal_pitch_rad: 0.0,
         gimbal_yaw_rad: 0.0,
         gear: GearCommand::Stow,
+        ..CommandFrame::SAFE
     });
     let r = run(
         scenario(|s| {

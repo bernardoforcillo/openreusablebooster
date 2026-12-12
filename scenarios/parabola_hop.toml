@@ -1,0 +1,37 @@
+# The user's parabolic throw, started engine-first (aero-branch hop). Approximate.
+# 3 km above the pad, thrown 80 m/s east and 150 m/s up with 5830 kg of
+# propellant; only the initial attitude differs from the user's demo: the
+# engine points along the air velocity, the aerodynamically stable attitude.
+# Aero branch: no flip, retrograde boostback on the way up, grid-fin descent
+# and a landing burn on the centre engine.
+# Run with --fsw gnc.
+name = "parabola_hop"
+seed = 42
+duration_s = 150.0
+pad_lat_deg = 28.5
+pad_lon_deg = -80.6
+
+[initial]
+alt_m = 3000.0
+offset_en_m = [0.0, 0.0]
+vel_enu_mps = [80.0, 0.0, 150.0]
+tilt_deg = 0.0
+tilt_azimuth_deg = 0.0
+prop_mass_kg = 5830.0
+omega_b = [0.0, 0.0, 0.0]
+frame = "local"
+attitude = "retrograde"
+
+[env]
+atmosphere = true
+wind_enu_mps = [0.0, 0.0, 0.0]
+
+[rates]
+physics_hz = 1000
+fsw_hz = 100
+telemetry_hz = 100
+
+[mission]
+profile = "rtls"
+target_sea_en_m = [100.0, 0.0]
+commit_alt_m = 60000.0

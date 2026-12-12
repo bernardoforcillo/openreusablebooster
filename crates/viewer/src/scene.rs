@@ -5,10 +5,13 @@
 //! reduced to `f32`.
 
 use crate::camera::{CameraView, booster_focus};
+use crate::fins::{FINS, RCS_THRUSTERS, fin_axes, rcs_firing};
 use crate::flight::Flight;
 use crate::gear::{LEGS, leg_color, leg_segment};
-use crate::mesh::BOOSTER_CG_X_M;
-use crate::palette::{BOOSTER_MARKER, EST_TRAJ, GRID, THRUST, TRUE_TRAJ, VELOCITY};
+use crate::mesh::{BOOSTER_CG_X_M, EARTH_RADIUS_M, ground_drop_m};
+use crate::palette::{
+    BOOSTER_MARKER, EST_TRAJ, GRID, PHASE_COLORS, PHASE_UNKNOWN, THRUST, VELOCITY,
+};
 use crate::sample::Sample;
 use bytemuck::{Pod, Zeroable};
 use glam::{DQuat, DVec3, Mat4, Vec3};
@@ -59,6 +62,22 @@ pub enum MeshKind {
     Pad,
     Plume,
     Leg,
+    GridFin,
+    RcsPuff,
+}
+
+/// Trail colour of FSW mode `mode` (one per code 0-10, `PHASE_UNKNOWN`
+/// otherwise): the true trajectory is coloured by phase.
+pub fn phase_color(mode: u32) -> [f32; 3] {
+    PHASE_COLORS
+        .get(mode as usize)
+        .copied()
+        .unwrap_or(PHASE_UNKNOWN)
+}
+
+fn phase_rgba(mode: u32) -> [f32; 4] {
+    let [r, g, b] = phase_color(mode);
+    [r, g, b, 1.0]
 }
 
 impl MeshKind {
@@ -222,6 +241,80 @@ pub fn leg_draws(sample: &Sample, view: &CameraView) -> Vec<MeshDraw> {
     out
 }
 
+/// The grid-fin draws of `sample`: the plate of `mesh::fin_mesh` at each
+/// hinge, folded or open by `fins_deploy` and turned by `fin_act`
+/// (`fins::fin_axes`). Empty without grid-fin columns or with a non-finite
+/// state.
+pub fn fin_draws(sample: &Sample, view: &CameraView) -> Vec<MeshDraw> {
+    let Some(deploy) = sample.fins_deploy else {
+        return Vec::new();
+    };
+    let nozzle = nozzle_world(sample);
+    if !(nozzle.is_finite() && sample.att.is_finite()) {
+        return Vec::new();
+    }
+    (0..FINS)
+        .filter_map(|i| {
+            let (hinge, span, chord) = fin_axes(i, deploy, sample.fin_act[i]);
+            let (span, chord) = (sample.att * span, sample.att * chord);
+            let model = Mat4::from_cols(
+                span.as_vec3().extend(0.0),
+                chord.as_vec3().extend(0.0),
+                span.cross(chord).as_vec3().extend(0.0),
+                view.rel(nozzle + sample.att * hinge).extend(1.0),
+            );
+            model.is_finite().then_some(MeshDraw {
+                mesh: MeshKind::GridFin,
+                model,
+                unlit: false,
+                tint: [1.0; 4],
+            })
+        })
+        .collect()
+}
+
+/// The RCS puff draws of `sample`: one `mesh::rcs_puff_mesh` cone along
+/// `-dir` at the position of every thruster whose `rcs_cmd` bit is set.
+pub fn rcs_draws(sample: &Sample, view: &CameraView) -> Vec<MeshDraw> {
+    let nozzle = nozzle_world(sample);
+    if sample.rcs_cmd == 0 || !(nozzle.is_finite() && sample.att.is_finite()) {
+        return Vec::new();
+    }
+    rcs_firing(sample.rcs_cmd)
+        .filter_map(|j| {
+            let (pos, dir) = RCS_THRUSTERS[j];
+            let exhaust = -DVec3::from_array(dir);
+            let rot = sample.att * DQuat::from_rotation_arc(DVec3::X, exhaust);
+            let at = nozzle + sample.att * DVec3::from_array(pos);
+            let model = Mat4::from_rotation_translation(rot.as_quat(), view.rel(at));
+            model.is_finite().then_some(MeshDraw {
+                mesh: MeshKind::RcsPuff,
+                model,
+                unlit: true,
+                tint: [1.0; 4],
+            })
+        })
+        .collect()
+}
+
+/// Model matrix of the curved ground (`mesh::ground_mesh`) centred under
+/// the eye at `c = (eye.x, eye.y)`. The mesh drops its vertices by
+/// `ground_drop_m(|l|)` of their offset `l` from its centre; the drop from
+/// the pad at `c + l` is `(|c|^2 + 2 c.l + |l|^2) / (2 RE)`, so the model
+/// lowers the mesh by `ground_drop_m(|c|)` and shears z by `-(c.l) / RE`:
+/// the ground is the same sphere wherever the eye is.
+pub fn ground_model(view: &CameraView) -> Mat4 {
+    let c = DVec3::new(view.eye.x, view.eye.y, 0.0);
+    let centre = DVec3::new(c.x, c.y, -ground_drop_m(c.length()));
+    let shear = Mat4::from_cols(
+        glam::Vec4::new(1.0, 0.0, (-c.x / EARTH_RADIUS_M) as f32, 0.0),
+        glam::Vec4::new(0.0, 1.0, (-c.y / EARTH_RADIUS_M) as f32, 0.0),
+        glam::Vec4::Z,
+        glam::Vec4::W,
+    );
+    Mat4::from_translation(view.rel(centre)) * shear
+}
+
 /// Accumulates line segments relative to the eye.
 struct Lines<'a> {
     view: &'a CameraView,
@@ -319,7 +412,7 @@ pub fn build_scene(
     let mut draws = vec![
         MeshDraw {
             mesh: MeshKind::Ground,
-            model: Mat4::from_translation(view.rel(DVec3::new(eye.x, eye.y, 0.0))),
+            model: ground_model(&view),
             unlit: false,
             tint: [1.0; 4],
         },
@@ -350,6 +443,8 @@ pub fn build_scene(
     }
 
     draws.extend(leg_draws(sample, &view));
+    draws.extend(fin_draws(sample, &view));
+    draws.extend(rcs_draws(sample, &view));
 
     let mut grid = Lines {
         view: &view,
@@ -370,7 +465,11 @@ pub fn build_scene(
         out: Vec::new(),
     };
     if opts.trajectory {
-        lines.polyline(flight.pos.iter().map(|&p| Some(p)), TRUE_TRAJ);
+        // Trail coloured by phase: each segment takes the mode of its
+        // first row.
+        for (k, pair) in flight.pos.windows(2).enumerate() {
+            lines.segment(pair[0], pair[1], phase_rgba(flight.mode[k]));
+        }
     }
     if opts.estimate
         && let Some(est) = &flight.est_pos
@@ -445,7 +544,11 @@ mod tests {
         let ground = find(&frame, MeshKind::Ground).expect("ground");
         assert_eq!(
             ground.model.w_axis.truncate(),
-            Vec3::new(0.0, 0.0, -view.eye.z as f32)
+            Vec3::new(
+                0.0,
+                0.0,
+                (-view.eye.z - ground_drop_m(view.eye.truncate().length())) as f32
+            )
         );
         assert!(find(&frame, MeshKind::Pad).is_some());
     }
@@ -568,6 +671,152 @@ mod tests {
     }
 
     /// Default follow view of `f` at `t` (320x240).
+    #[test]
+    fn phase_colors_are_distinct() {
+        let colors: Vec<[f32; 3]> = (0..=10).map(phase_color).collect();
+        assert_eq!(colors.len(), 11);
+        for (a, ca) in colors.iter().enumerate() {
+            for (b, cb) in colors.iter().enumerate().skip(a + 1) {
+                let d = (0..3).map(|k| (ca[k] - cb[k]).abs()).fold(0.0, f32::max);
+                assert!(d >= 0.2, "modes {a} and {b}: {ca:?} vs {cb:?}");
+            }
+        }
+        // LandingBurn keeps the M1 trail colour; unknown codes get one more.
+        assert_eq!(phase_rgba(2), TRUE_TRAJ);
+        assert_eq!(phase_color(11), PHASE_UNKNOWN);
+        assert!(!colors.contains(&PHASE_UNKNOWN));
+    }
+
+    #[test]
+    fn trail_is_coloured_by_phase() {
+        let mut s = SynthFlight::descent(11);
+        let mode: Vec<u32> = (0..11).map(|i| if i < 5 { 9 } else { 10 }).collect();
+        s.set("mode", Col::U32(mode));
+        let opts = SceneOptions {
+            estimate: false,
+            vectors: false,
+            ..SceneOptions::default()
+        };
+        let frame = scene_at(&s.flight(), 0.0, &opts);
+        assert_eq!(vertices_of(&frame, phase_rgba(9)).len(), 2 * 5);
+        assert_eq!(vertices_of(&frame, phase_rgba(10)).len(), 2 * 5);
+        assert!(vertices_of(&frame, TRUE_TRAJ).is_empty());
+    }
+
+    #[test]
+    fn ground_model_follows_the_sphere_from_any_eye() {
+        // Mesh vertex at offset l from the centre under the eye: its world
+        // height is minus the drop of its distance from the pad.
+        for eye in [
+            DVec3::new(0.0, 0.0, 100.0),
+            DVec3::new(45_000.0, -20_000.0, 60_000.0),
+            DVec3::new(-90_000.0, 30_000.0, 5_000.0),
+        ] {
+            let view = camera_view(eye, eye + DVec3::new(0.0, 100.0, -50.0), 1.5);
+            let model = ground_model(&view);
+            for l in [
+                DVec3::ZERO,
+                DVec3::new(20_000.0, 0.0, 0.0),
+                DVec3::new(-30_000.0, 45_000.0, 0.0),
+                DVec3::new(-eye.x, -eye.y, 0.0),
+            ] {
+                let local = Vec3::new(l.x as f32, l.y as f32, -ground_drop_m(l.length()) as f32);
+                let world = model.transform_point3(local).as_dvec3() + view.eye;
+                let p = DVec3::new(eye.x, eye.y, 0.0) + l;
+                let want = -ground_drop_m(p.truncate().length());
+                assert!(
+                    (world.z - want).abs() < 0.05,
+                    "eye {eye} l {l}: {} vs {want}",
+                    world.z
+                );
+                assert!((world.truncate() - p.truncate()).length() < 0.05);
+            }
+        }
+    }
+
+    /// v6 flight at the pad's vertical with fins and RCS columns.
+    fn finned_flight(deploy: f64, rcs: u32) -> Flight {
+        let mut s = SynthFlight::descent(2);
+        s.version(Some("6"))
+            .set("fins_deploy_pos", Col::F64(vec![deploy; 2]))
+            .set("rcs_cmd", Col::U32(vec![rcs; 2]));
+        for k in 1..=FINS {
+            s.set(&format!("fin_act_{k}"), Col::F64(vec![0.1; 2]));
+        }
+        s.flight()
+    }
+
+    #[test]
+    fn grid_fins_fold_and_open_with_deploy() {
+        let opts = SceneOptions::default();
+        let of = |f: &Flight| {
+            let frame = scene_at(f, 0.0, &opts);
+            let fins: Vec<MeshDraw> = frame
+                .draws
+                .iter()
+                .copied()
+                .filter(|d| d.mesh == MeshKind::GridFin)
+                .collect();
+            (frame, fins)
+        };
+        let f = finned_flight(1.0, 0);
+        let s = f.sample(0.0);
+        let (frame, fins) = of(&f);
+        assert_eq!(fins.len(), FINS);
+        let nozzle = nozzle_world(&s);
+        for (i, d) in fins.iter().enumerate() {
+            let (hinge, span, chord) = fin_axes(i, 1.0, 0.1);
+            let want = frame.view.rel(nozzle + s.att * hinge);
+            assert!((d.model.w_axis.truncate() - want).length() < 1e-3);
+            let x = d.model.x_axis.truncate().as_dvec3();
+            assert!((x - s.att * span).length() < 1e-6);
+            let y = d.model.y_axis.truncate().as_dvec3();
+            assert!((y - s.att * chord).length() < 1e-6);
+            // Open: the span is horizontal for this nose-up booster.
+            assert!(x.z.abs() < 1e-6);
+        }
+        // Stowed: the span points down the body (towards the tail).
+        let (_, fins) = of(&finned_flight(0.0, 0));
+        assert_eq!(fins.len(), FINS);
+        for d in fins {
+            assert!((d.model.x_axis.z + 1.0).abs() < 1e-6);
+        }
+        // M1 file without fin columns: no fins drawn.
+        let frame = scene_at(&SynthFlight::descent(2).flight(), 0.0, &opts);
+        assert!(find(&frame, MeshKind::GridFin).is_none());
+        assert!(find(&frame, MeshKind::RcsPuff).is_none());
+    }
+
+    #[test]
+    fn rcs_puffs_follow_the_valve_mask() {
+        let opts = SceneOptions::default();
+        let f = finned_flight(1.0, 0b0000_0101);
+        let s = f.sample(0.0);
+        let frame = scene_at(&f, 0.0, &opts);
+        let puffs: Vec<MeshDraw> = frame
+            .draws
+            .iter()
+            .copied()
+            .filter(|d| d.mesh == MeshKind::RcsPuff)
+            .collect();
+        assert_eq!(puffs.len(), 2);
+        let nozzle = nozzle_world(&s);
+        for (d, j) in puffs.iter().zip([0, 2]) {
+            let (pos, dir) = RCS_THRUSTERS[j];
+            let at = frame.view.rel(nozzle + s.att * DVec3::from_array(pos));
+            assert!((d.model.w_axis.truncate() - at).length() < 1e-3);
+            // The cone (along mesh +x) points along -dir.
+            let axis = d.model.x_axis.truncate().as_dvec3();
+            assert!((axis + s.att * DVec3::from_array(dir)).length() < 1e-6);
+            assert!(d.unlit);
+        }
+        let frame = scene_at(&finned_flight(1.0, 0), 0.0, &opts);
+        assert!(find(&frame, MeshKind::RcsPuff).is_none());
+        // All eight firing plus everything else still fits the renderer.
+        let frame = scene_at(&finned_flight(1.0, 0xFF), 0.0, &opts);
+        assert!(frame.draws.len() <= crate::render::MAX_DRAWS);
+    }
+
     fn scene_at(f: &Flight, t: f64, opts: &SceneOptions) -> SceneFrame {
         let s = f.sample(t);
         let focus = booster_focus(&s);

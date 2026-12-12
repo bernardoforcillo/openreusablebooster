@@ -6,6 +6,7 @@
 //! the tilt with the dynamic pressure, the available thrust and the
 //! altitude.
 
+use crate::guidance::tilt_lift_coeff;
 use crate::guidance::vertical::{H_T2, V_TD, v_gate};
 use crate::math::Vec3;
 
@@ -144,6 +145,85 @@ pub fn thrust_direction(
     Vec3::new(a_h[0] * k, a_h[1] * k, 1.0).normalized()
 }
 
+/// Below this net lateral gain (m/s^2 per rad of tilt, magnitude) the blended
+/// laws do not tilt: the sign of the response is not reliable.
+pub const BLEND_GAIN_MIN: f64 = 0.5;
+
+/// Inputs of the net lateral gain of a thrust tilt in dense air (RTLS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlendInputs {
+    /// Thrust, N.
+    pub thrust: f64,
+    /// Dynamic pressure, Pa.
+    pub q_pa: f64,
+    /// Aerodynamic reference area, m^2.
+    pub ref_area: f64,
+    /// Total axial coefficient, `k_cal`-scaled
+    /// (`k_cal·(ca0(M) + fin_deploy·4·A_fin/S)`).
+    pub ca_total: f64,
+    /// Mass, kg.
+    pub mass: f64,
+    /// Altitude above the pad, m.
+    pub h: f64,
+    /// Normal-force slope near aoa = 180 deg, per rad.
+    pub cn_slope: f64,
+    /// Fin-trim factor (1 while burning: no fin-trim credit).
+    pub trim_eta: f64,
+}
+
+/// Net lateral acceleration per radian of body (and thrust) tilt away from
+/// `-v_hat` in the engine-first descent, m/s^2/rad:
+/// `G = (T − q·S·(trim_eta·cn_slope − ca_total))/m` ([`tilt_lift_coeff`]: the
+/// axial force tilts with the body, so it is not cut by the fin trim). The
+/// thrust pushes towards the tilt, the net aero force away from it; a
+/// negative `G` means the aero term wins and the tilt must go the other way.
+pub fn blended_gain(g: &BlendInputs) -> f64 {
+    (g.thrust - g.q_pa * g.ref_area * tilt_lift_coeff(g.cn_slope, g.ca_total, g.trim_eta)) / g.mass
+}
+
+/// RTLS landing-burn thrust direction in ENU for the horizontal acceleration
+/// `a_h` and the vertical specific force `f_up`, with the blended gain `G` of
+/// [`blended_gain`]:
+///
+/// ```text
+/// tilt = min(atan(|a_h|/|G|), θ_max, θ_vert)   θ_max = 20° (h > 40 m) or 5°
+/// θ_vert = acos(min(f_up/(0.95·T/m), 1))       (as the M1 law)
+/// d = normalize(sign(G)·â_h·tan(tilt), 1)
+/// ```
+///
+/// `|G| <= BLEND_GAIN_MIN`, a null request or any non-finite input: straight
+/// up. The tilt direction follows `sign(G)`: with a negative gain the body
+/// normal force wins and the vehicle tilts away from `a_h`.
+pub fn thrust_direction_blended(a_h: [f64; 2], f_up: f64, g: &BlendInputs) -> Vec3 {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let a_norm = norm2(a_h);
+    let gain = blended_gain(g);
+    let steerable = libm::fabs(gain) > BLEND_GAIN_MIN;
+    if !a_norm.is_finite() || a_norm <= 0.0 || !steerable {
+        return up;
+    }
+    let theta_max = if g.h > H_TERM_LAT {
+        THETA_MAX_DEG
+    } else {
+        THETA_TERM_DEG
+    }
+    .to_radians();
+    let theta_vert = libm::acos((f_up / (0.95 * g.thrust / g.mass)).min(1.0));
+    let tilt = libm::atan(a_norm / libm::fabs(gain))
+        .min(theta_max)
+        .min(theta_vert);
+    if tilt.is_nan() || tilt <= 0.0 {
+        return up;
+    }
+    let k = libm::tan(tilt) / a_norm * gain.signum();
+    let d = Vec3::new(a_h[0] * k, a_h[1] * k, 1.0).normalized();
+    if d.x.is_finite() && d.y.is_finite() && d.z.is_finite() {
+        d
+    } else {
+        up
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +285,107 @@ mod tests {
         let d = thrust_direction([0.0, 0.3], 15.0, 0.0, 10.52, 873200.0, 27000.0, 500.0);
         assert!((libm::tan(tilt(d)) - 0.3 / 15.0).abs() < 1e-12);
         assert!(d.x == 0.0 && d.y > 0.0);
+    }
+
+    fn blend(thrust: f64, ca_total: f64, trim_eta: f64) -> BlendInputs {
+        BlendInputs {
+            thrust,
+            q_pa: 40e3,
+            ref_area: 10.52,
+            ca_total,
+            mass: 28e3,
+            h: 1000.0,
+            cn_slope: 2.2938,
+            trim_eta,
+        }
+    }
+
+    #[test]
+    fn blended_tilt_uses_net_lateral_gain() {
+        let g = blend(800e3, 0.9, 1.0);
+        assert!(
+            (blended_gain(&g) - 7.6246).abs() < 1e-3,
+            "{}",
+            blended_gain(&g)
+        );
+        let d = thrust_direction_blended([1.0, 0.0], 5.0, &g);
+        assert!(
+            (tilt(d).to_degrees() - 7.472).abs() < 0.01,
+            "{}",
+            tilt(d).to_degrees()
+        );
+        assert!(d.x > 0.0 && d.y == 0.0 && (d.norm() - 1.0).abs() < 1e-12);
+
+        let g = blend(800e3, 0.9, 0.591837);
+        assert!(
+            (blended_gain(&g) - 21.695).abs() < 1e-3,
+            "{}",
+            blended_gain(&g)
+        );
+        let d = thrust_direction_blended([1.0, 0.0], 5.0, &g);
+        assert!(
+            (tilt(d).to_degrees() - 2.639).abs() < 0.01,
+            "{}",
+            tilt(d).to_degrees()
+        );
+        assert!(d.x > 0.0);
+    }
+
+    #[test]
+    fn negative_gain_tilts_the_other_way() {
+        let g = blend(350e3, 1.27, 1.0);
+        assert!(
+            (blended_gain(&g) + 2.886).abs() < 1e-3,
+            "{}",
+            blended_gain(&g)
+        );
+        let d = thrust_direction_blended([1.0, 0.0], 5.0, &g);
+        assert!(
+            (tilt(d).to_degrees() - 19.11).abs() < 0.01,
+            "{}",
+            tilt(d).to_degrees()
+        );
+        // Towards -a_h.
+        assert!(d.x < 0.0 && d.y == 0.0);
+    }
+
+    #[test]
+    fn tiny_gain_gives_no_tilt() {
+        let g = blend(600e3, 0.9, 1.0);
+        assert!(
+            (blended_gain(&g) - 0.4817).abs() < 1e-4,
+            "{}",
+            blended_gain(&g)
+        );
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        assert_eq!(thrust_direction_blended([1.0, 0.0], 5.0, &g), up);
+    }
+
+    #[test]
+    fn blended_tilt_limits_and_bad_inputs() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let g = blend(800e3, 0.9, 1.0);
+        // A large request saturates at 20 deg above 40 m and 5 deg below.
+        let d = thrust_direction_blended([0.0, 50.0], 5.0, &g);
+        assert!((tilt(d) - 20f64.to_radians()).abs() < 1e-12);
+        assert!(d.y > 0.0 && d.x == 0.0);
+        let low = BlendInputs { h: 30.0, ..g };
+        let d = thrust_direction_blended([0.0, 50.0], 5.0, &low);
+        assert!((tilt(d) - 5f64.to_radians()).abs() < 1e-12);
+        // The vertical channel keeps the thrust it needs (as the M1 law).
+        let f_up = 0.95 * 800e3 / 28e3 * libm::cos(4f64.to_radians());
+        let d = thrust_direction_blended([0.0, 50.0], f_up, &g);
+        assert!(
+            (tilt(d) - 4f64.to_radians()).abs() < 1e-9,
+            "{}",
+            tilt(d).to_degrees()
+        );
+        assert_eq!(thrust_direction_blended([0.0, 0.0], 5.0, &g), up);
+        assert_eq!(thrust_direction_blended([f64::NAN, 0.0], 5.0, &g), up);
+        let nan = BlendInputs {
+            q_pa: f64::NAN,
+            ..g
+        };
+        assert_eq!(thrust_direction_blended([1.0, 0.0], 5.0, &nan), up);
     }
 }

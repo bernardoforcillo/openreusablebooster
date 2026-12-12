@@ -22,10 +22,33 @@
 //! (thrust, propellant, stop prediction, IMU dynamics, navigation health) are
 //! verified by the nominal mini-campaign of Task 10
 //! (`nominal_false_alarm_budget`, 200 runs: no bit in any run).
+//!
+//! Profiles. The `Landing` profile (M1) keeps every constant and behaviour
+//! above unchanged. The `Rtls` profile changes three things:
+//! - the GNSS NIS block limit is [`GNSS_NIS_MAX_RTLS`];
+//! - the IMU noise test runs only while the FSW reports a quiet vehicle
+//!   ([`FaultMonitor::set_quiet`]: no RCS firing in the last [`QUIET_RCS_S`]
+//!   and an estimated dynamic pressure up to [`IMU_NOISE_MAX_Q_PA`]);
+//! - [`FaultMonitor::on_rtls_cycle`] adds the engine-set thrust monitors
+//!   (`ENGINE_OUT`, `THRUST_DEFICIT` in Boostback, EntryBurn, Ignition and
+//!   LandingBurn), `RCS_FAULT`, `FIN_FAULT`, `PREDICTOR_DIVERGENCE` and
+//!   `BOOSTBACK_UNDERPERF`. `on_cycle` still runs for the landing-burn
+//!   monitors that need the ignition time and the stop prediction.
+//!
+//! RTLS false-alarm budget, per run of up to 450 s (consistent filter, exact
+//! χ² tail): GNSS NIS 225 blocks × 5.8e-7 = 1.3e-4; radar NIS (only near the
+//! ground, as M1) 4.5e-5; reject ratios and IMU noise < 1e-9. Total about
+//! 1.75e-4 per run (< 2e-4). The non-statistical monitors (thrust, RCS, fins,
+//! predictor, boostback performance) are verified by the nominal regression
+//! runs (`fault_code == 0`) and the RTLS campaign, which reports any bit.
 
 use crate::config::FswConfig;
 use crate::nav::{ImuReport, UpdateReport};
-use msgs::{FswMode, GnssFix, ImuSample, RadarAltSample, TimeNs, fault};
+pub use crate::rtls_consts::{
+    ENGINE_OUT_RATIO_MIN, FIN_TRACK_ERR_RAD, FIN_TRACK_PERSIST_S, GNSS_NIS_MAX_RTLS,
+    IMU_NOISE_MAX_Q_PA, PRED_FAIL_MAX, QUIET_RCS_S, RCS_CHECK_S, RCS_MIN_RESPONSE,
+};
+use msgs::{FinReport, FswMode, GnssFix, ImuSample, MissionProfile, RadarAltSample, TimeNs, fault};
 
 // --- Stuck sensors ----------------------------------------------------------
 
@@ -188,6 +211,55 @@ pub struct CycleCheck {
     pub altitude: f64,
 }
 
+/// Per-cycle inputs of the RTLS monitors ([`FaultMonitor::on_rtls_cycle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RtlsCycleCheck {
+    /// Step instant.
+    pub now: TimeNs,
+    /// Mode in force during the step (before the mode update).
+    pub mode: FswMode,
+    /// Number of engines commanded lit (0 when no thrust is expected).
+    pub n_expected: u32,
+    /// Filtered measured / expected thrust ratio.
+    pub thrust_ratio: f64,
+    pub thrust_detected: bool,
+    /// RCS thruster mask commanded for the step.
+    pub rcs_mask: u8,
+    /// Measured body angular acceleration, rad/s^2.
+    pub alpha_meas_b: [f64; 3],
+    /// Angular acceleration expected from `rcs_mask`, rad/s^2 (0 on the
+    /// axes that do not fire).
+    pub alpha_exp_b: [f64; 3],
+    /// The FSW's model of the fin actuators (limit, rate, lag) driven by its
+    /// own commands, rad.
+    pub fin_cmd_model: [f64; 4],
+    /// Fin report received this step.
+    pub fin_report: Option<FinReport>,
+    /// Outcome of the prediction run this step (`None`: no prediction).
+    pub pred_ok: Option<bool>,
+    /// At boostback cutoff: `(prop_lo, need)`, kg, with
+    /// `prop_lo = prop_est - 3 sigma` and `need` the entry plus landing
+    /// propellant of the targeting prediction.
+    pub bb_cutoff_prop: Option<(f64, f64)>,
+    /// Propellant estimate, kg (may be negative).
+    pub prop_est: f64,
+    pub nav_healthy: bool,
+    /// Estimated altitude of the base point, m.
+    pub altitude: f64,
+}
+
+/// One axis of the RCS response check: the current run of continuous firing
+/// in one direction.
+#[derive(Clone, Copy, Debug)]
+struct RcsAxisRun {
+    start: TimeNs,
+    /// Sign of the expected angular acceleration.
+    sign: f64,
+    /// Sums over the run of `alpha_meas * sign` and `|alpha_exp|`.
+    meas: f64,
+    exp: f64,
+}
+
 /// Ring buffer of the last `N` flags with their count.
 #[derive(Clone, Copy, Debug)]
 struct CountWindow<const N: usize> {
@@ -310,7 +382,7 @@ fn secs_to_ns(s: f64) -> i128 {
 /// Fault monitors. See the module documentation.
 #[derive(Clone, Debug)]
 pub struct FaultMonitor {
-    code: u16,
+    code: u32,
     ignition_delay_s: f64,
     sigma_prop_kg: f64,
     // IMU.
@@ -338,12 +410,44 @@ pub struct FaultMonitor {
     h_stop_low_since: Option<TimeNs>,
     /// After touchdown: no new bit is latched.
     frozen: bool,
+    // Profile.
+    profile: MissionProfile,
+    /// GNSS NIS block limit of the profile.
+    gnss_nis_max: f64,
+    /// IMU noise test enabled (always true in `Landing`).
+    quiet: bool,
+    // RTLS cycle monitors.
+    /// First thrust detection of the current burn (engine set).
+    rtls_first_thrust: Option<TimeNs>,
+    /// Engine count of the previous RTLS cycle.
+    rtls_n_prev: u32,
+    one_low_since: Option<TimeNs>,
+    multi_low_since: Option<TimeNs>,
+    rcs_runs: [Option<RcsAxisRun>; 3],
+    fin_err_since: [Option<TimeNs>; 4],
+    pred_fails: u32,
 }
 
 impl FaultMonitor {
-    /// Uses `vehicle.ignition_delay_s` and `init.sigma_prop_kg`.
+    /// Uses `vehicle.ignition_delay_s`, `init.sigma_prop_kg` and
+    /// `mission.profile`. Landing profile: every M1 constant and behaviour
+    /// unchanged.
     pub fn new(cfg: &FswConfig) -> Self {
+        let profile = cfg.mission.profile;
         FaultMonitor {
+            profile,
+            gnss_nis_max: match profile {
+                MissionProfile::Landing => GNSS_NIS_MAX,
+                MissionProfile::Rtls => GNSS_NIS_MAX_RTLS,
+            },
+            quiet: true,
+            rtls_first_thrust: None,
+            rtls_n_prev: 0,
+            one_low_since: None,
+            multi_low_since: None,
+            rcs_runs: [None; 3],
+            fin_err_since: [None; 4],
+            pred_fails: 0,
             code: fault::NONE,
             ignition_delay_s: cfg.vehicle.ignition_delay_s,
             sigma_prop_kg: cfg.init.sigma_prop_kg,
@@ -368,7 +472,7 @@ impl FaultMonitor {
         }
     }
 
-    fn set(&mut self, bit: u16, cond: bool) {
+    fn set(&mut self, bit: u32, cond: bool) {
         if cond && !self.frozen {
             self.code |= bit;
         }
@@ -380,6 +484,16 @@ impl FaultMonitor {
     /// gone) must not become a fault. Bits latched before stay.
     pub fn freeze(&mut self) {
         self.frozen = true;
+    }
+
+    /// RTLS only (no-op in `Landing`): the IMU noise test runs only while
+    /// `quiet` (no RCS firing in the last [`QUIET_RCS_S`] and estimated
+    /// dynamic pressure up to [`IMU_NOISE_MAX_Q_PA`], decided by the FSW).
+    /// While not quiet the noise window is not fed; the stuck checks run.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        if self.profile == MissionProfile::Rtls {
+            self.quiet = quiet;
+        }
     }
 
     /// Delivered IMU sample with its report. `blank`: inside the blanking
@@ -401,6 +515,7 @@ impl FaultMonitor {
         let x = [a0, a1, a2, g0, g1, g2];
         if let [Some(x1), Some(x2)] = self.imu_hist
             && !blank
+            && self.quiet
         {
             // While burning, accel x follows the throttle: not tested.
             let first_axis = usize::from(burning);
@@ -431,7 +546,9 @@ impl FaultMonitor {
         if r.used == 0 && r.rejected == 0 {
             return;
         }
-        let mut noisy = self.gnss_nis.push(r.nis_sum, GNSS_NIS_BLOCK, GNSS_NIS_MAX);
+        let mut noisy = self
+            .gnss_nis
+            .push(r.nis_sum, GNSS_NIS_BLOCK, self.gnss_nis_max);
         let scalars = core::iter::repeat_n(true, usize::from(r.rejected))
             .chain(core::iter::repeat_n(false, usize::from(r.used)));
         for rejected in scalars {
@@ -509,8 +626,134 @@ impl FaultMonitor {
         );
     }
 
+    /// RTLS monitors, once per step (no-op in `Landing`). Also runs the M1
+    /// cycle monitors that need only these inputs: open sensor gaps,
+    /// navigation health and the LandingBurn propellant rule. `on_cycle`
+    /// keeps the ignition timeout and the stop prediction.
+    ///
+    /// - Thrust, armed in Boostback, EntryBurn, Ignition and LandingBurn
+    ///   [`THRUST_ARM_DELAY_S`] after the first `thrust_detected` of the
+    ///   current engine set (a change of `n_expected` restarts the delay):
+    ///   ratio below [`ENGINE_OUT_RATIO_MIN`] with two or more engines, or
+    ///   below [`THRUST_RATIO_MIN`] with one, for [`THRUST_LOW_PERSIST_S`]
+    ///   gives `ENGINE_OUT` or `THRUST_DEFICIT`.
+    /// - `RCS_FAULT`: per axis, over a run of continuous firing in one
+    ///   direction (`alpha_exp_b[i] != 0` with the same sign and a non-zero
+    ///   mask) of at least [`RCS_CHECK_S`], the summed measured response
+    ///   `alpha_meas · sign` is below [`RCS_MIN_RESPONSE`] times the summed
+    ///   `|alpha_exp|`. The run mean, not the single sample, is compared,
+    ///   because a differentiated gyro is noisy at 100 Hz. Non-finite
+    ///   measurements are left out of both sums.
+    /// - `FIN_FAULT`: `|report_i - fin_cmd_model_i| > FIN_TRACK_ERR_RAD` (or
+    ///   not finite) for [`FIN_TRACK_PERSIST_S`]; a step without a report
+    ///   changes nothing.
+    /// - `PREDICTOR_DIVERGENCE`: [`PRED_FAIL_MAX`] consecutive
+    ///   `pred_ok == Some(false)` (`Some(true)` resets, `None` holds).
+    /// - `BOOSTBACK_UNDERPERF`: `bb_cutoff_prop = Some((lo, need))` with
+    ///   `lo < need`.
+    pub fn on_rtls_cycle(&mut self, c: &RtlsCycleCheck) {
+        if self.profile != MissionProfile::Rtls {
+            return;
+        }
+        let now = c.now;
+        self.altitude = c.altitude;
+
+        // M1 cycle monitors with the same rules as `on_cycle`.
+        let radar_armed = c.altitude < RADAR_TIMEOUT_MAX_ALT_M;
+        let open = self.imu_gap.open(now, IMU_TIMEOUT_S)
+            || self.gnss_gap.open(now, GNSS_TIMEOUT_S)
+            || (radar_armed && self.radar_gap.open(now, RADAR_TIMEOUT_S));
+        self.set(fault::SENSOR_TIMEOUT, open);
+        self.set(fault::NAV_DIVERGENCE, !c.nav_healthy);
+        let prop_out = c.mode == FswMode::LandingBurn
+            && (c.prop_est <= -PROP_SIGMA_LIMIT * self.sigma_prop_kg
+                || (c.prop_est <= 0.0 && c.thrust_ratio < THRUST_RATIO_MIN));
+        self.set(fault::GUIDANCE_INFEASIBLE, prop_out);
+
+        // Thrust of the engine set.
+        let burn_mode = matches!(
+            c.mode,
+            FswMode::Boostback | FswMode::EntryBurn | FswMode::Ignition | FswMode::LandingBurn
+        );
+        let n = c.n_expected;
+        if !burn_mode || n == 0 || n != self.rtls_n_prev {
+            self.rtls_first_thrust = None;
+        }
+        self.rtls_n_prev = n;
+        if burn_mode && n > 0 && c.thrust_detected && self.rtls_first_thrust.is_none() {
+            self.rtls_first_thrust = Some(now);
+        }
+        let armed = self
+            .rtls_first_thrust
+            .is_some_and(|t0| now.secs_since(t0) >= THRUST_ARM_DELAY_S);
+        let low_one = armed && n == 1 && c.thrust_ratio < THRUST_RATIO_MIN;
+        let low_multi = armed && n >= 2 && c.thrust_ratio < ENGINE_OUT_RATIO_MIN;
+        let one_for = persist(&mut self.one_low_since, low_one, now);
+        let multi_for = persist(&mut self.multi_low_since, low_multi, now);
+        self.set(fault::THRUST_DEFICIT, one_for >= THRUST_LOW_PERSIST_S);
+        self.set(fault::ENGINE_OUT, multi_for >= THRUST_LOW_PERSIST_S);
+
+        // RCS response per axis.
+        let mut rcs_bad = false;
+        for i in 0..3 {
+            let e = c.alpha_exp_b[i];
+            let firing = c.rcs_mask != 0 && e.is_finite() && e != 0.0;
+            if !firing {
+                self.rcs_runs[i] = None;
+                continue;
+            }
+            let sign = libm::copysign(1.0, e);
+            let mut run = match self.rcs_runs[i] {
+                Some(r) if r.sign == sign => r,
+                _ => RcsAxisRun {
+                    start: now,
+                    sign,
+                    meas: 0.0,
+                    exp: 0.0,
+                },
+            };
+            let a = c.alpha_meas_b[i];
+            if a.is_finite() {
+                run.meas += a * sign;
+                run.exp += libm::fabs(e);
+            }
+            self.rcs_runs[i] = Some(run);
+            rcs_bad |= now.secs_since(run.start) >= RCS_CHECK_S
+                && run.exp > 0.0
+                && run.meas < RCS_MIN_RESPONSE * run.exp;
+        }
+        self.set(fault::RCS_FAULT, rcs_bad);
+
+        // Grid-fin tracking.
+        if let Some(rep) = c.fin_report {
+            let mut fin_bad = false;
+            for i in 0..4 {
+                let err = libm::fabs(rep.deflection_rad[i] - c.fin_cmd_model[i]);
+                let off = err.is_nan() || err > FIN_TRACK_ERR_RAD;
+                let off_for = persist(&mut self.fin_err_since[i], off, now);
+                fin_bad |= off_for >= FIN_TRACK_PERSIST_S;
+            }
+            self.set(fault::FIN_FAULT, fin_bad);
+        }
+
+        // Predictor.
+        match c.pred_ok {
+            Some(true) => self.pred_fails = 0,
+            Some(false) => self.pred_fails = self.pred_fails.saturating_add(1),
+            None => {}
+        }
+        self.set(
+            fault::PREDICTOR_DIVERGENCE,
+            self.pred_fails >= PRED_FAIL_MAX,
+        );
+
+        // Boostback performance at cutoff.
+        let under = c.bb_cutoff_prop.is_some_and(|(lo, need)| lo < need);
+        self.set(fault::BOOSTBACK_UNDERPERF, under);
+    }
+
     /// Fault bitmask (latched).
-    pub fn code(&self) -> u16 {
+    pub fn code(&self) -> u32 {
         self.code
     }
 }
@@ -528,7 +771,7 @@ fn persist(since: &mut Option<TimeNs>, cond: bool, now: TimeNs) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LateralLaw, booster};
+    use crate::config::{LateralLaw, MissionConfig, booster};
     use msgs::NavInit;
     use msgs::fault::*;
     use rand::SeedableRng;
@@ -558,6 +801,7 @@ mod tests {
                 sigma_prop_kg: 50.0,
             },
             lateral: LateralLaw::Cascade,
+            mission: MissionConfig::LANDING,
         }
     }
 
@@ -1051,7 +1295,7 @@ mod tests {
 
     #[test]
     fn prop_estimate_exhausted_aborts() {
-        let cases: [(f64, f64, u16); 4] = [
+        let cases: [(f64, f64, u32); 4] = [
             (0.0, 1.0, 0),
             (-149.0, 1.0, 0),
             (-151.0, 1.0, GUIDANCE_INFEASIBLE),
@@ -1167,6 +1411,450 @@ mod tests {
             ..quiet(TimeNs(50 * IMU_DT_NS), FswMode::Abort)
         });
         assert_eq!(m.code(), two | NAV_DIVERGENCE);
+    }
+
+    /// Change events `(step, code)` of the code, at most 16.
+    type Events = [(u32, u32); 16];
+
+    /// FNV-1a over `x`.
+    fn fnv(h: u64, x: u64) -> u64 {
+        let mut h = h;
+        for b in x.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
+    /// Deterministic M1 monitor trace: 40 s at 100 Hz with IMU, GNSS and
+    /// radar samples and one cycle per step, ignition at 5 s, a thrust loss
+    /// at 12 s, IMU noise at 20 s, GNSS noise at 28 s and a radar stuck at
+    /// 34 s. Returns the change events, their count and a hash of the code
+    /// and the filtered ratio at every step.
+    fn m1_trace(m: &mut FaultMonitor) -> (Events, usize, u64) {
+        let mut r = rng(2026);
+        let mut events: Events = [(0, 0); 16];
+        let mut n = 0;
+        let mut hash = 0xCBF2_9CE4_8422_2325u64;
+        let mut f = ThrustRatioFilter::new();
+        let p = booster();
+        let chi2_6 = |r: &mut ChaCha8Rng| (0..6).map(|_| gauss(r, 1.0).powi(2)).sum::<f64>();
+        let mut last = m.code();
+        for k in 0..4000u64 {
+            let now = TimeNs(k * IMU_DT_NS);
+            let t = k as f64 * 0.01;
+            let burning = k >= 520;
+            let factor = if (2000..2100).contains(&k) { 10.0 } else { 1.0 };
+            let mut s = noisy_imu(&mut r, k, factor);
+            s.t = now;
+            m.on_imu(&s, &IMU_OK, (500..520).contains(&k), burning);
+            if k % 10 == 0 {
+                let scale = if k >= 2800 { 100.0 } else { 1.0 };
+                let fx = GnssFix {
+                    t: now,
+                    ..fix(k / 10)
+                };
+                m.on_gnss(&fx, &gnss_report(0, scale * chi2_6(&mut r)));
+            }
+            if k % 5 == 0 {
+                let range = if k >= 3400 { 777.0 } else { 6000.0 - k as f64 };
+                let rs = RadarAltSample {
+                    t: now,
+                    range_m: range,
+                };
+                m.on_radar(&rs, &radar_report(gauss(&mut r, 1.0).powi(2)));
+            }
+            let mode = if k < 500 {
+                FswMode::Coast
+            } else if k < 525 {
+                FswMode::Ignition
+            } else {
+                FswMode::LandingBurn
+            };
+            let level = if k < 520 { 0.0 } else { 0.8 };
+            let loss = if k >= 1200 { 0.75 } else { 1.0 };
+            let expected = p.thrust(level, 0.0);
+            let measured = loss * expected + gauss(&mut r, 1000.0);
+            let ratio = f.update(measured, expected, 0.01);
+            m.on_cycle(&CycleCheck {
+                now,
+                mode,
+                since_ignition_s: (k >= 500).then_some(t - 5.0),
+                thrust_ratio: ratio,
+                thrust_detected: k >= 522,
+                h_stop_full: 50.0 - 0.01 * k as f64,
+                prop_est: 3000.0 - 0.9 * k as f64,
+                nav_healthy: true,
+                altitude: 6000.0 - k as f64,
+            });
+            let code = m.code();
+            hash = fnv(fnv(hash, u64::from(code)), ratio.to_bits());
+            if code != last {
+                if n < events.len() {
+                    events[n] = (k as u32, code);
+                }
+                n += 1;
+                last = code;
+            }
+        }
+        (events, n, hash)
+    }
+
+    #[test]
+    fn landing_profile_limits_unchanged() {
+        // M1 constants, bit for bit.
+        assert_eq!(GNSS_NIS_MAX.to_bits(), 200.0f64.to_bits());
+        assert_eq!(RADAR_NIS_MAX.to_bits(), 95.0f64.to_bits());
+        assert_eq!(THRUST_RATIO_MIN.to_bits(), 0.85f64.to_bits());
+        assert_eq!(THRUST_LOW_PERSIST_S.to_bits(), 0.3f64.to_bits());
+        assert_eq!(THRUST_ARM_DELAY_S.to_bits(), 0.3f64.to_bits());
+        assert_eq!(IMU_NOISE_K_SIGMA.to_bits(), 5.0f64.to_bits());
+        assert_eq!((IMU_NOISE_WINDOW, IMU_NOISE_MAX), (50, 25));
+        assert_eq!((GNSS_NIS_BLOCK, RADAR_NIS_BLOCK), (20, 40));
+        assert_eq!(IMU_TIMEOUT_S.to_bits(), 0.03f64.to_bits());
+        assert_eq!(H_STOP_MIN_M.to_bits(), (-10.0f64).to_bits());
+        assert_eq!(PROP_SIGMA_LIMIT.to_bits(), 3.0f64.to_bits());
+        // Monitor trace recorded on the M1 code before the RTLS profile.
+        let recorded: [(u32, u32); 5] = [
+            (1248, THRUST_DEFICIT),
+            (2026, THRUST_DEFICIT | IMU_NOISY),
+            (2990, THRUST_DEFICIT | IMU_NOISY | GNSS_NOISY),
+            (
+                3334,
+                THRUST_DEFICIT | IMU_NOISY | GNSS_NOISY | GUIDANCE_INFEASIBLE,
+            ),
+            (
+                3410,
+                THRUST_DEFICIT | IMU_NOISY | GNSS_NOISY | GUIDANCE_INFEASIBLE | RADAR_STUCK,
+            ),
+        ];
+        let mut m = monitor();
+        // set_quiet is a no-op in the Landing profile.
+        m.set_quiet(false);
+        let (events, n, hash) = m1_trace(&mut m);
+        assert_eq!(n, recorded.len());
+        assert_eq!(&events[..n], &recorded[..]);
+        assert_eq!(hash, 0x5d88_a275_cd67_5da3);
+    }
+
+    fn rtls_monitor() -> FaultMonitor {
+        let mut c = cfg();
+        c.mission.profile = msgs::MissionProfile::Rtls;
+        FaultMonitor::new(&c)
+    }
+
+    /// RTLS cycle with every monitor quiet.
+    fn rtls_quiet(now: TimeNs, mode: FswMode) -> RtlsCycleCheck {
+        RtlsCycleCheck {
+            now,
+            mode,
+            n_expected: 0,
+            thrust_ratio: 1.0,
+            thrust_detected: false,
+            rcs_mask: 0,
+            alpha_meas_b: [0.0; 3],
+            alpha_exp_b: [0.0; 3],
+            fin_cmd_model: [0.0; 4],
+            fin_report: None,
+            pred_ok: None,
+            bb_cutoff_prop: None,
+            prop_est: 3000.0,
+            nav_healthy: true,
+            altitude: 30_000.0,
+        }
+    }
+
+    /// Cycle `k` (10 ms) after `t0_ms`.
+    fn cyc(t0_ms: u64, k: u64) -> TimeNs {
+        TimeNs(t0_ms * 1_000_000 + k * IMU_DT_NS)
+    }
+
+    #[test]
+    fn rtls_gnss_nis_threshold_is_212() {
+        // One block of 20 fixes with an NIS sum of 205 (10.25 each).
+        for (mut m, expect) in [(rtls_monitor(), 0), (monitor(), GNSS_NOISY)] {
+            for k in 0..20 {
+                m.on_gnss(&fix(k), &gnss_report(0, 10.25));
+            }
+            assert_eq!(m.code(), expect);
+        }
+        // 213 is above the RTLS limit.
+        let mut m = rtls_monitor();
+        for k in 0..20 {
+            m.on_gnss(&fix(k), &gnss_report(0, 10.65));
+        }
+        assert_eq!(m.code(), GNSS_NOISY);
+        assert_eq!(GNSS_NIS_MAX_RTLS, 212.0);
+    }
+
+    #[test]
+    fn imu_noise_test_skips_when_not_quiet() {
+        let mut m = rtls_monitor();
+        let mut r = rng(11);
+        m.set_quiet(false);
+        for k in 0..500 {
+            m.on_imu(&noisy_imu(&mut r, k, 10.0), &IMU_OK, false, false);
+        }
+        assert_eq!(m.code(), 0);
+        m.set_quiet(true);
+        let mut k = 500;
+        while m.code() == 0 && k < 600 {
+            m.on_imu(&noisy_imu(&mut r, k, 10.0), &IMU_OK, false, false);
+            k += 1;
+        }
+        assert_eq!(m.code(), IMU_NOISY);
+        assert!(k - 500 <= 30, "{} samples", k - 500);
+        // The Landing profile ignores set_quiet.
+        let mut m = monitor();
+        m.set_quiet(false);
+        for k in 0..100 {
+            m.on_imu(&noisy_imu(&mut r, k, 10.0), &IMU_OK, false, false);
+        }
+        assert_eq!(m.code(), IMU_NOISY);
+    }
+
+    /// Burn cycles in `mode` with `n` engines expected: ratio 1 for 0.3 s
+    /// (arming), then `ratio` for `low_s`, then 1 again for 1 s.
+    fn rtls_burn(mode: FswMode, n: u32, ratio: f64, low_s: u64) -> u32 {
+        let mut m = rtls_monitor();
+        for k in 0..(30 + low_s + 100) {
+            let low = k >= 30 && k <= 30 + low_s;
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                n_expected: n,
+                thrust_ratio: if low { ratio } else { 1.0 },
+                thrust_detected: true,
+                ..rtls_quiet(cyc(100_000, k), mode)
+            });
+        }
+        m.code()
+    }
+
+    #[test]
+    fn three_engine_ratio_two_thirds_is_engine_out() {
+        for mode in [FswMode::Boostback, FswMode::EntryBurn] {
+            assert_eq!(rtls_burn(mode, 3, 0.667, 31), ENGINE_OUT, "{mode:?}");
+            assert_eq!(rtls_burn(mode, 3, 0.667, 29), 0, "{mode:?}");
+            assert_eq!(rtls_burn(mode, 3, 0.9, 200), 0, "{mode:?}");
+        }
+        // Not armed outside the burn modes.
+        assert_eq!(rtls_burn(FswMode::BallisticCoast, 3, 0.667, 100), 0);
+        assert_eq!(rtls_burn(FswMode::AeroDescent, 3, 0.667, 100), 0);
+        // Low before the arming delay only: nothing.
+        let mut m = rtls_monitor();
+        for k in 0..200 {
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                n_expected: 3,
+                thrust_ratio: if k < 29 { 0.667 } else { 1.0 },
+                thrust_detected: true,
+                ..rtls_quiet(cyc(0, k), FswMode::EntryBurn)
+            });
+        }
+        assert_eq!(m.code(), 0);
+    }
+
+    #[test]
+    fn one_engine_low_ratio_is_thrust_deficit() {
+        for mode in [
+            FswMode::Boostback,
+            FswMode::EntryBurn,
+            FswMode::Ignition,
+            FswMode::LandingBurn,
+        ] {
+            assert_eq!(rtls_burn(mode, 1, 0.7, 31), THRUST_DEFICIT, "{mode:?}");
+            assert_eq!(rtls_burn(mode, 1, 0.7, 29), 0, "{mode:?}");
+        }
+        assert_eq!(rtls_burn(FswMode::Separation, 1, 0.7, 100), 0);
+        // A change of engine set restarts the arming delay: 3 engines, then
+        // the centre engine alone with a ratio that is low for 0.29 s
+        // after the switch (the arming delay) and fine after.
+        let mut m = rtls_monitor();
+        for k in 0..300 {
+            let (n, ratio) = if k < 100 {
+                (3, 1.0)
+            } else if k < 129 {
+                (1, 0.5)
+            } else {
+                (1, 1.0)
+            };
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                n_expected: n,
+                thrust_ratio: ratio,
+                thrust_detected: true,
+                ..rtls_quiet(cyc(0, k), FswMode::Boostback)
+            });
+        }
+        assert_eq!(m.code(), 0);
+        // The Landing profile ignores the RTLS cycle.
+        let mut m = monitor();
+        for k in 0..200 {
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                n_expected: 1,
+                thrust_ratio: 0.5,
+                thrust_detected: true,
+                nav_healthy: false,
+                ..rtls_quiet(cyc(0, k), FswMode::LandingBurn)
+            });
+        }
+        assert_eq!(m.code(), 0);
+    }
+
+    /// Pitch axis fired for `cycles` (10 ms each, the first at 0 s) with a
+    /// measured response of `share` of the expected one.
+    fn rcs_run(share: f64, cycles: u64, sign: f64) -> u32 {
+        let mut m = rtls_monitor();
+        let alpha = sign * 0.0130;
+        for k in 0..cycles {
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                rcs_mask: 0x02,
+                alpha_exp_b: [0.0, alpha, 0.0],
+                alpha_meas_b: [1e-4, share * alpha, -1e-4],
+                ..rtls_quiet(cyc(0, k), FswMode::Flip)
+            });
+        }
+        // Firing stops.
+        m.on_rtls_cycle(&rtls_quiet(cyc(0, cycles), FswMode::Flip));
+        m.code()
+    }
+
+    #[test]
+    fn rcs_fault_when_no_rate_response() {
+        for sign in [1.0, -1.0] {
+            // 201 cycles: 0 .. 2.0 s.
+            assert_eq!(rcs_run(0.1, 201, sign), RCS_FAULT, "sign {sign}");
+            assert_eq!(rcs_run(0.5, 400, sign), 0, "sign {sign}");
+            assert_eq!(rcs_run(0.1, 200, sign), 0, "sign {sign}");
+            // Measured opposite to the expected direction.
+            assert_eq!(rcs_run(-1.0, 201, sign), RCS_FAULT, "sign {sign}");
+        }
+        // Short pulses never accumulate: 1.5 s on, 1 cycle off, 1.5 s on.
+        let mut m = rtls_monitor();
+        for k in 0..301 {
+            let on = k != 150;
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                rcs_mask: if on { 0x02 } else { 0 },
+                alpha_exp_b: [0.0, if on { 0.013 } else { 0.0 }, 0.0],
+                alpha_meas_b: [0.0, 0.0, 0.0],
+                ..rtls_quiet(cyc(0, k), FswMode::Flip)
+            });
+        }
+        assert_eq!(m.code(), 0);
+        // A sign reversal of the command restarts the window.
+        let mut m = rtls_monitor();
+        for k in 0..300 {
+            let a = if k < 150 { 0.013 } else { -0.013 };
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                rcs_mask: 0x02,
+                alpha_exp_b: [0.0, a, 0.0],
+                alpha_meas_b: [0.0, 0.0, 0.0],
+                ..rtls_quiet(cyc(0, k), FswMode::Flip)
+            });
+        }
+        assert_eq!(m.code(), 0);
+    }
+
+    /// Fin 2 off its model by `err_deg` for `cycles` (10 ms), then on it.
+    fn fin_run(err_deg: f64, cycles: u64) -> u32 {
+        let mut m = rtls_monitor();
+        let model = [0.1, -0.05, 0.2, 0.0];
+        for k in 0..(cycles + 100) {
+            let mut rep = model;
+            if k < cycles {
+                rep[2] += err_deg.to_radians();
+            }
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                fin_cmd_model: model,
+                fin_report: Some(FinReport {
+                    deploy: 1.0,
+                    deflection_rad: rep,
+                }),
+                ..rtls_quiet(cyc(0, k), FswMode::AeroDescent)
+            });
+        }
+        m.code()
+    }
+
+    #[test]
+    fn fin_fault_on_tracking_error() {
+        // 51 cycles: 0 .. 0.5 s.
+        assert_eq!(fin_run(3.1, 51), FIN_FAULT);
+        assert_eq!(fin_run(-3.1, 51), FIN_FAULT);
+        assert_eq!(fin_run(2.9, 500), 0);
+        assert_eq!(fin_run(3.1, 50), 0);
+        // No report: nothing.
+        let mut m = rtls_monitor();
+        for k in 0..100 {
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                fin_cmd_model: [0.3; 4],
+                ..rtls_quiet(cyc(0, k), FswMode::AeroDescent)
+            });
+        }
+        assert_eq!(m.code(), 0);
+    }
+
+    #[test]
+    fn predictor_divergence_after_three_failures() {
+        let mut m = rtls_monitor();
+        let seq = [false, false, true, false, false, false];
+        for (k, ok) in seq.into_iter().enumerate() {
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                pred_ok: Some(ok),
+                ..rtls_quiet(cyc(0, k as u64), FswMode::BallisticCoast)
+            });
+            // Cycles without a prediction change nothing.
+            m.on_rtls_cycle(&rtls_quiet(cyc(5, k as u64), FswMode::BallisticCoast));
+            let expect = if k == 5 { PREDICTOR_DIVERGENCE } else { 0 };
+            assert_eq!(m.code(), expect, "prediction {k}");
+        }
+        assert_eq!(PRED_FAIL_MAX, 3);
+    }
+
+    #[test]
+    fn boostback_underperf_flag() {
+        let cases = [
+            (Some((100.0, 200.0)), BOOSTBACK_UNDERPERF),
+            (Some((200.0, 200.0)), 0),
+            (Some((300.0, 200.0)), 0),
+            (None, 0),
+        ];
+        for (bb, expect) in cases {
+            let mut m = rtls_monitor();
+            m.on_rtls_cycle(&RtlsCycleCheck {
+                bb_cutoff_prop: bb,
+                ..rtls_quiet(cyc(0, 0), FswMode::Boostback)
+            });
+            assert_eq!(m.code(), expect, "{bb:?}");
+        }
+    }
+
+    #[test]
+    fn rtls_cycle_runs_the_m1_cycle_monitors() {
+        // Navigation health, open sensor gaps, propellant in LandingBurn.
+        let mut m = rtls_monitor();
+        m.on_rtls_cycle(&RtlsCycleCheck {
+            nav_healthy: false,
+            ..rtls_quiet(cyc(0, 0), FswMode::Boostback)
+        });
+        assert_eq!(m.code(), NAV_DIVERGENCE);
+        let mut m = rtls_monitor();
+        m.on_rtls_cycle(&RtlsCycleCheck {
+            prop_est: -200.0,
+            ..rtls_quiet(cyc(0, 0), FswMode::LandingBurn)
+        });
+        assert_eq!(m.code(), GUIDANCE_INFEASIBLE);
+        let mut m = rtls_monitor();
+        m.on_imu(&noisy_imu(&mut rng(9), 0, 1.0), &IMU_OK, false, false);
+        m.on_rtls_cycle(&rtls_quiet(TimeNs(100_000_000), FswMode::BallisticCoast));
+        assert_eq!(m.code(), SENSOR_TIMEOUT);
+        // Frozen: nothing new.
+        let mut m = rtls_monitor();
+        m.freeze();
+        m.on_rtls_cycle(&RtlsCycleCheck {
+            pred_ok: Some(false),
+            bb_cutoff_prop: Some((0.0, 1.0)),
+            nav_healthy: false,
+            ..rtls_quiet(cyc(0, 0), FswMode::Boostback)
+        });
+        assert_eq!(m.code(), 0);
     }
 
     #[test]

@@ -37,7 +37,8 @@ pub use parquet_io::{
 ///   contact point and radar mount); `altitude` stays the CG altitude.
 /// - 5: landing gear and ground contact columns; `base_altitude` is the foot
 ///   plane.
-pub const SCHEMA_VERSION: u32 = 5;
+/// - 6: M2 RTLS columns (engine cluster, RCS, grid fins, loads, mission guidance debug).
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// End reason codes and names (single definition, shared with sim-core and the viewer).
 pub const END_REASONS: [(u32, &str); 6] = [
@@ -159,7 +160,8 @@ telemetry_row! {
     gimbal_pitch: f64,
     gimbal_yaw: f64,
     engine_on: bool,
-    /// `FswMode` as an index: Coast 0, Ignition 1, LandingBurn 2, Touchdown 3, Abort 4.
+    /// `FswMode` as an index: Coast 0, Ignition 1, LandingBurn 2, Touchdown 3, Abort 4,
+    /// Separation 5, Flip 6, Boostback 7, BallisticCoast 8, EntryBurn 9, AeroDescent 10.
     mode: u32,
     fault_code: u32,
     /// Cumulative count of non-finite command fields received from the FSW.
@@ -260,6 +262,51 @@ telemetry_row! {
     contact_count: u32,
     /// Lowest of the four current foot points above the sphere, m.
     foot_altitude: f64,
+    /// `MissionProfile::code` of the run.
+    mission_profile: u32,
+    /// Sanitized engine mask of the command (bit i: engine i); 0 when
+    /// `engine_on` is false.
+    engine_mask_cmd: u32,
+    /// Bit i: engine i producing thrust this tick.
+    engine_lit_mask: u32,
+    /// Sanitized RCS thruster mask of the command.
+    rcs_cmd: u32,
+    /// Cumulative RCS gas used, kg.
+    rcs_gas_used_kg: f64,
+    /// Grid-fin deploy command of the FSW.
+    fins_deploy_cmd: bool,
+    /// Grid-fin deploy position: 0 stowed, 1 deployed.
+    fins_deploy_pos: f64,
+    /// Sanitized grid-fin deflection command of fin i, rad.
+    fin_cmd_1: f64,
+    fin_cmd_2: f64,
+    fin_cmd_3: f64,
+    fin_cmd_4: f64,
+    /// Actual grid-fin deflection of fin i (actuator state), rad.
+    fin_act_1: f64,
+    fin_act_2: f64,
+    fin_act_3: f64,
+    fin_act_4: f64,
+    /// Dynamic pressure, Pa: 0.5 rho |v_air|^2.
+    q_dyn: f64,
+    /// Total angle of attack, deg.
+    aoa_deg: f64,
+    /// Stagnation heating proxy, W/m^2 (Sutton-Graves, nose radius 1 m).
+    heat_proxy: f64,
+    /// Horizontal distance of the CG from the pad, m.
+    downrange_m: f64,
+    /// FSW aim point, pad ENU, m (debug channel, NaN if absent).
+    dbg_target_e: f64,
+    dbg_target_n: f64,
+    /// FSW predicted impact point, pad ENU, m.
+    dbg_impact_e: f64,
+    dbg_impact_n: f64,
+    /// FSW predicted peak dynamic pressure, Pa.
+    dbg_q_peak_pred: f64,
+    /// FSW remaining delta-v to go, m/s.
+    dbg_dv_go: f64,
+    /// `true` once the FSW has committed to the pad.
+    dbg_committed: bool,
     /// 0 on every row except the last, which carries the run's end reason code.
     end_reason: u32,
 }
@@ -321,12 +368,12 @@ mod tests {
         assert_eq!(kind("thrust"), ColumnKind::Float64);
         assert_eq!(kind("altitude"), ColumnKind::Float64);
         assert_eq!(kind("base_altitude"), ColumnKind::Float64);
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 6);
     }
 
     #[test]
     fn v5_contact_columns_and_kinds() {
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 6);
         let kind =
             |n| TelemetryRow::KINDS[TelemetryRow::COLUMNS.iter().position(|c| *c == n).unwrap()];
         for b in ["gear_locked", "leg_failed_1", "leg_failed_4"] {
@@ -346,6 +393,57 @@ mod tests {
             assert_eq!(kind(f), ColumnKind::Float64, "{f}");
         }
         assert_eq!(*TelemetryRow::COLUMNS.last().unwrap(), "end_reason");
+    }
+
+    /// The 26 M2 RTLS columns, in order, between `foot_altitude` and `end_reason`.
+    const V6_COLUMNS: [&str; 26] = [
+        "mission_profile",
+        "engine_mask_cmd",
+        "engine_lit_mask",
+        "rcs_cmd",
+        "rcs_gas_used_kg",
+        "fins_deploy_cmd",
+        "fins_deploy_pos",
+        "fin_cmd_1",
+        "fin_cmd_2",
+        "fin_cmd_3",
+        "fin_cmd_4",
+        "fin_act_1",
+        "fin_act_2",
+        "fin_act_3",
+        "fin_act_4",
+        "q_dyn",
+        "aoa_deg",
+        "heat_proxy",
+        "downrange_m",
+        "dbg_target_e",
+        "dbg_target_n",
+        "dbg_impact_e",
+        "dbg_impact_n",
+        "dbg_q_peak_pred",
+        "dbg_dv_go",
+        "dbg_committed",
+    ];
+
+    #[test]
+    fn v6_rtls_columns_and_kinds() {
+        assert_eq!(SCHEMA_VERSION, 6);
+        let cols = &TelemetryRow::COLUMNS;
+        let foot = cols.iter().position(|c| *c == "foot_altitude").unwrap();
+        assert_eq!(&cols[foot + 1..foot + 1 + V6_COLUMNS.len()], &V6_COLUMNS);
+        assert_eq!(foot + 1 + V6_COLUMNS.len(), TelemetryRow::N_COLUMNS - 1);
+        assert_eq!(*cols.last().unwrap(), "end_reason");
+        let kind = |n: &str| TelemetryRow::KINDS[cols.iter().position(|c| *c == n).unwrap()];
+        for n in V6_COLUMNS {
+            let expected = match n {
+                "mission_profile" | "engine_mask_cmd" | "engine_lit_mask" | "rcs_cmd" => {
+                    ColumnKind::UInt32
+                }
+                "fins_deploy_cmd" | "dbg_committed" => ColumnKind::Boolean,
+                _ => ColumnKind::Float64,
+            };
+            assert_eq!(kind(n), expected, "{n}");
+        }
     }
 
     #[test]

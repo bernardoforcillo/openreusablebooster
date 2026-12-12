@@ -1,5 +1,9 @@
 //! Complete flight software: navigation, guidance, control and modes.
 //!
+//! With the `Rtls` mission profile, `step` hands the whole cycle to
+//! `step_rtls` (module `rtls`) as its first statement; the pipeline below is
+//! the `Landing` (M1) one, unchanged.
+//!
 //! Every step (`FlightComputer::step`) runs, in order:
 //!
 //! 1. the expected throttle: `level_prev = level`, then `level` advances the
@@ -50,10 +54,11 @@ use crate::guidance::vertical::{throttle_for, vertical_accel};
 use crate::math::Vec3;
 use crate::modes::{ModeInputs, ModeManager};
 use crate::nav::{NavState, Navigator};
+use crate::rtls::RtlsState;
 use crate::touchdown::TouchdownDetector;
 use msgs::{
     CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, GearCommand, GearReport,
-    NavEstimate, SensorFrame, TimeNs,
+    MissionProfile, NavEstimate, SensorFrame, TimeNs,
 };
 
 /// Thrust is detected when the measured axial specific force, minus drag,
@@ -67,38 +72,40 @@ const PROP_MARGIN_SIGMAS: f64 = crate::fdir::PROP_SIGMA_LIMIT;
 /// Flight software of the booster landing.
 #[derive(Clone, Debug)]
 pub struct GncFsw {
-    params: VehicleParams,
-    lateral: LateralLaw,
-    nav: Navigator,
-    engine: ThrottleModel,
-    controller: AttitudeController,
-    drag_cal: DragCalibrator,
-    modes: ModeManager,
+    pub(crate) params: VehicleParams,
+    pub(crate) lateral: LateralLaw,
+    pub(crate) nav: Navigator,
+    pub(crate) engine: ThrottleModel,
+    pub(crate) controller: AttitudeController,
+    pub(crate) drag_cal: DragCalibrator,
+    pub(crate) modes: ModeManager,
     /// Propellant estimate, kg (may go negative: the mass uses `max(0)`).
-    prop_est: f64,
-    monitor: FaultMonitor,
-    thrust_ratio: ThrustRatioFilter,
+    pub(crate) prop_est: f64,
+    pub(crate) monitor: FaultMonitor,
+    pub(crate) thrust_ratio: ThrustRatioFilter,
     /// Propellant estimate sigma at handover, kg.
-    sigma_prop: f64,
+    pub(crate) sigma_prop: f64,
     /// Thrust expected at the IMU samples of the previous step.
-    burning_prev: bool,
+    pub(crate) burning_prev: bool,
     /// Step at which the expected thrust state last changed.
-    burn_change_t: Option<TimeNs>,
+    pub(crate) burn_change_t: Option<TimeNs>,
     /// Step of the ignition command (first step in Ignition).
-    ignition_t: Option<TimeNs>,
+    pub(crate) ignition_t: Option<TimeNs>,
     /// Landing gear deploy decision (latched).
-    gear_logic: GearLogic,
+    pub(crate) gear_logic: GearLogic,
     /// Last gear report received (`SensorFrame::gear`).
-    gear_report: Option<GearReport>,
+    pub(crate) gear_report: Option<GearReport>,
     /// Touchdown detector, run only in `LandingBurn`.
-    touchdown: TouchdownDetector,
+    pub(crate) touchdown: TouchdownDetector,
     /// Command of the previous step.
-    cmd_prev: CommandFrame,
+    pub(crate) cmd_prev: CommandFrame,
     /// Expected throttle at the last step instant.
-    level: f64,
-    last_t: Option<TimeNs>,
-    est: Option<NavEstimate>,
-    debug: FswDebug,
+    pub(crate) level: f64,
+    pub(crate) last_t: Option<TimeNs>,
+    pub(crate) est: Option<NavEstimate>,
+    pub(crate) debug: FswDebug,
+    /// RTLS pipeline state (`Rtls` profile only; `None` in `Landing`).
+    pub(crate) rtls: Option<RtlsState>,
 }
 
 impl GncFsw {
@@ -126,6 +133,7 @@ impl GncFsw {
             last_t: None,
             est: None,
             debug: FswDebug::default(),
+            rtls: (cfg.mission.profile == MissionProfile::Rtls).then(|| RtlsState::new(&cfg)),
         }
     }
 
@@ -170,12 +178,16 @@ impl GncFsw {
             gimbal_yaw_rad: gimbal[1],
             // Set by `step` from the gear logic.
             gear: GearCommand::Stow,
+            ..CommandFrame::SAFE
         }
     }
 }
 
 impl FlightComputer for GncFsw {
     fn step(&mut self, t: TimeNs, sensors: &SensorFrame) -> CommandFrame {
+        if self.rtls.is_some() {
+            return self.step_rtls(t, sensors);
+        }
         let p = self.params;
         let dt = self.last_t.map_or(0.0, |prev| t.secs_since(prev).max(0.0));
         self.last_t = Some(t);
@@ -331,10 +343,22 @@ impl FlightComputer for GncFsw {
                 gimbal_pitch_rad: 0.0,
                 gimbal_yaw_rad: 0.0,
                 gear,
+                ..CommandFrame::SAFE
             },
             FswMode::LandingBurn => CommandFrame {
                 gear,
                 ..self.burn_command(&s, mass, drag, p_a)
+            },
+            // RTLS modes: unreachable in the `Landing` profile, whose mode
+            // manager never leaves the M1 modes.
+            FswMode::Separation
+            | FswMode::Flip
+            | FswMode::Boostback
+            | FswMode::BallisticCoast
+            | FswMode::EntryBurn
+            | FswMode::AeroDescent => CommandFrame {
+                gear,
+                ..CommandFrame::SAFE
             },
         };
         self.cmd_prev = cmd;
@@ -348,13 +372,17 @@ impl FlightComputer for GncFsw {
             k_cal: self.drag_cal.k_cal,
             thrust_ratio,
             nav_rejects: self.nav.rejects(),
+            ..FswDebug::default()
         };
         cmd
     }
 
     fn status(&self) -> FswStatus {
         FswStatus {
-            mode: self.modes.mode(),
+            mode: self
+                .rtls
+                .as_ref()
+                .map_or(self.modes.mode(), RtlsState::mode),
             fault_code: self.monitor.code(),
         }
     }

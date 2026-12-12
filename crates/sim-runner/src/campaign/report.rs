@@ -33,7 +33,7 @@ pub struct M1Metrics {
     pub wrong_target_aborts: u32,
     pub rejected_draws: u32,
     /// Nominal false aborts with the bit `fault::ALL[k]` in the final code.
-    pub false_abort_bits: [u32; 11],
+    pub false_abort_bits: [u32; fault::ALL.len()],
     /// Nominal runs whose first contact met the old thresholds.
     pub first_contact_within: u32,
     pub first_contact_within_pct: f64,
@@ -71,7 +71,7 @@ pub fn metrics(records: &[RunRecord], targets: &Targets, tol: &Tolerances) -> M1
         missed_landed: 0,
         wrong_target_aborts: 0,
         rejected_draws: 0,
-        false_abort_bits: [0; 11],
+        false_abort_bits: [0; fault::ALL.len()],
         first_contact_within: 0,
         first_contact_within_pct: 0.0,
         nominal_end_reasons: [0; 6],
@@ -140,6 +140,9 @@ fn fault_kind(f: &Option<FaultSpec>) -> &'static str {
             SensorId::Radar => "radar_noise",
         },
         Some(FaultSpec::ThrustLoss { .. }) => "thrust_loss",
+        Some(FaultSpec::EngineOut { .. }) => "engine_out",
+        Some(FaultSpec::RcsStuckOff { .. }) => "rcs_stuck_off",
+        Some(FaultSpec::FinStuck { .. }) => "fin_stuck",
     }
 }
 
@@ -300,7 +303,7 @@ mod tests {
         index: u64,
         outcome: Outcome,
         fault: Option<FaultSpec>,
-        code: u16,
+        code: u32,
         despite: bool,
     ) -> RunRecord {
         let summary = RunSummary {
@@ -327,6 +330,8 @@ mod tests {
                 foot_offset_m: 2.0,
                 ..EndState::default()
             },
+            peaks: Default::default(),
+            prop_at_contact_kg: Some(50.0),
         };
         RunRecord {
             spec: spec(index, fault),

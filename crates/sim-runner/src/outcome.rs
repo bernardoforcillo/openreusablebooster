@@ -4,7 +4,7 @@
 
 use msgs::FswStatus;
 use serde::Deserialize;
-use sim_core::sim::{EndReason, EndState, RunResult, TouchdownState};
+use sim_core::sim::{EndReason, EndState, Peaks, RunResult, TouchdownState};
 use sim_models::faults::{FaultSpec, SensorId};
 
 /// Landing tolerances. The first five are evaluated at the first ground
@@ -92,6 +92,10 @@ pub struct RunSummary {
     pub first_abort_t: Option<f64>,
     pub fault_onset_t: Option<f64>,
     pub end_state: EndState,
+    /// Largest loads of the run.
+    pub peaks: Peaks,
+    /// Propellant at the first ground contact, kg (`None` without contact).
+    pub prop_at_contact_kg: Option<f64>,
 }
 
 impl RunSummary {
@@ -103,6 +107,8 @@ impl RunSummary {
             first_abort_t: r.first_abort_t,
             fault_onset_t: r.fault_onset_t,
             end_state: r.end_state,
+            peaks: r.peaks,
+            prop_at_contact_kg: r.touchdown.map(|td| td.prop_mass),
         }
     }
 }
@@ -141,8 +147,8 @@ pub fn classify(r: &RunSummary, fault: Option<&FaultSpec>, tol: &Tolerances) -> 
 
 /// `fault_code` bits that can be raised by a fault on the target of `f`
 /// (used for fault isolation): IMU `0x0013`, GNSS `0x0024`, radar `0x0048`,
-/// thrust `0x0080`.
-pub fn sensor_bits(f: &FaultSpec) -> u16 {
+/// thrust `0x0080`, engine out `0x0800`, RCS `0x1000`, grid fin `0x2000`.
+pub fn sensor_bits(f: &FaultSpec) -> u32 {
     use msgs::fault::*;
     match f {
         FaultSpec::SensorStuck { sensor, .. } | FaultSpec::SensorNoise { sensor, .. } => {
@@ -153,6 +159,9 @@ pub fn sensor_bits(f: &FaultSpec) -> u16 {
             }
         }
         FaultSpec::ThrustLoss { .. } => THRUST_DEFICIT,
+        FaultSpec::EngineOut { .. } => ENGINE_OUT,
+        FaultSpec::RcsStuckOff { .. } => RCS_FAULT,
+        FaultSpec::FinStuck { .. } => FIN_FAULT,
     }
 }
 
@@ -228,7 +237,7 @@ mod tests {
         td: Option<TouchdownState>,
         end: EndReason,
         first_abort_t: Option<f64>,
-        fault_code: u16,
+        fault_code: u32,
         fault_onset_t: Option<f64>,
     ) -> RunSummary {
         let mode = if first_abort_t.is_some() {
@@ -263,6 +272,8 @@ mod tests {
                 failed_legs: 0,
                 ..EndState::default()
             },
+            peaks: Peaks::default(),
+            prop_at_contact_kg: Some(100.0),
         }
     }
 
@@ -409,6 +420,21 @@ mod tests {
     }
 
     #[test]
+    fn actuator_faults_map_to_their_bits() {
+        use msgs::fault::*;
+        let onset_s = 10.0;
+        let cases = [
+            (FaultSpec::EngineOut { engine: 1, onset_s }, ENGINE_OUT),
+            (FaultSpec::RcsStuckOff { onset_s }, RCS_FAULT),
+            (FaultSpec::FinStuck { fin: 2, onset_s }, FIN_FAULT),
+        ];
+        for (f, bit) in cases {
+            assert_eq!(sensor_bits(&f), bit, "{f:?}");
+        }
+        assert_eq!((ENGINE_OUT, RCS_FAULT, FIN_FAULT), (0x0800, 0x1000, 0x2000));
+    }
+
+    #[test]
     fn summary_from_result() {
         let r = RunResult {
             telemetry: Default::default(),
@@ -421,6 +447,7 @@ mod tests {
             first_abort_t: Some(14.5),
             fault_onset_t: Some(13.0),
             end_state: settled().end_state,
+            peaks: Default::default(),
         };
         let s = RunSummary::from_result(&r);
         assert_eq!(

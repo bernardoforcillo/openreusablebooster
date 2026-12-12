@@ -77,14 +77,28 @@ fn camera_relative_no_jitter() {
     let Some(gpu) = gpu() else { return };
     let (far, _) = shot(gpu, &still([1e6, 2e6, 5000.0], UP));
     let (near, _) = shot(gpu, &still([0.0, 0.0, 5000.0], UP));
-    let diff = far
-        .rgba
-        .iter()
-        .zip(&near.rgba)
-        .map(|(a, b)| a.abs_diff(*b))
-        .max()
-        .unwrap();
-    assert!(diff <= 2, "max per-channel difference: {diff}");
+    // The ground is curved (`mesh::ground_drop_m`): 2236 km from the pad it
+    // has dropped out of view, so only the booster and the sky can match.
+    // Every pixel that is booster in either image must be the same in both.
+    let mut booster = 0;
+    let mut diff = 0;
+    for y in 0..H {
+        for x in 0..W {
+            let (a, b) = (far.pixel(x, y), near.pixel(x, y));
+            if is_booster(a) || is_booster(b) {
+                booster += 1;
+                diff = (0..4).map(|k| a[k].abs_diff(b[k])).fold(diff, u8::max);
+            }
+        }
+    }
+    assert!(booster >= 300, "booster pixels: {booster}");
+    assert!(
+        diff <= 2,
+        "max per-channel difference on the booster: {diff}"
+    );
+    for (x, y) in [(2, 2), (317, 2), (160, 20)] {
+        assert_eq!(far.pixel(x, y), near.pixel(x, y), "sky at ({x}, {y})");
+    }
 }
 
 #[test]
@@ -184,12 +198,15 @@ fn orbit_view_shows_whole_descent() {
     assert!(pad >= 1, "pad pixels in the 7x7 window: {pad}");
 }
 
-/// Descent at t = 5 s seen by the default follow camera (320x240).
+/// Descent at t = 5 s seen by the manual follow camera at its default
+/// (120 m from the south, 10° up; 320x240). The automatic chase would look
+/// straight down this vertical descent, along the plume and the arrows.
 fn descent_shot(gpu: &Gpu, synth: &SynthFlight, opts: &SceneOptions) -> (Image, SceneFrame) {
     let flight = synth.flight();
     let s = flight.sample(5.0);
-    let cam = Camera::for_flight(&flight);
+    let mut cam = Camera::for_flight(&flight);
     assert_eq!(cam.mode, CameraMode::Follow);
+    cam.follow_auto = false;
     let view = cam.view(&s, W as f32 / H as f32);
     let frame = build_scene(&flight, &s, view, opts);
     (draw(gpu, &frame), frame)
@@ -390,4 +407,89 @@ fn booster_marked_at_orbit_fit_distance() {
     let mut r = SceneRenderer::new(gpu, COLOR_FORMAT);
     let img = render_scene_image(gpu, &mut r, &frame, w, h);
     assert_eq!(whole(&img, is_marker), 0);
+}
+
+/// Synthetic v6 return arc: ballistic coast at 60 km, aero descent at
+/// 10 km with the fins open, touchdown on the pad (rows at t = 0, 100, 200).
+fn rtls_arc() -> SynthFlight {
+    let mut s = SynthFlight::descent(3);
+    for k in ["est_valid", "est_pos_e", "est_pos_n", "est_pos_u"] {
+        s.remove(k);
+    }
+    let f = |v: [f64; 3]| Col::F64(v.to_vec());
+    s.version(Some("6"))
+        .attitude(UP)
+        .engine(false, 0.0, 0.0)
+        .set("t", f([0.0, 100.0, 200.0]))
+        .set("pos_e", f([60_000.0, 15_000.0, 0.0]))
+        .set("pos_n", f([0.0, 2_000.0, 0.0]))
+        .set("pos_u", f([60_000.0, 10_000.0, 14.5]))
+        .set("altitude", f([60_000.0, 10_000.0, 14.5]))
+        .set("vel_e", f([-1_200.0, -150.0, 0.0]))
+        .set("vel_n", f([0.0, -20.0, 0.0]))
+        .set("vel_u", f([300.0, -250.0, 0.0]))
+        .set("mode", Col::U32(vec![8, 10, 3]))
+        .set("rcs_cmd", Col::U32(vec![0b1100_0011, 0, 0]))
+        .set("fins_deploy_cmd", Col::Bool(vec![false, true, true]))
+        .set("fins_deploy_pos", f([0.0, 1.0, 1.0]))
+        .set("q_dyn", f([10.0, 2.5e4, 0.0]))
+        .set("aoa_deg", f([170.0, 178.0, 0.0]))
+        .set("heat_proxy", f([1.0e3, 8.0e4, 0.0]));
+    for k in 1..=4 {
+        s.set(&format!("fin_act_{k}"), f([0.0, 0.2, 0.0]));
+    }
+    s
+}
+
+#[test]
+fn offscreen_renders_rtls_arc_without_panic() {
+    let flight = rtls_arc().flight();
+    assert_eq!(flight.schema_version, Some(6));
+    let cam = Camera::for_flight(&flight);
+    assert!(cam.follow_auto);
+    let frames: Vec<(f64, SceneFrame)> = [0.0, 100.0, 200.0]
+        .into_iter()
+        .map(|t| {
+            let s = flight.sample(t);
+            let view = cam.view(&s, W as f32 / H as f32);
+            (t, build_scene(&flight, &s, view, &SceneOptions::default()))
+        })
+        .collect();
+    let kinds =
+        |frame: &SceneFrame, kind: MeshKind| frame.draws.iter().filter(|d| d.mesh == kind).count();
+    // 60 km: fins stowed, four RCS puffs; 10 km: fins open, no puffs.
+    assert_eq!(kinds(&frames[0].1, MeshKind::GridFin), 4);
+    assert_eq!(kinds(&frames[0].1, MeshKind::RcsPuff), 4);
+    assert_eq!(kinds(&frames[1].1, MeshKind::GridFin), 4);
+    assert_eq!(kinds(&frames[1].1, MeshKind::RcsPuff), 0);
+    for (_, frame) in &frames {
+        assert!(frame.draws.iter().all(|d| d.model.is_finite()));
+        assert!(frame.draws.len() <= MAX_DRAWS);
+    }
+    // The eye: 3 * speed behind the velocity and 0.3 of that up (3711 m at
+    // 60 km, 877 m at 10 km); the fixed 120 m chase once landed.
+    let speed_10km = DVec3::new(150.0, 20.0, 250.0).length();
+    for (i, d) in [(0, 3.0 * 1_200f64.hypot(300.0)), (1, 3.0 * speed_10km)] {
+        let s = flight.sample(frames[i].0);
+        let offset = frames[i].1.view.eye - booster_focus(&s);
+        let v_hat = s.vel.normalize();
+        let want = -v_hat * d + DVec3::Z * 0.3 * d;
+        assert!((offset - want).length() < 0.2, "{i}: {offset} vs {want}");
+        assert!(offset.dot(s.vel) < 0.0, "{i}: in front of the booster");
+    }
+    let s = flight.sample(200.0);
+    let landed = frames[2].1.view.eye - booster_focus(&s);
+    assert!((landed - Orbit::FOLLOW_DEFAULT.eye(DVec3::ZERO)).length() < 1e-6);
+
+    let Some(gpu) = gpu() else { return };
+    for (t, frame) in &frames {
+        let img = draw(gpu, frame);
+        assert_eq!((img.width, img.height), (W, H));
+        let (cx, cy) = (W / 2, H / 2);
+        let near_centre = count(&img, cx - 10, cy - 10, cx + 11, cy + 11, |p| {
+            is_booster(p) || is_marker(p)
+        });
+        println!("t = {t}: booster or marker pixels near the centre: {near_centre}");
+        assert!(near_centre >= 3, "t = {t}: {near_centre}");
+    }
 }

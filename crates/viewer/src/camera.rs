@@ -116,6 +116,50 @@ impl Orbit {
     }
 }
 
+/// Shortest chase distance of the automatic follow camera.
+pub const FOLLOW_MIN_DISTANCE_M: f64 = 120.0;
+/// Longest chase distance of the automatic follow camera.
+pub const FOLLOW_MAX_DISTANCE_M: f64 = 5000.0;
+/// Chase distance per m/s of speed.
+const FOLLOW_SECONDS: f64 = 3.0;
+/// Height of the eye above the line behind the velocity, as a fraction of
+/// the chase distance.
+const FOLLOW_UP_FRACTION: f64 = 0.3;
+/// Below this speed the velocity has no usable direction.
+const FOLLOW_MIN_SPEED_MPS: f64 = 1.0;
+
+/// Offset of the eye from the target of the automatic follow camera: chase
+/// distance `d = clamp(3 * speed, 120, 5000)` m behind the velocity and
+/// `0.3 d` up, so `eye = target - v_hat d + up 0.3 d`. Below 1 m/s (or with
+/// a non-finite velocity) the old fixed chase: 120 m from the south, 10° up
+/// (`Orbit::FOLLOW_DEFAULT`).
+pub fn follow_offset(vel_enu: [f64; 3]) -> [f64; 3] {
+    let v = DVec3::from_array(vel_enu);
+    let speed = v.length();
+    if !(speed.is_finite() && speed >= FOLLOW_MIN_SPEED_MPS) {
+        return Orbit::FOLLOW_DEFAULT.eye(DVec3::ZERO).to_array();
+    }
+    let d = (FOLLOW_SECONDS * speed).clamp(FOLLOW_MIN_DISTANCE_M, FOLLOW_MAX_DISTANCE_M);
+    (-v / speed * d + DVec3::Z * FOLLOW_UP_FRACTION * d).to_array()
+}
+
+/// Orbit parameters that put the eye at `offset` from the focus. A zero or
+/// non-finite offset gives `Orbit::FOLLOW_DEFAULT`.
+pub fn orbit_from_offset(offset: DVec3) -> Orbit {
+    let d = offset.length();
+    if !(d.is_finite() && d > 0.0) {
+        return Orbit::FOLLOW_DEFAULT;
+    }
+    Orbit {
+        yaw_rad: offset.y.atan2(offset.x),
+        pitch_rad: (offset.z / d)
+            .clamp(-1.0, 1.0)
+            .asin()
+            .clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD),
+        distance_m: d.clamp(MIN_DISTANCE_M, MAX_DISTANCE_M),
+    }
+}
+
 /// Geometric centre of the booster: the telemetry gives the CG, which is
 /// `sample.cg_to_base` from the nozzle along the body +x axis.
 pub fn booster_focus(sample: &Sample) -> DVec3 {
@@ -175,6 +219,10 @@ pub enum CameraMode {
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
     pub mode: CameraMode,
+    /// `Follow` chases the velocity (`follow_offset`) while this is set;
+    /// the first mouse rotation or zoom in `Follow` (`active_mut_at`)
+    /// clears it and hands over to the manual `follow` orbit.
+    pub follow_auto: bool,
     pub follow: Orbit,
     pub orbit: Orbit,
     pub orbit_target: DVec3,
@@ -199,6 +247,7 @@ impl Camera {
             (ORBIT_FIT_MARGIN * r / half_fovy.sin()).clamp(ORBIT_MIN_FIT_M, MAX_DISTANCE_M);
         Camera {
             mode: CameraMode::Follow,
+            follow_auto: true,
             follow: Orbit::FOLLOW_DEFAULT,
             orbit: Orbit {
                 yaw_rad: -PI / 2.0,
@@ -217,10 +266,26 @@ impl Camera {
         }
     }
 
-    fn active(&self) -> &Orbit {
+    /// Like `active_mut`, but in automatic `Follow` it first turns the
+    /// current chase offset at `sample` into the manual `follow` orbit and
+    /// clears `follow_auto`, so the mouse starts from what is on screen.
+    pub fn active_mut_at(&mut self, sample: &Sample) -> &mut Orbit {
+        if self.mode == CameraMode::Follow && self.follow_auto {
+            self.follow =
+                orbit_from_offset(DVec3::from_array(follow_offset(sample.vel.to_array())));
+            self.follow_auto = false;
+        }
+        self.active_mut()
+    }
+
+    /// Eye of the active camera for the observed point `focus`.
+    fn eye(&self, sample: &Sample, focus: DVec3) -> DVec3 {
         match self.mode {
-            CameraMode::Follow => &self.follow,
-            CameraMode::Orbit => &self.orbit,
+            CameraMode::Follow if self.follow_auto => {
+                focus + DVec3::from_array(follow_offset(sample.vel.to_array()))
+            }
+            CameraMode::Follow => self.follow.eye(focus),
+            CameraMode::Orbit => self.orbit.eye(focus),
         }
     }
 
@@ -248,7 +313,7 @@ impl Camera {
     /// View of the active camera at `sample`.
     pub fn view(&self, sample: &Sample, aspect: f32) -> CameraView {
         let focus = self.focus(sample);
-        camera_view(self.active().eye(focus), focus, aspect)
+        camera_view(self.eye(sample, focus), focus, aspect)
     }
 }
 
@@ -425,6 +490,60 @@ mod tests {
         assert_eq!(cam.focus(&sample), cam.orbit_target);
         assert!(cam.orbit_target.is_finite());
         assert!(cam.view(&sample, 1.5).view_proj.is_finite());
+    }
+
+    #[test]
+    fn follow_offset_scales_with_speed() {
+        // Horizontal velocities: the chase distance is the component
+        // against the velocity, 0.3 of it up.
+        for (speed, d) in [(10.0, 120.0), (1000.0, 3000.0), (5000.0, 5000.0)] {
+            for dir in [DVec3::X, DVec3::new(0.6, -0.8, 0.0)] {
+                let v = dir * speed;
+                let o = DVec3::from_array(follow_offset(v.to_array()));
+                assert!((o.dot(dir) + d).abs() < 1e-9, "{speed}: {o}");
+                assert!((o.z - 0.3 * d).abs() < 1e-9, "{speed}: {o}");
+                assert!(o.dot(v) < 0.0, "offset behind the velocity");
+            }
+        }
+        // A diving booster: the eye is behind (above) it.
+        let v = DVec3::new(300.0, 0.0, -400.0);
+        let o = DVec3::from_array(follow_offset(v.to_array()));
+        assert!(o.dot(v) < 0.0);
+        let want = -v / 500.0 * 1500.0 + DVec3::Z * 450.0;
+        assert!((o - want).length() < 1e-9, "{o}");
+        // Slow or invalid: the old fixed chase from the south.
+        let old = Orbit::FOLLOW_DEFAULT.eye(DVec3::ZERO).to_array();
+        assert_eq!(follow_offset([0.5, 0.0, 0.0]), old);
+        assert_eq!(follow_offset([0.0; 3]), old);
+        assert_eq!(follow_offset([f64::NAN, 1.0, 0.0]), old);
+        assert!((DVec3::from_array(old).length() - 120.0).abs() < 1e-9);
+        assert!(old[1] < 0.0);
+    }
+
+    #[test]
+    fn auto_follow_chases_velocity_and_hands_over_to_the_mouse() {
+        let mut s = crate::synth::SynthFlight::descent(11);
+        s.set("vel_e", crate::synth::Col::F64(vec![1000.0; 11]))
+            .set("vel_u", crate::synth::Col::F64(vec![0.0; 11]));
+        let f = s.flight();
+        let sample = f.sample(0.5);
+        let mut cam = Camera::for_flight(&f);
+        assert!(cam.follow_auto);
+        let focus = cam.focus(&sample);
+        let v = cam.view(&sample, 1.5);
+        assert!((v.eye - (focus + DVec3::new(-3000.0, 0.0, 900.0))).length() < 1e-6);
+        let p = v.project(focus).unwrap();
+        assert!(p.x.abs() < 1e-5 && p.y.abs() < 1e-5, "{p}");
+        // The first mouse input keeps the eye where it was.
+        cam.active_mut_at(&sample).rotate(0.0, 0.0);
+        assert!(!cam.follow_auto);
+        assert!((cam.view(&sample, 1.5).eye - v.eye).length() < 1e-6);
+        // Orbit mode is not touched.
+        let mut cam = Camera::for_flight(&f);
+        cam.toggle_mode();
+        let orbit = cam.orbit;
+        assert_eq!(*cam.active_mut_at(&sample), orbit);
+        assert!(cam.follow_auto);
     }
 
     #[test]

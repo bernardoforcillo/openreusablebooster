@@ -10,7 +10,7 @@ The hard part of a reusable booster is not the rocket. It is the software that b
 
 ## Design principles
 
-- **The flight software never knows it is in a simulation.** It only receives sensor messages (IMU, GNSS, radar altimeter) and only sends actuator commands (engine on/off, throttle, gimbal). The same code is meant to run on a real flight computer.
+- **The flight software never knows it is in a simulation.** It only receives sensor messages (IMU, GNSS, radar altimeter) and only sends actuator commands (engine on/off, engine set, throttle, gimbal, landing gear, RCS valves, grid-fin deploy and the 4 fin deflections). The same code is meant to run on a real flight computer.
 - **Embedded-ready.** The contract crate (`msgs`) and the flight software are `#![no_std]` and build for `aarch64-unknown-none`.
 - **Deterministic.** The same scenario, seed and build produce bit-identical telemetry, so a failure can be replayed exactly.
 - **Verified physics.** Each model is tested against analytic cases: free fall, the Tsiolkovsky rocket equation, conservation of angular momentum and the US Standard Atmosphere.
@@ -22,15 +22,16 @@ The hard part of a reusable booster is not the rocket. It is the software that b
 |---|---|
 | Dynamics | 6-DOF rigid body with variable mass, center of gravity and inertia; RK4 integration; quaternion attitude |
 | Earth | Rotating spherical Earth, point-mass + J2 gravity, ECI / ECEF / local ENU frames |
-| Atmosphere | US Standard Atmosphere 1976 (0–86 km), constant wind |
-| Propulsion | Throttleable engine with back-pressure losses, minimum throttle, ignition delay and first-order throttle lag; gimbal with angle and rate limits and first-order lag |
+| Atmosphere | US Standard Atmosphere 1976 to 86 km with an isothermal exponential tail above (approximate), constant wind |
+| Propulsion | Throttleable engines with back-pressure losses, minimum throttle, ignition delay and first-order throttle lag; gimbal on the centre engine with angle and rate limits and first-order lag |
+| Cluster, RCS and grid fins | 9-engine cluster: the gimballed centre engine and 8 fixed engines on an outer ring, lit as the engine set the flight software commands, with a shared throttle (one engine for landing). Cold-gas RCS: 8 on/off thrusters near the top with a gas budget. 4 grid fins near the top: deploy-only latch, deflection limit, rate limit and first-order lag, drag when deployed and an effectiveness that drops in the transonic range. The M1 runs use the centre engine only, with the fins stowed and the RCS off |
 | Aerodynamics | Mach × angle-of-attack coefficient tables (0–180°, including engine-first descent, which is passively stable) |
 | Sensors | IMU (noise, turn-on bias, random-walk bias drift), GNSS, radar altimeter (range-limited); configurable rate and delivery latency, each with its own seeded RNG stream |
 | Landing gear | Four deployable and stowable legs with deploy and stow times, a gear position and lock report to the flight software, and extra drag and centre-of-pressure shift while deployed |
 | Ground contact | The ground reference is the foot plane, below the nozzle exit. Each foot is a spring-damper with regularized Coulomb friction, and the run keeps going after the first contact until an end reason: `Settled` (at rest on the legs), `TippedOver` (tilt above 30°), `LegFailure` (a leg load above its limit), `StructuralImpact` (the body or an unlocked foot hits the ground) or `SettleTimeout` (not settled 15 s after the first contact); `Timeout` if the scenario duration runs out. Physics is sub-stepped during contact for stability |
 | Loop | Multi-rate scheduler on integer ticks (physics 1 kHz, flight software 100 Hz), zero-order-hold commands, guards against invalid commands |
-| Faults | Seeded fault injection: stuck and noisy sensors (IMU accelerometer and gyro, GNSS, radar altimeter) and thrust loss |
-| Output | Columnar telemetry in Parquet (truth, commands, actuator response, sensor readings, flight-software status and estimate), versioned schema v5: `altitude` is the CG and `base_altitude` the foot plane; the gear and contact columns are `gear_cmd`, `gear_pos`, `gear_locked`, `leg_load_n_1..4`, `leg_stroke_m_1..4`, `leg_failed_1..4`, `contact_count`, `foot_altitude` and `end_reason` (set on the last row). The viewer reads older files by column name and warns about an unrecognised schema version |
+| Faults | Seeded fault injection (`kind` in the scenario file): stuck and noisy sensors (`sensor_stuck`, `sensor_noise`: IMU accelerometer and gyro, GNSS, radar altimeter), thrust loss on the centre engine (`thrust_loss`), engine out (`engine_out`, one engine of the cluster), RCS stuck off (`rcs_stuck_off`) and grid fin stuck (`fin_stuck`) |
+| Output | Columnar telemetry in Parquet (truth, commands, actuator response, sensor readings, flight-software status and estimate), versioned schema v6 (v6 adds the M2 RTLS columns, see [M2 RTLS](#m2-rtls)): `altitude` is the CG and `base_altitude` the foot plane; the gear and contact columns are `gear_cmd`, `gear_pos`, `gear_locked`, `leg_load_n_1..4`, `leg_stroke_m_1..4`, `leg_failed_1..4`, `contact_count`, `foot_altitude` and `end_reason` (set on the last row). The viewer reads older files by column name and warns about an unrecognised schema version |
 
 ## Flight software
 
@@ -41,11 +42,11 @@ The `fsw` crate is `#![no_std]`, allocates nothing and depends only on `msgs` an
 | Navigation | Error-state extended Kalman filter fusing IMU, GNSS and radar altimeter, with latency compensation and innovation gating |
 | Guidance | Landing-burn ignition and vertical guidance that bring the foot plane to the pad; lateral law selectable between a cascade law (default) and ZEM/ZEV; drag model with in-flight calibration, including the deployed gear |
 | Control | Gimbal attitude control and throttle commands |
-| Modes | Mode state machine: coast, ignition, landing burn, touchdown, abort; touchdown detected from the leg loads in the measured acceleration, engine cut on contact |
+| Modes | Mode state machine: `Coast`, `Ignition`, `LandingBurn`, `Touchdown`, `Abort`; touchdown detected from the leg loads in the measured acceleration, engine cut on contact. The RTLS profile adds `Separation`, `Flip`, `Boostback`, `BallisticCoast`, `EntryBurn` and `AeroDescent` before the landing burn (see [M2 RTLS](#m2-rtls)) |
 | Landing gear | Latched deploy command during the landing burn (below 300 m or 8 s to go); legs already out are never stowed close to the ground |
-| FDIR | Fault detection (stuck and noisy sensors, thrust deficit, infeasible guidance, navigation divergence, sensor timeout) with safe abort |
+| FDIR | Fault detection, latched in the `fault_code` bitmask, with safe abort: stuck and noisy sensors (`imu_accel_stuck`, `imu_gyro_stuck`, `gnss_stuck`, `radar_stuck`, `imu_noisy`, `gnss_noisy`, `radar_noisy`), `thrust_deficit`, `guidance_infeasible`, `nav_divergence` and `sensor_timeout`. The RTLS monitors add `engine_out`, `rcs_fault`, `fin_fault`, `boostback_underperf` and `predictor_divergence` (for the RTLS response to a fault, see [M2 RTLS](#m2-rtls)) |
 
-The reference vehicle (`vehicles/booster.toml`) is a generic single-engine first stage, sized from public data for a Falcon 9–class booster. It is approximate and is not a replica of any real vehicle.
+The reference vehicle (`vehicles/booster.toml`) is a generic first stage with a 9-engine cluster (one engine lit for landing), cold-gas RCS and 4 grid fins, sized from public data for a Falcon 9–class booster. It is approximate and is not a replica of any real vehicle.
 
 ## Quick start
 
@@ -111,6 +112,51 @@ To reproduce:
 ```bash
 bash scripts/m1-campaign.sh   # writes out/m1/, exits 3 if the targets are not met
 ```
+
+## M2 RTLS
+
+M2 Piano A adds a return to the launch site (RTLS) that starts at stage separation. The booster has a 9-engine cluster (3 engines for the boostback and the entry burn, 1 for landing), a cold-gas RCS of 8 thrusters, 4 grid fins with deploy, angle limit, rate limit and lag, and an atmosphere extended above 86 km. A scenario with `[mission] profile = "rtls"` runs the RTLS flight software:
+
+- **Vacuum branch** (separation at high altitude): separation, an RCS flip at low dynamic pressure, a 3-engine boostback cut off on the predicted miss, a ballistic coast, a steered entry burn, an aero descent on the grid fins, and then the M1 ignition, landing burn and touchdown on the centre engine.
+- **Aero branch** (low, dense-air hops): no flip. The fins hold the aerodynamically stable engine-first attitude, a retrograde burn on the way up moves the impact, and the landing follows the aero descent.
+- **Pad commit**: the vehicle aims at a sea point 1 km offshore and retargets the pad only after the on-board reach estimate commits, before the entry burn. A fault before commit diverts to the sea; a fault after commit uses the remaining authority.
+
+Telemetry is schema v6, which adds the engine-set, RCS and grid-fin columns, the dynamic pressure, angle of attack and heating proxy, and the FSW target, predicted impact and commit flag. The viewer follows the whole arc on a curved ground, colours the trail by phase and draws the grid fins and the RCS puffs.
+
+Three regression scenarios (approximate, run with `--fsw gnc`):
+
+```bash
+# From separation: 62 km, 50 km downrange, 1100 m/s east and 900 m/s up
+cargo run --release -p sim-runner -- run --vehicle vehicles/booster.toml \
+  --scenario scenarios/rtls_nominal.toml --fsw gnc --out out/m2a/rtls_nominal.parquet
+# The parabolic throw (3 km, 80 m/s east and 150 m/s up, 5830 kg), started engine-first
+cargo run --release -p sim-runner -- run --vehicle vehicles/booster.toml \
+  --scenario scenarios/parabola_hop.toml --fsw gnc --out out/m2a/parabola_hop.parquet
+# The same throw started nose-up, as in the original demo file
+cargo run --release -p sim-runner -- run --vehicle vehicles/booster.toml \
+  --scenario scenarios/parabola_user_demo.toml --fsw gnc --out out/m2a/parabola_user_demo.parquet
+cargo run --release -p viewer -- out/m2a/rtls_nominal.parquet
+```
+
+| Scenario | End | Foot offset from the pad | Propellant at contact | Max q |
+|---|---|---|---|---|
+| `rtls_nominal` | `Settled`, 337.7 s | 4.4 m | 4651 kg | 90.3 kPa |
+| `parabola_hop` | `Settled`, 48.9 s | 23.5 m (target 10 m, open) | 2141 kg | 17.1 kPa |
+| `parabola_user_demo` | `Settled`, 56.6 s | 1984 m (the pad is out of reach) | 3066 kg | 18.6 kPa |
+
+The RTLS dispersion campaign (`scenarios/m2_rtls_campaign.toml`: 100 runs, seed 2027, separation states around `rtls_nominal` dispersed in altitude, downrange, crossrange, speed, flight-path angle, propellant, aero and thrust scale and wind, no injected faults) reports the landing rate, the diverts, the false faults, the propellant at contact, the peak dynamic pressure and the peak heating proxy:
+
+```bash
+bash scripts/m2-rtls-campaign.sh   # writes out/m2-rtls/, exits 3 if fewer than 90 % land
+```
+
+Measured once: **`RTLS: NOT PASSED`**, 26 % landed against a 90 % target. Every run committed to the pad. 6 runs diverted to the sea after a false GNSS fault, 21 settled upright more than 10 m from the pad, 46 broke a leg at contact and 1 did not settle in time. 17 of the runs that missed the pad without a divert ended more than 200 m away, 11 of them with an aero scale of 1.1 or more. Landing accuracy and touchdown across the envelope are the open work of M2.
+
+Limits:
+
+- **The nose-up demo.** Nose-first flight is aerodynamically unstable for this vehicle, and no actuator can hold it at 13 kPa: the fins need about 36 s to turn the vehicle engine-first. `parabola_user_demo` therefore never ignites while tumbling and lands on its engine, but about 2 km from the pad. `parabola_hop` flies the same arc engine-first. It lands upright, but 23.5 m from the pad, and its pad test is still open.
+- **ORB Lab GPU twin.** `orb-lab-gpu` and `orb-lab` are not updated for M2. They keep the single-engine vehicle and the US Standard Atmosphere to 86 km, with no RCS or grid fins. The M2 models will be mirrored on the GPU in a later plan.
+- M1 runs are unchanged: the M1 campaign reproduces the same 1000 runs byte for byte.
 
 ## ORB Lab GPU core
 
@@ -317,9 +363,9 @@ crates/
   orb-lab-gpu/ # ORB Lab batch simulator (wgpu compute and rayon), throughput benchmark
   orb-lab/     # ORB Lab task API: vectorized environments, managers, rollouts and the orb-lab CLI
 vehicles/      # vehicle definitions (TOML)
-scenarios/     # simulation scenarios and the M1 campaign (TOML)
+scenarios/     # simulation scenarios, the M1 campaign and the M2 RTLS campaign (TOML)
 tasks/         # ORB Lab task definitions (TOML)
-scripts/       # quality gate, M1 campaign
+scripts/       # quality gate, M1 and M2 RTLS campaigns
 ```
 
 ## Development
@@ -340,7 +386,7 @@ This runs formatting, clippy (`-D warnings`), the full test suite, the `no_std` 
    - **5c**: PPO in Rust with `burn` on `wgpu`, sharing the simulator's device; a training run on `Landing-v0` to at least 95 % landings; export of the trained MLP to the `no_std` flight software (`fsw::policy`, `--fsw policy:<file>`), flown on the M1 campaign next to the classical GNC.
 6. **Milestone M2**: the full return, from liftoff through boostback to a return to the launch site (RTLS) or a landing on a moving drone ship.
 
-Later: convex-optimization landing guidance (G-FOLD style), active grid fins, ascent and staging, and hardware-in-the-loop.
+Later: convex-optimization landing guidance (G-FOLD style), ascent and staging, and hardware-in-the-loop.
 
 ## Contributing
 
