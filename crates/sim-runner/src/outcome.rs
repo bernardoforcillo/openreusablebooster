@@ -141,7 +141,7 @@ pub fn classify(r: &RunSummary, fault: Option<&FaultSpec>, tol: &Tolerances) -> 
 
 /// `fault_code` bits that can be raised by a fault on the target of `f`
 /// (used for fault isolation): IMU `0x0013`, GNSS `0x0024`, radar `0x0048`,
-/// thrust `0x0080`.
+/// thrust `0x0080`, engine out `0x0800`, RCS `0x1000`, grid fin `0x2000`.
 pub fn sensor_bits(f: &FaultSpec) -> u32 {
     use msgs::fault::*;
     match f {
@@ -153,6 +153,9 @@ pub fn sensor_bits(f: &FaultSpec) -> u32 {
             }
         }
         FaultSpec::ThrustLoss { .. } => THRUST_DEFICIT,
+        FaultSpec::EngineOut { .. } => ENGINE_OUT,
+        FaultSpec::RcsStuckOff { .. } => RCS_FAULT,
+        FaultSpec::FinStuck { .. } => FIN_FAULT,
     }
 }
 
@@ -406,6 +409,21 @@ mod tests {
         // Unknown target: any code counts.
         let s = summary(Some(good()), gc, Some(10.5), GNSS_NOISY, Some(10.0));
         assert_eq!(classify(&s, None, &tol), Outcome::CorrectAbort);
+    }
+
+    #[test]
+    fn actuator_faults_map_to_their_bits() {
+        use msgs::fault::*;
+        let onset_s = 10.0;
+        let cases = [
+            (FaultSpec::EngineOut { engine: 1, onset_s }, ENGINE_OUT),
+            (FaultSpec::RcsStuckOff { onset_s }, RCS_FAULT),
+            (FaultSpec::FinStuck { fin: 2, onset_s }, FIN_FAULT),
+        ];
+        for (f, bit) in cases {
+            assert_eq!(sensor_bits(&f), bit, "{f:?}");
+        }
+        assert_eq!((ENGINE_OUT, RCS_FAULT, FIN_FAULT), (0x0800, 0x1000, 0x2000));
     }
 
     #[test]

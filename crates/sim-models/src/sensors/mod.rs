@@ -1,4 +1,5 @@
-//! Simulated sensors: IMU, GNSS, radar altimeter and gear position.
+//! Simulated sensors: IMU, GNSS, radar altimeter, gear position and grid-fin
+//! position.
 //!
 //! Each sensor reads the truth (`Truth`) and adds noise drawn from its own
 //! `ChaCha8Rng`, seeded with `seed_from_u64(run_seed ^ ID)` where `ID`
@@ -19,11 +20,13 @@
 //! `latency_s`, rounded to the physics tick). `sample` may return `None`
 //! when the sensor has no valid measurement (e.g. radar out of range).
 
+pub mod fins;
 pub mod gear;
 pub mod gnss;
 pub mod imu;
 pub mod radar;
 
+pub use fins::FinPositionSensor;
 pub use gear::GearSensor;
 pub use gnss::{Gnss, GnssConfig};
 pub use imu::{Imu, ImuConfig};
@@ -39,6 +42,7 @@ pub const IMU_SEED_ID: u64 = 0x494D_5500_0000_0001;
 pub const GNSS_SEED_ID: u64 = 0x474E_5353_0000_0002;
 pub const RADAR_SEED_ID: u64 = 0x5241_4441_0000_0003;
 pub const GEAR_SEED_ID: u64 = 0x4745_4152_0000_0007;
+pub const FIN_SEED_ID: u64 = 0x46494E;
 
 /// True vehicle state at an instant, as seen by the sensors.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +67,10 @@ pub struct Truth {
     pub gear_pos: f64,
     /// Gear locked down.
     pub gear_locked: bool,
+    /// Grid-fin deploy fraction, 0 = stowed, 1 = deployed (0 without fins).
+    pub fin_deploy: f64,
+    /// Actual grid-fin deflections, rad, fin i at body azimuth 90*i deg.
+    pub fin_deflection: [f64; 4],
 }
 
 pub trait Sensor {
@@ -144,6 +152,8 @@ pub(crate) mod test_util {
             nozzle_altitude,
             gear_pos: 0.0,
             gear_locked: false,
+            fin_deploy: 0.0,
+            fin_deflection: [0.0; 4],
         }
     }
 
@@ -166,7 +176,9 @@ mod tests {
         assert_ne!(IMU_SEED_ID, RADAR_SEED_ID);
         assert_ne!(GNSS_SEED_ID, RADAR_SEED_ID);
         for id in [IMU_SEED_ID, GNSS_SEED_ID, RADAR_SEED_ID] {
+            assert_ne!(id, FIN_SEED_ID);
             assert_ne!(id, GEAR_SEED_ID);
         }
+        assert_ne!(GEAR_SEED_ID, FIN_SEED_ID);
     }
 }

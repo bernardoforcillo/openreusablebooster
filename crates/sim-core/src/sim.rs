@@ -4,8 +4,9 @@
 //! - Integration in ECI (coincides with ECEF at t = 0), fixed-step RK4
 //!   `1 / physics_hz`. Time is an integer tick counter: `t = tick / hz`,
 //!   never a float sum.
-//! - Interchangeable models ([`SimModels`]): mass, engine, aerodynamics,
-//!   atmosphere, gravity, wind and sensors are trait objects. `Simulation::new`
+//! - Interchangeable models ([`SimModels`]): mass, engines, aerodynamics,
+//!   atmosphere, gravity, wind and sensors are trait objects; the RCS and the
+//!   grid fins are optional concrete models. `Simulation::new`
 //!   builds the defaults from vehicle and scenario; `Simulation::with_models`
 //!   accepts arbitrary models (e.g. a sensor wrapped by a fault
 //!   injector) without changing the loop.
@@ -14,8 +15,9 @@
 //!   latency has elapsed (delivery at tick `measurement + latency`) pass to the
 //!   FSW; (2) if due, the FSW receives the measurements delivered since the last
 //!   call and its (sanitized) command stays constant until the next
-//!   call (zero-order hold); (3) the actuators (gimbal, throttle with
-//!   ignition delay) advance by `dt`; (4) if due, the telemetry row is
+//!   call (zero-order hold); (3) the actuators (gimbal, throttles with
+//!   ignition delay, gear, RCS valves, grid fins) advance by `dt`; (4) if
+//!   due, the telemetry row is
 //!   recorded; (5) RK4 step `k -> k+1`.
 //! - Each sensor has its own `ChaCha8Rng` seeded `run_seed ^ seed_id` and
 //!   is brought back to its power-on state (`reset`) at the start of every run.
@@ -56,10 +58,27 @@
 //!   `-foot_below_nozzle_m`), the FSW landing reference. The radar altimeter
 //!   stays at the nozzle exit and measures its altitude
 //!   (`Truth::nozzle_altitude`).
-//! - Dispersions (`[dispersions]`): `thrust_scale` multiplies the engine
-//!   thrust and flow rate, `aero_scale` the body and gear aerodynamic loads.
-//!   A scale of exactly 1.0 is skipped (no multiplication), so runs without
-//!   dispersions are bit-identical to the unscaled loop.
+//! - Engine cluster: engine `i` has its own throttle actuator, commanded
+//!   `engine_on && engine_mask bit i` with the shared throttle. Engine 0 (the
+//!   centre engine) always goes through [`thrust_loads`] with the gimbal; every
+//!   other engine that produces thrust adds [`fixed_engine_loads`]. The flow
+//!   rate is the sum over the lit engines.
+//! - RCS: the open valves (command, minus the RCS fault, while gas is left)
+//!   push like the engines, constant within the tick. The gas used is counted
+//!   per tick; the tick that exhausts it is scaled so the gas reaches exactly
+//!   zero. The gas is inside the dry mass, so the mass model is unchanged.
+//! - Grid fins: a deploy latch and a 4-fin actuator advance with the other
+//!   actuators in step (3); the fin loads are aerodynamic, evaluated with the
+//!   body aerodynamics at every RK4 stage. A stuck fin holds its angle.
+//! - Models that are off contribute nothing and are not even summed: outer
+//!   engines without thrust, RCS with no valve open, fins with deploy 0. A
+//!   single-engine run with stowed fins (M1) is therefore bit-identical to the
+//!   single-engine loop.
+//! - Dispersions (`[dispersions]`): `thrust_scale` multiplies the thrust and
+//!   flow rate of every engine, `aero_scale` the body, gear and grid-fin
+//!   aerodynamic loads. A scale of exactly 1.0 is skipped (no
+//!   multiplication), so runs without dispersions are bit-identical to the
+//!   unscaled loop.
 //! - Load peaks ([`Peaks`]): dynamic pressure, heating proxy and specific
 //!   force of the true state at the start of every tick, plus the final
 //!   state of the run, so every telemetry row is at or below them.
@@ -75,8 +94,8 @@ use crate::scenario::{MissionProfileCfg, Scenario, ScenarioError};
 use crate::state::RigidBodyState;
 use crate::telemetry::{Telemetry, TelemetryRow};
 use msgs::{
-    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, MissionProfile, NavEstimate,
-    SensorFrame, TimeNs,
+    CommandFrame, FlightComputer, FswDebug, FswMode, FswStatus, MAX_ENGINES, MAX_RCS_THRUSTERS,
+    MissionProfile, NavEstimate, SensorFrame, TimeNs,
 };
 use nalgebra::{Matrix3, Quaternion, Rotation3, UnitQuaternion, Vector3};
 use rand::SeedableRng;
@@ -86,12 +105,14 @@ use sim_models::env::earth::{
 };
 use sim_models::env::{Atmosphere, ConstantWind, Gravity, PointMassJ2, Us76Extended, Vacuum, Wind};
 use sim_models::faults::{
-    DegradedEngine, ExtraNoise, FAULT_NOISE_SEED_ID, FaultSpec, FaultedSensor, SensorFaultMode,
+    ActuatorFaults, DegradedEngine, ExtraNoise, FAULT_NOISE_SEED_ID, FailedEngine, FaultSpec,
+    FaultedSensor, SensorFaultMode,
 };
 use sim_models::sensors::{SensorModel, Truth};
 use sim_models::vehicle::{
-    Aero, ConfigError, Engine, EngineOutput, GearAero, GearState, LEGS, LandingGear,
-    MassProperties, MassProps, SensorsConfig, VehicleConfig, structural_probes,
+    Aero, ConfigError, Engine, EngineMount, EngineOutput, FINS, FinActuator, FinDeploy, FinFlow,
+    GearAero, GearState, GridFins, LEGS, LandingGear, MassProperties, MassProps, RcsModel,
+    SensorsConfig, VehicleConfig, fixed_engine_loads, structural_probes,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -456,7 +477,13 @@ fn merge(dst: &mut SensorFrame, src: &SensorFrame) {
 /// decorating them (e.g. injected faults) requires no changes to the core.
 pub struct SimModels {
     pub mass: Box<dyn MassProperties>,
-    pub engine: Box<dyn Engine>,
+    /// Engines of the cluster: index `i` is bit `i` of the engine mask and
+    /// mount `i` of the vehicle (engine 0 = centre, gimballed).
+    pub engines: Vec<Box<dyn Engine>>,
+    /// Cold-gas RCS, if the vehicle has one.
+    pub rcs: Option<RcsModel>,
+    /// Grid fins, if the vehicle has them.
+    pub fins: Option<GridFins>,
     pub aero: Box<dyn Aero>,
     pub atmosphere: Box<dyn Atmosphere>,
     pub gravity: Box<dyn Gravity>,
@@ -466,7 +493,8 @@ pub struct SimModels {
 }
 
 impl SimModels {
-    /// Default models: mass, engine, aerodynamics and sensors from the vehicle;
+    /// Default models: mass, engines (one copy of `[engine]` per mount),
+    /// RCS, grid fins, aerodynamics and sensors from the vehicle;
     /// US76 atmosphere with the isothermal tail above 86 km
     /// ([`Us76Extended`], identical to `UsStd1976` below it; vacuum if
     /// `env.atmosphere = false`), J2 gravity and constant wind from the
@@ -478,9 +506,16 @@ impl SimModels {
         } else {
             Box::new(Vacuum)
         };
+        let engines = vehicle
+            .engine_mounts()
+            .iter()
+            .map(|_| Box::new(vehicle.engine()) as Box<dyn Engine>)
+            .collect();
         let mut models = Self {
             mass: Box::new(vehicle.mass_model()),
-            engine: Box::new(vehicle.engine()),
+            engines,
+            rcs: vehicle.rcs_model(),
+            fins: vehicle.grid_fins(),
             aero: Box::new(aero),
             atmosphere,
             gravity: Box::new(PointMassJ2::EARTH),
@@ -492,21 +527,41 @@ impl SimModels {
     }
 
     /// Wraps with the scenario's fault decorators the sensor with the
-    /// same name and the engine. A fault on a sensor absent from
-    /// `SimModels::sensors` gives `InvalidModel` (and changes nothing).
+    /// same name and the engines (`ThrustLoss` on engine 0, `EngineOut` on
+    /// its engine). A fault on a sensor, engine, RCS or grid fin absent from
+    /// the models gives `InvalidModel` (and changes nothing). The RCS and fin
+    /// faults are applied by the loop ([`ActuatorFaults`]).
     pub fn apply_faults(
         &mut self,
         scenario: &Scenario,
         sensors: &SensorsConfig,
     ) -> Result<(), SimError> {
+        let absent =
+            |what: String| Err(SimError::InvalidModel(format!("fault on an absent {what}")));
         for f in &scenario.faults {
-            if let FaultSpec::SensorStuck { sensor, .. } | FaultSpec::SensorNoise { sensor, .. } = f
-                && !self.sensors.iter().any(|m| m.name() == sensor.name())
-            {
-                return Err(SimError::InvalidModel(format!(
-                    "fault on an absent sensor: {}",
-                    sensor.name()
-                )));
+            match *f {
+                FaultSpec::SensorStuck { sensor, .. } | FaultSpec::SensorNoise { sensor, .. }
+                    if !self.sensors.iter().any(|m| m.name() == sensor.name()) =>
+                {
+                    return absent(format!("sensor: {}", sensor.name()));
+                }
+                FaultSpec::ThrustLoss { .. } if self.engines.is_empty() => {
+                    return absent("engine: 0".into());
+                }
+                FaultSpec::EngineOut { engine, .. }
+                    if usize::from(engine) >= self.engines.len() =>
+                {
+                    return absent(format!("engine: {engine}"));
+                }
+                FaultSpec::RcsStuckOff { .. } if self.rcs.is_none() => {
+                    return absent("RCS".into());
+                }
+                FaultSpec::FinStuck { fin, .. }
+                    if self.fins.is_none() || usize::from(fin) >= FINS =>
+                {
+                    return absent(format!("grid fin: {fin}"));
+                }
+                _ => {}
             }
         }
         for f in &scenario.faults {
@@ -523,9 +578,16 @@ impl SimModels {
                     self.wrap_sensor(scenario, sensor.name(), SensorFaultMode::Noise(n), onset_s);
                 }
                 FaultSpec::ThrustLoss { onset_s, factor } => {
-                    let inner = std::mem::replace(&mut self.engine, Box::new(NoEngine));
-                    self.engine = Box::new(DegradedEngine::new(inner, onset_s, factor));
+                    let e = &mut self.engines[0];
+                    let inner = std::mem::replace(e, Box::new(NoEngine));
+                    *e = Box::new(DegradedEngine::new(inner, onset_s, factor));
                 }
+                FaultSpec::EngineOut { engine, onset_s } => {
+                    let e = &mut self.engines[usize::from(engine)];
+                    let inner = std::mem::replace(e, Box::new(NoEngine));
+                    *e = Box::new(FailedEngine::new(inner, onset_s));
+                }
+                FaultSpec::RcsStuckOff { .. } | FaultSpec::FinStuck { .. } => {}
             }
         }
         Ok(())
@@ -570,14 +632,19 @@ struct Air {
 
 /// Loads evaluated at the start of a tick.
 struct TickForces {
-    /// Non-gravitational forces (thrust + aero + feet) in body axes.
+    /// Non-gravitational forces (thrust + RCS + aero + feet) in body axes.
     nongrav_b: Vector3<f64>,
     /// Foot loads of the gear snapshot used for the tick.
     feet: FeetLoads,
+    /// Force and torque of the engines and the RCS, constant within the tick.
     thrust_f_b: Vector3<f64>,
     thrust_t_b: Vector3<f64>,
+    /// Propellant flow of the lit engines, kg/s.
     mdot: f64,
+    /// Total engine thrust, N.
     thrust: f64,
+    /// Bit i: engine i producing thrust.
+    lit_mask: u32,
     mach: f64,
     /// The tick's flow rate exhausts the propellant.
     exhausts: bool,
@@ -612,14 +679,39 @@ struct SensorRun {
     queue: VecDeque<(u64, SensorFrame)>,
 }
 
+/// Grid-fin state: deploy fraction and deflections (rad).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FinPose {
+    deploy: f64,
+    angles: [f64; FINS],
+}
+
+/// Actuator state in effect for a tick (after the step (3) update).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Actuation {
+    /// Actual throttle of each engine (0 = off); only the first
+    /// `engines.len()` entries are used.
+    levels: [f64; MAX_ENGINES],
+    /// Gimbal of engine 0 `[pitch, yaw]`, rad.
+    gimbal: [f64; 2],
+    /// RCS valves open this tick (command, fault and gas applied).
+    rcs_mask: u8,
+    /// Fraction of the tick the RCS fires: 1, below 1 only on the tick that
+    /// exhausts the gas.
+    rcs_scale: f64,
+    fin: FinPose,
+}
+
 /// Everything a row records beyond the true state.
 #[derive(Clone, Copy)]
 struct LogCtx {
     cmd: CommandFrame,
     status: FswStatus,
     invalid: u32,
-    throttle_act: f64,
-    gimbal_act: [f64; 2],
+    /// Actuators after the last update.
+    act: Actuation,
+    /// Cumulative RCS gas used, kg.
+    rcs_gas_used: f64,
     /// Last measurement delivered by each sensor.
     sensors: SensorFrame,
     estimate: Option<NavEstimate>,
@@ -671,6 +763,10 @@ pub struct Simulation {
     contact_substeps: u32,
     /// Fault hook: the gear never locks.
     gear_lock_fails: bool,
+    /// Engine mount points, one per entry of `models.engines`.
+    mounts: Vec<EngineMount>,
+    /// RCS and grid-fin faults of the scenario.
+    act_faults: ActuatorFaults,
 }
 
 impl Simulation {
@@ -687,10 +783,12 @@ impl Simulation {
     }
 
     /// Creates the simulation with caller-chosen models. The vehicle
-    /// provides geometry, dry inertia and actuators (gimbal, throttle).
+    /// provides geometry, dry inertia, engine mounts and actuators (gimbal,
+    /// throttle).
     ///
     /// Errors as [`Simulation::new`], plus `InvalidModel` for invalid
-    /// latencies or repeated `seed_id` across sensors.
+    /// latencies, repeated `seed_id` across sensors, an engine count that
+    /// differs from the vehicle's mounts, or an unusable RCS.
     pub fn with_models(
         vehicle: VehicleConfig,
         scenario: Scenario,
@@ -702,6 +800,32 @@ impl Simulation {
             return Err(SimError::InvalidVehicle(ConfigError::Invalid(
                 "mass.dry_inertia: every component must be > 0".into(),
             )));
+        }
+        let mounts = vehicle.engine_mounts();
+        if models.engines.len() != mounts.len() || mounts.len() > MAX_ENGINES {
+            return Err(SimError::InvalidModel(format!(
+                "engines: {} models for {} mounts (at most {MAX_ENGINES})",
+                models.engines.len(),
+                mounts.len()
+            )));
+        }
+        if let Some(r) = &models.rcs {
+            let ok = r.thrusters.len() <= MAX_RCS_THRUSTERS
+                && r.isp_s.is_finite()
+                && r.isp_s > 0.0
+                && r.gas_mass_kg.is_finite()
+                && r.gas_mass_kg >= 0.0
+                && r.thrusters.iter().all(|t| {
+                    t.thrust_n.is_finite()
+                        && t.thrust_n >= 0.0
+                        && t.pos_b.iter().all(|x| x.is_finite())
+                        && t.dir_b.iter().all(|x| x.is_finite())
+                });
+            if !ok {
+                return Err(SimError::InvalidModel(format!(
+                    "rcs: at most {MAX_RCS_THRUSTERS} finite thrusters, isp > 0, gas >= 0"
+                )));
+            }
         }
         let r = &scenario.rates;
         let p = r.physics_hz;
@@ -750,6 +874,8 @@ impl Simulation {
             reach_m,
             contact_substeps,
             gear_lock_fails: false,
+            mounts,
+            act_faults: ActuatorFaults::from_specs(&scenario.faults),
             models,
             sched,
             slots,
@@ -827,7 +953,16 @@ impl Simulation {
         }
     }
 
-    fn aero_at(&self, s: &RigidBodyState, air: &Air, cg_x: f64, gear: &GearAero) -> AeroLoads {
+    /// Body, gear and grid-fin aerodynamic loads. The fins are skipped (not
+    /// summed) when stowed (`fin.deploy == 0`) or absent.
+    fn aero_at(
+        &self,
+        s: &RigidBodyState,
+        air: &Air,
+        cg_x: f64,
+        gear: &GearAero,
+        fin: &FinPose,
+    ) -> AeroLoads {
         let v_rel_b = s.att_ib.inverse_transform_vector(&air.v_rel_i);
         if air.density <= 0.0 {
             return AeroLoads {
@@ -846,9 +981,22 @@ impl Simulation {
             self.vehicle.geometry.ref_area,
             cg_x,
         );
+        if fin.deploy > 0.0
+            && let Some(g) = &self.models.fins
+        {
+            let flow = FinFlow {
+                v_rel_b,
+                density: air.density,
+                mach: a.mach,
+            };
+            let (f, t) = g.loads(fin.deploy, fin.angles, &flow, cg_x);
+            a.force_b += f;
+            a.torque_b += t;
+        }
         let k = self.scenario.dispersions.aero_scale;
         if k != 1.0 {
-            // Body and gear aero together: the gear increment is in `a`.
+            // Body, gear and fin aero together: the gear increment and the
+            // fin loads are in `a`.
             a.force_b *= k;
             a.torque_b *= k;
         }
@@ -870,41 +1018,86 @@ impl Simulation {
         (q, aoa_deg, heat_proxy(air.density, v))
     }
 
-    /// Loads with the actual throttle `throttle` (0 = off) and the gear
-    /// `gear`.
-    #[allow(clippy::too_many_arguments)]
+    /// Thrust and flow of engine `i` at throttle `level`, with the thrust
+    /// dispersion.
+    fn engine_output(
+        &self,
+        i: usize,
+        level: f64,
+        t: f64,
+        p_amb: f64,
+        prop_mass: f64,
+    ) -> (f64, f64) {
+        let out = self.models.engines[i].output_at(t, level, p_amb, prop_mass);
+        let (mut thrust, mut mdot) = (out.thrust.max(0.0), out.mdot.max(0.0));
+        let ks = self.scenario.dispersions.thrust_scale;
+        if ks != 1.0 {
+            // Engine dispersion: thrust and flow rate together (same Isp).
+            thrust *= ks;
+            mdot *= ks;
+        }
+        (thrust, mdot)
+    }
+
+    /// Loads with the actuators `act` and the gear `gear`.
     fn forces(
         &self,
         s: &RigidBodyState,
-        throttle: f64,
-        gimbal: [f64; 2],
+        act: &Actuation,
         mp: &MassProps,
         dt: f64,
         t: f64,
         gear: &GearSnapshot,
     ) -> TickForces {
         let air = self.air(s, t);
-        let out = self
-            .models
-            .engine
-            .output_at(t, throttle, air.pressure, s.prop_mass);
-        let (mut thrust, mut mdot) = (out.thrust.max(0.0), out.mdot.max(0.0));
-        let ks = self.scenario.dispersions.thrust_scale;
-        if ks != 1.0 {
-            // Engine 0 dispersion: thrust and flow rate together (same Isp).
-            thrust *= ks;
-            mdot *= ks;
+        // Engine 0 always goes through the single-engine path; the other
+        // engines only when lit, so an M1 run sums nothing extra.
+        let n = self.models.engines.len();
+        let mut thrusts = [0.0; MAX_ENGINES];
+        let (thrust0, mut mdot) =
+            self.engine_output(0, act.levels[0], t, air.pressure, s.prop_mass);
+        thrusts[0] = thrust0;
+        for (i, (th, &level)) in thrusts[..n].iter_mut().zip(&act.levels).enumerate().skip(1) {
+            if level > 0.0 {
+                let (thrust_i, md) = self.engine_output(i, level, t, air.pressure, s.prop_mass);
+                *th = thrust_i;
+                mdot += md;
+            }
         }
         let prop = s.prop_mass.max(0.0);
         let exhausts = mdot > 0.0 && mdot * dt >= prop;
         if exhausts {
             // The propellant runs out within the tick: impulse and mass scaled.
             let k = prop / (mdot * dt);
-            thrust *= k;
+            for th in &mut thrusts[..n] {
+                *th *= k;
+            }
             mdot *= k;
         }
-        let (thrust_f_b, thrust_t_b) = thrust_loads(thrust, gimbal, mp.cg_x);
-        let a = self.aero_at(s, &air, mp.cg_x, &self.gear.aero(gear.pos));
+        let (mut thrust_f_b, mut thrust_t_b) = thrust_loads(thrusts[0], act.gimbal, mp.cg_x);
+        let mut thrust = thrusts[0];
+        let mut lit_mask = u32::from(thrusts[0] > 0.0);
+        for (i, (&th, mount)) in thrusts[..n].iter().zip(&self.mounts).enumerate().skip(1) {
+            if th > 0.0 {
+                let (f, tq) = fixed_engine_loads(th, mount, mp.cg_x);
+                thrust_f_b += f;
+                thrust_t_b += tq;
+                thrust += th;
+                lit_mask |= 1 << i;
+            }
+        }
+        if act.rcs_mask != 0
+            && let Some(r) = &self.models.rcs
+        {
+            let (mut f, mut tq) = r.loads(act.rcs_mask, mp.cg_x);
+            if act.rcs_scale != 1.0 {
+                f *= act.rcs_scale;
+                tq *= act.rcs_scale;
+            }
+            thrust_f_b += f;
+            thrust_t_b += tq;
+        }
+        let a = self.aero_at(s, &air, mp.cg_x, &self.gear.aero(gear.pos), &act.fin);
         let feet = feet_loads(s, mp.cg_x, &self.gear, gear);
         let (q_pa, aoa_deg, heat_w_m2) = Self::flight_loads(s, &air);
         TickForces {
@@ -914,6 +1107,7 @@ impl Simulation {
             thrust_t_b,
             mdot,
             thrust,
+            lit_mask,
             mach: a.mach,
             exhausts,
             q_pa,
@@ -965,12 +1159,13 @@ impl Simulation {
         feet.min(probe_check(s, cg_x, &self.probes).min_altitude_m)
     }
 
+    /// Truth of state `s` with the gear and fin actuators of `ctx` in effect.
     fn truth(
         &self,
         t: f64,
         s: &RigidBodyState,
         specific_force_b: Vector3<f64>,
-        gear: GearState,
+        ctx: &LogCtx,
     ) -> Truth {
         Truth {
             t,
@@ -981,8 +1176,10 @@ impl Simulation {
             specific_force_b,
             altitude: s.pos_i.norm() - RE,
             nozzle_altitude: self.nozzle_altitude(s),
-            gear_pos: gear.pos,
-            gear_locked: gear.locked,
+            gear_pos: ctx.gear.pos,
+            gear_locked: ctx.gear.locked,
+            fin_deploy: ctx.act.fin.deploy,
+            fin_deflection: ctx.act.fin.angles,
         }
     }
 
@@ -1050,9 +1247,10 @@ impl Simulation {
             altitude: s.pos_i.norm() - RE,
             mach: fz.mach,
             thrust: fz.thrust,
-            throttle_act: ctx.throttle_act,
-            gimbal_pitch_act: ctx.gimbal_act[0],
-            gimbal_yaw_act: ctx.gimbal_act[1],
+            // Engine 0, the centre engine of every engine set.
+            throttle_act: ctx.act.levels[0],
+            gimbal_pitch_act: ctx.act.gimbal[0],
+            gimbal_yaw_act: ctx.act.gimbal[1],
             base_altitude: self.foot_plane_altitude(s),
             gear_cmd: ctx.cmd.gear.code(),
             gear_pos: ctx.gear.pos,
@@ -1077,14 +1275,24 @@ impl Simulation {
                 .copied()
                 .fold(f64::INFINITY, f64::min),
             mission_profile: self.mission_profile().code(),
-            // Single centre engine (bit 0); RCS and grid-fin columns keep
-            // their stowed defaults.
             engine_mask_cmd: if ctx.cmd.engine_on {
                 u32::from(ctx.cmd.engine_mask)
             } else {
                 0
             },
-            engine_lit_mask: u32::from(fz.thrust > 0.0),
+            engine_lit_mask: fz.lit_mask,
+            rcs_cmd: u32::from(ctx.cmd.rcs_mask),
+            rcs_gas_used_kg: ctx.rcs_gas_used,
+            fins_deploy_cmd: ctx.cmd.fins_deploy,
+            fins_deploy_pos: ctx.act.fin.deploy,
+            fin_cmd_1: ctx.cmd.fin_deflection_rad[0],
+            fin_cmd_2: ctx.cmd.fin_deflection_rad[1],
+            fin_cmd_3: ctx.cmd.fin_deflection_rad[2],
+            fin_cmd_4: ctx.cmd.fin_deflection_rad[3],
+            fin_act_1: ctx.act.fin.angles[0],
+            fin_act_2: ctx.act.fin.angles[1],
+            fin_act_3: ctx.act.fin.angles[2],
+            fin_act_4: ctx.act.fin.angles[3],
             q_dyn: fz.q_pa,
             aoa_deg: fz.aoa_deg,
             heat_proxy: fz.heat_w_m2,
@@ -1161,16 +1369,23 @@ impl Simulation {
             })
             .collect();
         let mut gimbal = self.vehicle.gimbal();
-        let mut throttle = self.vehicle.throttle();
+        // One throttle actuator per engine (copies of `[engine]`).
+        let mut throttles = vec![self.vehicle.throttle(); self.models.engines.len()];
         let mut gear_act = self.vehicle.gear_actuator(self.scenario.initial.gear_pos);
         gear_act.set_lock_failure(self.gear_lock_fails);
-        let max_gimbal = gimbal.max_angle;
-        // Single centre engine, no RCS, no grid fins (M1 vehicle).
+        // Grid fins: deploy latch (stowed at start), actuator and deploy time.
+        let mut fins: Option<(FinDeploy, FinActuator, f64)> = self
+            .models
+            .fins
+            .as_ref()
+            .map(|g| (FinDeploy::new(0.0), g.actuator(), g.deploy_s));
+        // Command limits from the vehicle. `FinActuator::new` keeps the
+        // angle limit finite-or-infinite and >= 0, so the clamp cannot panic.
         let limits = CommandLimits {
-            max_gimbal,
-            n_engines: 1,
-            n_rcs: 0,
-            max_fin_rad: 0.0,
+            max_gimbal: gimbal.max_angle,
+            n_engines: self.models.engines.len(),
+            n_rcs: self.models.rcs.as_ref().map_or(0, |r| r.thrusters.len()),
+            max_fin_rad: fins.as_ref().map_or(0.0, |(_, a, _)| a.max_angle),
         };
         let gear_cfg = &self.vehicle.landing_gear;
         let (leg_max_load, impact_speed) = (
@@ -1184,8 +1399,17 @@ impl Simulation {
             cmd: CommandFrame::SAFE,
             status: fsw.status(),
             invalid: 0,
-            throttle_act: throttle.level(),
-            gimbal_act: gimbal.angle(),
+            act: Actuation {
+                levels: [throttles[0].level(); MAX_ENGINES],
+                gimbal: gimbal.angle(),
+                rcs_mask: 0,
+                rcs_scale: 1.0,
+                fin: FinPose {
+                    deploy: fins.as_ref().map_or(0.0, |(d, _, _)| d.pos()),
+                    angles: fins.as_ref().map_or([0.0; FINS], |(_, a, _)| a.angles()),
+                },
+            },
+            rcs_gas_used: 0.0,
             sensors: SensorFrame::default(),
             estimate: fsw.estimate(),
             debug: fsw.debug(),
@@ -1218,7 +1442,7 @@ impl Simulation {
             let loose =
                 !snap.locked && probe_check(&st, mp.cg_x, &self.foot_points(snap.pos)).in_contact;
             if probes.in_contact || loose {
-                let fz = self.forces(&st, 0.0, gimbal.angle(), &mp, dt, 0.0, &snap);
+                let fz = self.forces(&st, &ctx.act, &mp, dt, 0.0, &snap);
                 cr.peak_leg_load_n = max_load(&fz.feet);
                 return self.finish(
                     0.0,
@@ -1239,15 +1463,7 @@ impl Simulation {
             let mp = self.models.mass.properties(st.prop_mass);
 
             if tick >= sc.end_tick {
-                let fz = self.forces(
-                    &st,
-                    ctx.throttle_act,
-                    ctx.gimbal_act,
-                    &mp,
-                    dt,
-                    t,
-                    &ctx.snapshot(),
-                );
+                let fz = self.forces(&st, &ctx.act, &mp, dt, t, &ctx.snapshot());
                 return self.finish(
                     t,
                     &st,
@@ -1263,16 +1479,8 @@ impl Simulation {
 
             // (1) Sensors: truth with the actuator and foot loads in effect;
             // measurement queued, delivered to the FSW after the latency.
-            let fz = self.forces(
-                &st,
-                ctx.throttle_act,
-                ctx.gimbal_act,
-                &mp,
-                dt,
-                t,
-                &ctx.snapshot(),
-            );
-            let truth = self.truth(t, &st, fz.nongrav_b / mp.mass, ctx.gear);
+            let fz = self.forces(&st, &ctx.act, &mp, dt, t, &ctx.snapshot());
+            let truth = self.truth(t, &st, fz.nongrav_b / mp.mass, &ctx);
             peaks.update(&fz, truth.specific_force_b.norm());
             for (m, run) in self.models.sensors.iter_mut().zip(&mut sensors) {
                 if tick.is_multiple_of(run.slot.every) {
@@ -1305,13 +1513,26 @@ impl Simulation {
                 }
             }
 
-            // (3) Actuators (gimbal, throttle, gear) and step loads.
+            // (3) Actuators (gimbal, throttles, gear, RCS valves, grid fins)
+            // and step loads.
             let cmd = ctx.cmd;
-            ctx.gimbal_act = gimbal.update([cmd.gimbal_pitch_rad, cmd.gimbal_yaw_rad], dt);
-            ctx.throttle_act = throttle.update(cmd.engine_on, cmd.throttle, dt);
+            ctx.act.gimbal = gimbal.update([cmd.gimbal_pitch_rad, cmd.gimbal_yaw_rad], dt);
+            for (i, th) in throttles.iter_mut().enumerate() {
+                let on = cmd.engine_on && cmd.engine_mask & (1 << i) != 0;
+                ctx.act.levels[i] = th.update(on, cmd.throttle, dt);
+            }
             ctx.gear = gear_act.update(cmd.gear, dt);
+            (ctx.act.rcs_mask, ctx.act.rcs_scale) =
+                self.rcs_valves(t, cmd.rcs_mask, &mut ctx.rcs_gas_used, dt);
+            if let Some((deploy, act, deploy_s)) = &mut fins {
+                let next = act.update(cmd.fin_deflection_rad, dt);
+                ctx.act.fin = FinPose {
+                    deploy: deploy.update(cmd.fins_deploy, *deploy_s, dt),
+                    angles: self.act_faults.stick_fins(t, ctx.act.fin.angles, next),
+                };
+            }
             let snap = ctx.snapshot();
-            let fz = self.forces(&st, ctx.throttle_act, ctx.gimbal_act, &mp, dt, t, &snap);
+            let fz = self.forces(&st, &ctx.act, &mp, dt, t, &snap);
 
             // (4) Telemetry.
             if tick.is_multiple_of(sc.telemetry) {
@@ -1319,9 +1540,10 @@ impl Simulation {
             }
 
             // (5) RK4 step, sub-stepped while a locked foot is near the ground.
+            let fin = ctx.act.fin;
             let f = |s: &RigidBodyState| {
                 let air = self.air(s, t);
-                let a = self.aero_at(s, &air, mp.cg_x, &self.gear.aero(snap.pos));
+                let a = self.aero_at(s, &air, mp.cg_x, &self.gear.aero(snap.pos), &fin);
                 let mut force_b = fz.thrust_f_b + a.force_b;
                 let mut torque_b = fz.thrust_t_b + a.torque_b;
                 if snap.locked {
@@ -1420,15 +1642,7 @@ impl Simulation {
                 engine_off: fz.thrust.is_nan() || fz.thrust <= 0.0,
             };
             if let Some(reason) = monitor.update(&obs) {
-                let fz_n = self.forces(
-                    &next,
-                    ctx.throttle_act,
-                    ctx.gimbal_act,
-                    &mp_n,
-                    dt,
-                    t_next,
-                    &ctx.snapshot(),
-                );
+                let fz_n = self.forces(&next, &ctx.act, &mp_n, dt, t_next, &ctx.snapshot());
                 return self.finish(
                     t_next,
                     &next,
@@ -1444,6 +1658,30 @@ impl Simulation {
 
             st = next;
             tick += 1;
+        }
+    }
+
+    /// RCS valves open in the tick starting at `t` for the command `cmd_mask`
+    /// and the fraction of the tick they fire, with the RCS fault and the gas
+    /// left applied. Adds the tick's gas to `used`; the tick that would use
+    /// more than is left fires for the fraction that empties the tank.
+    fn rcs_valves(&self, t: f64, cmd_mask: u8, used: &mut f64, dt: f64) -> (u8, f64) {
+        let Some(r) = &self.models.rcs else {
+            return (0, 1.0);
+        };
+        let mask = self.act_faults.rcs_mask(t, cmd_mask);
+        let left = r.gas_mass_kg - *used;
+        let need = r.gas_flow_kg_s(mask) * dt;
+        if mask == 0 || !(left > 0.0 && need > 0.0) {
+            // Closed, out of gas, or no thruster behind the bits.
+            return (0, 1.0);
+        }
+        if need >= left {
+            *used = r.gas_mass_kg;
+            (mask, left / need)
+        } else {
+            *used += need;
+            (mask, 1.0)
         }
     }
 

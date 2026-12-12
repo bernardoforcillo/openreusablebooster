@@ -10,7 +10,8 @@ use super::mass::MassModel;
 use super::rcs::{RcsModel, RcsThruster};
 use super::throttle::ThrottleActuator;
 use crate::sensors::{
-    GearSensor, Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, RadarConfig, SensorModel,
+    FinPositionSensor, GearSensor, Gnss, GnssConfig, Imu, ImuConfig, RadarAltimeter, RadarConfig,
+    SensorModel,
 };
 use nalgebra::{Matrix3, Vector3};
 use serde::Deserialize;
@@ -223,15 +224,20 @@ impl VehicleConfig {
     }
 
     /// Default onboard sensors (IMU, GNSS, radar, gear) from the
-    /// `[sensors]` section. The IMU bias is drawn at every `reset`.
+    /// `[sensors]` section, plus the grid-fin position sensor when the
+    /// vehicle has `[grid_fins]`. The IMU bias is drawn at every `reset`.
     pub fn sensor_models(&self) -> Vec<Box<dyn SensorModel>> {
         let s = &self.sensors;
-        vec![
+        let mut v: Vec<Box<dyn SensorModel>> = vec![
             Box::new(Imu::from_config(s.imu.clone())),
             Box::new(Gnss::from_config(s.gnss.clone())),
             Box::new(RadarAltimeter::from_config(s.radar.clone())),
             Box::new(GearSensor),
-        ]
+        ];
+        if self.grid_fins.is_some() {
+            v.push(Box::new(FinPositionSensor));
+        }
+        v
     }
 
     /// Engine mount points: `[centre]` without `[cluster]`, else the centre
@@ -470,11 +476,12 @@ mod tests {
         assert_eq!((t.tau, t.ignition_delay, t.start_level), (0.1, 0.2, 0.40));
         let s = c.sensor_models();
         let names: Vec<_> = s.iter().map(|m| m.name()).collect();
-        assert_eq!(names, ["imu", "gnss", "radar", "gear"]);
+        assert_eq!(names, ["imu", "gnss", "radar", "gear", "fins"]);
         let rates: Vec<_> = s.iter().map(|m| m.rate_hz()).collect();
-        assert_eq!(rates, [100.0, 10.0, 20.0, 100.0]);
+        assert_eq!(rates, [100.0, 10.0, 20.0, 100.0, 100.0]);
         let lat: Vec<_> = s.iter().map(|m| m.latency_s()).collect();
-        assert_eq!(lat, [0.002, 0.05, 0.01, 0.0]);
+        assert_eq!(lat, [0.002, 0.05, 0.01, 0.0, 0.01]);
+        assert_eq!(s[4].seed_id(), 0x46494E);
         let g = &c.landing_gear;
         assert_eq!(g.azimuths_deg, [45.0, 135.0, 225.0, 315.0]);
         assert_eq!(
@@ -591,6 +598,13 @@ mod tests {
         assert_eq!(c.engine_mounts().len(), 1);
         assert!(c.engine_mounts()[0].gimballed);
         assert!(c.rcs_model().is_none() && c.grid_fins().is_none());
+        // Without grid fins there is no fin sensor.
+        let names: Vec<String> = c
+            .sensor_models()
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect();
+        assert_eq!(names, ["imu", "gnss", "radar", "gear"]);
     }
 
     #[test]

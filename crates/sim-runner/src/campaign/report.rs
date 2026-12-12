@@ -140,6 +140,9 @@ fn fault_kind(f: &Option<FaultSpec>) -> &'static str {
             SensorId::Radar => "radar_noise",
         },
         Some(FaultSpec::ThrustLoss { .. }) => "thrust_loss",
+        Some(FaultSpec::EngineOut { .. }) => "engine_out",
+        Some(FaultSpec::RcsStuckOff { .. }) => "rcs_stuck_off",
+        Some(FaultSpec::FinStuck { .. }) => "fin_stuck",
     }
 }
 
