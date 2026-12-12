@@ -79,6 +79,32 @@ pub fn gear_drag_accel(
     pos * p.gear_drag_area_m2 * 0.5 * atmo.density * v * v / mass
 }
 
+/// Number of grid fins of the FSW fin model.
+pub const GRID_FIN_COUNT: f64 = 4.0;
+
+/// Total axial drag area of the grid fins at the deploy fraction `deploy`
+/// (0 stowed, 1 deployed; clamped to [0, 1], non-finite counts as stowed):
+/// `deploy·4·drag_area_m2`, m^2. 0 without fins.
+pub fn fin_drag_area(p: &VehicleParams, deploy: f64) -> f64 {
+    let Some(f) = &p.fins else {
+        return 0.0;
+    };
+    let d = if deploy.is_finite() {
+        deploy.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    d * GRID_FIN_COUNT * f.drag_area_m2
+}
+
+/// Drag deceleration (magnitude, m/s^2) of the grid fins at the deploy
+/// fraction `deploy`: `fin_drag_area(deploy)·½ρv²/m`. Not scaled by `k_cal`:
+/// the RTLS callers apply one `k_cal` to the total drag model themselves.
+pub fn fin_drag_accel(p: &VehicleParams, atmo: &Atmo, speed: f64, mass: f64, deploy: f64) -> f64 {
+    let v = libm::fabs(speed);
+    fin_drag_area(p, deploy) * 0.5 * atmo.density * v * v / mass
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +168,24 @@ mod tests {
         assert_eq!(gear_drag_accel(&p, &a, v, 25000.0, 0.0), 0.0);
         assert_eq!(gear_drag_accel(&p, &a, v, 25000.0, f64::NAN), 0.0);
         assert_eq!(gear_drag_accel(&p, &a, v, 25000.0, 2.0), full);
+    }
+
+    #[test]
+    fn fin_drag_adds_like_gear() {
+        let p = booster();
+        let a = atmosphere(0.0);
+        // Air speed that gives q = 1e4 Pa.
+        let v = libm::sqrt(2.0e4 / a.density);
+        let full = fin_drag_accel(&p, &a, v, 3.0e4, 1.0);
+        assert!((full - 4.0 * 1.58 * 1.0e4 / 3.0e4).abs() < 1e-9, "{full}");
+        assert!((full - 2.1067).abs() < 1e-4, "{full}");
+        assert!((fin_drag_area(&p, 1.0) - 6.32).abs() < 1e-12);
+        assert!((fin_drag_accel(&p, &a, -v, 3.0e4, 0.5) - 0.5 * full).abs() < 1e-12);
+        assert_eq!(fin_drag_accel(&p, &a, v, 3.0e4, 0.0), 0.0);
+        assert_eq!(fin_drag_accel(&p, &a, v, 3.0e4, f64::NAN), 0.0);
+        assert_eq!(fin_drag_accel(&p, &a, v, 3.0e4, 2.0), full);
+        let mut bare = p;
+        bare.fins = None;
+        assert_eq!(fin_drag_accel(&bare, &a, v, 3.0e4, 1.0), 0.0);
     }
 }
