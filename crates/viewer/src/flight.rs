@@ -4,6 +4,7 @@
 //! other than its own: only the core columns are needed (present since v1);
 //! everything else is optional and unknown columns are ignored.
 
+use crate::fins::FINS;
 use crate::gear::{FOOT_BELOW_NOZZLE_M, LEGS};
 use crate::mesh::{BOOSTER_CG_X_M, BOOSTER_LENGTH_M};
 use arrow::array::{Array, Float64Array};
@@ -47,7 +48,7 @@ pub const CORE_COLUMNS: [&str; 21] = [
     "thrust",
 ];
 /// Columns the viewer uses when present.
-pub const OPTIONAL_COLUMNS: [&str; 25] = [
+pub const OPTIONAL_COLUMNS: [&str; 34] = [
     "throttle_act",
     "gimbal_pitch_act",
     "gimbal_yaw_act",
@@ -73,6 +74,16 @@ pub const OPTIONAL_COLUMNS: [&str; 25] = [
     "leg_failed_3",
     "leg_failed_4",
     "end_reason",
+    // v6
+    "rcs_cmd",
+    "fins_deploy_pos",
+    "fin_act_1",
+    "fin_act_2",
+    "fin_act_3",
+    "fin_act_4",
+    "q_dyn",
+    "aoa_deg",
+    "heat_proxy",
 ];
 
 /// Below this `cos(tilt)` the CG-to-base distance is not derived from the
@@ -207,6 +218,19 @@ pub struct Flight {
     pub leg_failed: Option<Vec<[bool; LEGS]>>,
     /// Code of the last row when the column exists and is non-zero.
     pub end_reason: Option<u32>,
+    /// RCS valve mask per row, bit j = thruster j (v6).
+    pub rcs_cmd: Option<Vec<u32>>,
+    /// Grid-fin deploy position per row in [0, 1] (v6).
+    pub fins_deploy: Option<Vec<f64>>,
+    /// Grid-fin deflections (actuator state), rad (v6; zeros when only
+    /// `fins_deploy_pos` is present).
+    pub fin_act: Option<Vec<[f64; FINS]>>,
+    /// Dynamic pressure, Pa (v6).
+    pub q_dyn: Option<Vec<f64>>,
+    /// Total angle of attack, deg (v6).
+    pub aoa_deg: Option<Vec<f64>>,
+    /// Stagnation heating proxy, W/m^2 (v6).
+    pub heat_proxy: Option<Vec<f64>>,
 }
 
 /// CG-to-base distance per row from the v4 column `base_altitude`:
@@ -356,6 +380,17 @@ impl Flight {
             .and_then(|v| v.last().copied())
             .filter(|x| x.is_finite() && *x >= 1.0)
             .map(|x| x as u32);
+        let fins_deploy = opt("fins_deploy_pos").map(<[f64]>::to_vec);
+        let fin_act = fins_deploy.as_ref().map(|_| {
+            let cols: Option<Vec<&[f64]>> =
+                (1..=FINS).map(|k| opt(&format!("fin_act_{k}"))).collect();
+            match cols {
+                Some(cols) => (0..n)
+                    .map(|i| std::array::from_fn(|k| cols[k][i]))
+                    .collect(),
+                None => vec![[0.0; FINS]; n],
+            }
+        });
         let base_below_nozzle = if schema_version.is_some_and(|v| v >= 5) {
             FOOT_BELOW_NOZZLE_M
         } else {
@@ -388,6 +423,12 @@ impl Flight {
             leg_stroke: per_leg("leg_stroke_m_"),
             leg_failed,
             end_reason,
+            rcs_cmd: opt("rcs_cmd").map(to_u32),
+            fins_deploy,
+            fin_act,
+            q_dyn: opt("q_dyn").map(<[f64]>::to_vec),
+            aoa_deg: opt("aoa_deg").map(<[f64]>::to_vec),
+            heat_proxy: opt("heat_proxy").map(<[f64]>::to_vec),
             att,
             t,
         })
@@ -570,6 +611,52 @@ mod tests {
         assert!(f.leg_failed.is_none());
         assert!(f.end_reason.is_none());
         assert!(f.warnings.is_empty());
+    }
+
+    #[test]
+    fn v6_file_loads_and_v5_file_still_loads() {
+        let mut s = upright_flight("6", 3);
+        s.set("rcs_cmd", Col::U32(vec![0, 0b11, 0x80]))
+            .set("fins_deploy_cmd", Col::Bool(vec![false, true, true]))
+            .set("fins_deploy_pos", Col::F64(vec![0.0, 0.5, 1.0]))
+            .set("q_dyn", Col::F64(vec![1.0e3, 2.0e4, 3.0e4]))
+            .set("aoa_deg", Col::F64(vec![180.0, 175.0, 170.0]))
+            .set("heat_proxy", Col::F64(vec![0.0, 5.0e4, 1.0e5]))
+            .set("mission_profile", Col::U32(vec![1; 3]))
+            .set("dbg_committed", Col::Bool(vec![false; 3]));
+        for k in 1..=FINS {
+            s.set(
+                &format!("fin_act_{k}"),
+                Col::F64(vec![0.0, 0.01 * k as f64, -0.1]),
+            );
+        }
+        let f = roundtrip(&s).unwrap();
+        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        assert_eq!(f.schema_version, Some(6));
+        assert_eq!(f.rcs_cmd.as_deref(), Some(&[0, 3, 0x80][..]));
+        assert_eq!(f.fins_deploy.as_deref(), Some(&[0.0, 0.5, 1.0][..]));
+        let act = f.fin_act.unwrap();
+        assert_eq!(act[1], std::array::from_fn(|k| 0.01 * (k + 1) as f64));
+        assert_eq!(act[2], [-0.1; FINS]);
+        assert_eq!(f.q_dyn.unwrap()[1], 2.0e4);
+        assert_eq!(f.aoa_deg.unwrap()[2], 170.0);
+        assert_eq!(f.heat_proxy.unwrap()[2], 1.0e5);
+        // v6 base_altitude is the foot plane, as in v5.
+        assert!(f.cg_to_base.iter().all(|d| (d - 14.0).abs() < 1e-9));
+
+        // A deploy column without the deflections: fins drawn undeflected.
+        s.remove("fin_act_3");
+        let f = roundtrip(&s).unwrap();
+        assert_eq!(f.fin_act.unwrap()[1], [0.0; FINS]);
+
+        // v5: none of the v6 columns, every one defaults to absent.
+        let f = roundtrip(&upright_flight("5", 3)).unwrap();
+        assert!(f.warnings.is_empty());
+        assert!(f.rcs_cmd.is_none() && f.fins_deploy.is_none() && f.fin_act.is_none());
+        assert!(f.q_dyn.is_none() && f.aoa_deg.is_none() && f.heat_proxy.is_none());
+        let s = f.sample(0.1);
+        assert_eq!(s.fins_deploy, None);
+        assert_eq!(s.rcs_cmd, 0);
     }
 
     #[test]

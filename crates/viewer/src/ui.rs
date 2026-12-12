@@ -5,6 +5,7 @@ use crate::charts::ChartSeries;
 use crate::flight::Flight;
 use crate::palette::{EST_TRAJ, THRUST, TRUE_TRAJ, VELOCITY};
 use crate::sample::Sample;
+use crate::scene::phase_color;
 use crate::state::ViewerState;
 use crate::timeline::SPEEDS;
 use egui::Color32;
@@ -43,12 +44,6 @@ pub const CHARTS_MIN_SCREEN_WIDTH: f32 = 2.0 * CHARTS_WIDTH;
 const CHART_HEIGHT_MIN: f32 = 20.0;
 const CHART_HEIGHT_MAX: f32 = 110.0;
 
-/// Mode colours: abort red, landing burn orange, touchdown green, the rest
-/// grey.
-const MODE_ABORT: Color32 = Color32::from_rgb(255, 90, 90);
-const MODE_LANDING_BURN: Color32 = Color32::from_rgb(255, 165, 60);
-const MODE_TOUCHDOWN: Color32 = Color32::from_rgb(110, 220, 110);
-const MODE_OTHER: Color32 = Color32::from_gray(170);
 /// Latched faults.
 const FAULT: Color32 = Color32::from_rgb(255, 90, 90);
 
@@ -59,6 +54,9 @@ const THROTTLE_CMD_LINE: Color32 = Color32::from_gray(220);
 const THROTTLE_ACT_LINE: Color32 = Color32::from_rgb(255, 165, 60);
 const EST_ERROR_LINE: Color32 = Color32::from_rgb(240, 90, 240);
 const SIGMA_LINE: Color32 = Color32::from_gray(150);
+const Q_DYN_LINE: Color32 = Color32::from_rgb(130, 200, 255);
+const AOA_LINE: Color32 = Color32::from_rgb(200, 160, 255);
+const HEAT_LINE: Color32 = Color32::from_rgb(255, 120, 80);
 /// Current-time cursor in every chart.
 const CURSOR_LINE: Color32 = Color32::from_rgb(255, 255, 255);
 
@@ -96,13 +94,11 @@ pub fn end_reason_name(code: u32) -> &'static str {
     }
 }
 
+/// Colour of the mode name: the trail colour of that phase
+/// (`scene::phase_color`), so the status bar reads as the trail's legend.
 fn mode_color(code: u32) -> Color32 {
-    match code {
-        2 => MODE_LANDING_BURN,
-        3 => MODE_TOUCHDOWN,
-        4 => MODE_ABORT,
-        _ => MODE_OTHER,
-    }
+    let [r, g, b] = phase_color(code);
+    egui::Rgba::from_rgb(r, g, b).into()
 }
 
 /// Names of the bits set in `fault_code`, in bit order, from
@@ -209,7 +205,15 @@ fn status_bar(ui: &mut egui::Ui, sample: &Sample) {
 /// the three gaps between charts, split in four and limited to
 /// `[20, 110]` points.
 pub fn chart_height(available: f32, titles: f32, item_spacing: f32) -> f32 {
-    let h = (available - titles - 3.0 * item_spacing) / 4.0;
+    chart_height_n(available, titles, item_spacing, 4)
+}
+
+/// Height of each of `n` charts (at least 1): what is left after the titles
+/// and the `n - 1` gaps between charts, split in `n` and limited to
+/// `[20, 110]` points.
+pub fn chart_height_n(available: f32, titles: f32, item_spacing: f32, n: usize) -> f32 {
+    let n = n.max(1) as f32;
+    let h = (available - titles - (n - 1.0) * item_spacing) / n;
     if h.is_nan() {
         CHART_HEIGHT_MIN
     } else {
@@ -347,7 +351,13 @@ fn title(ui: &egui::Ui, parts: &[(&str, Color32)]) -> LayoutJob {
 fn charts_panel(ui: &mut egui::Ui, charts: &ChartSeries, t_range: (f64, f64), t: f64) {
     let spacing = ui.spacing().item_spacing.y;
     let title_h = ui.text_style_height(&egui::TextStyle::Body);
-    let height = chart_height(ui.available_height(), 4.0 * (title_h + spacing), spacing);
+    let n = charts.chart_count();
+    let height = chart_height_n(
+        ui.available_height(),
+        n as f32 * (title_h + spacing),
+        spacing,
+        n,
+    );
     let text = ui.visuals().text_color();
     let chart = |id: &str, height: f32| {
         Plot::new(id)
@@ -421,6 +431,35 @@ fn charts_panel(ui: &mut egui::Ui, charts: &ChartSeries, t_range: (f64, f64), t:
                 text,
             );
         }
+
+        // v6 return-arc charts, when the columns are present.
+        for (id, label, points, color) in [
+            (
+                "chart_q_dyn",
+                "dynamic pressure [kPa]",
+                &charts.q_dyn_kpa,
+                Q_DYN_LINE,
+            ),
+            (
+                "chart_aoa",
+                "angle of attack [deg]",
+                &charts.aoa_deg,
+                AOA_LINE,
+            ),
+            (
+                "chart_heat",
+                "heating proxy [kW/m²]",
+                &charts.heat_kw_m2,
+                HEAT_LINE,
+            ),
+        ] {
+            let Some(points) = points else { continue };
+            ui.label(title(ui, &[(label, color)]));
+            chart(id, height).include_y(0.0).show(ui, |p| {
+                p.line(line(label, points, color));
+                p.vline(cursor());
+            });
+        }
     });
 }
 
@@ -457,6 +496,8 @@ fn timeline_bar(ui: &mut egui::Ui, state: &mut ViewerState) {
         ui.separator();
         ui.radio_value(&mut state.camera.mode, CameraMode::Follow, "follow");
         ui.radio_value(&mut state.camera.mode, CameraMode::Orbit, "orbit");
+        ui.checkbox(&mut state.camera.follow_auto, "chase")
+            .on_hover_text("follow camera behind the velocity (the mouse turns it off)");
     });
 }
 
@@ -575,6 +616,20 @@ mod tests {
         assert_eq!(chart_height(2000.0, 80.0, 4.0), 110.0);
         assert_eq!(chart_height(50.0, 80.0, 4.0), 20.0);
         assert_eq!(chart_height(f32::NAN, 80.0, 4.0), 20.0);
+        // Seven charts (the v6 aero series present).
+        let h = chart_height_n(700.0, 140.0, 4.0, 7);
+        assert!((7.0 * h + 140.0 + 24.0 - 700.0).abs() < 1e-3, "{h}");
+        assert_eq!(chart_height_n(400.0, 80.0, 4.0, 0), 110.0);
+    }
+
+    #[test]
+    fn mode_colour_is_the_trail_colour() {
+        for code in [0, 2, 4, 7, 10, 42] {
+            let [r, g, b] = phase_color(code);
+            let want: Color32 = egui::Rgba::from_rgb(r, g, b).into();
+            assert_eq!(mode_color(code), want);
+        }
+        assert_ne!(mode_color(7), mode_color(8));
     }
 
     #[test]
