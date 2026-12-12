@@ -1,5 +1,6 @@
 //! Injectable faults: decorators behind the `SensorModel` and `Engine` traits,
-//! activated by the scenario.
+//! activated by the scenario. The RCS and grid-fin faults
+//! ([`ActuatorFaults`]) are applied by the simulation loop.
 //!
 //! Basic rule: the nominal stream never changes. The wrapped sensor
 //! is always sampled with its own generator, even after the onset, and the
@@ -7,7 +8,7 @@
 //! seed, with and without a fault, are bit-for-bit identical up to the onset.
 
 use crate::sensors::{SensorModel, Truth, gauss};
-use crate::vehicle::{Engine, EngineOutput, SensorsConfig};
+use crate::vehicle::{Engine, EngineOutput, FINS, SensorsConfig};
 use msgs::{GnssFix, ImuSample, RadarAltSample, SensorFrame, TimeNs};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -48,8 +49,16 @@ pub enum FaultSpec {
         onset_s: f64,
         factor: f64,
     },
-    /// Engine thrust and mass flow scaled by `factor` in (0, 1].
+    /// Engine 0 (the centre engine) thrust and mass flow scaled by `factor`
+    /// in (0, 1].
     ThrustLoss { onset_s: f64, factor: f64 },
+    /// Engine `engine` of the cluster produces no thrust (and no flow) from
+    /// the onset.
+    EngineOut { engine: u8, onset_s: f64 },
+    /// Every RCS thruster stays off from the onset (no torque, no gas).
+    RcsStuckOff { onset_s: f64 },
+    /// Grid fin `fin` holds its actuator angle at the onset.
+    FinStuck { fin: u8, onset_s: f64 },
 }
 
 impl FaultSpec {
@@ -57,11 +66,15 @@ impl FaultSpec {
         match self {
             Self::SensorStuck { onset_s, .. }
             | Self::SensorNoise { onset_s, .. }
-            | Self::ThrustLoss { onset_s, .. } => *onset_s,
+            | Self::ThrustLoss { onset_s, .. }
+            | Self::EngineOut { onset_s, .. }
+            | Self::RcsStuckOff { onset_s }
+            | Self::FinStuck { onset_s, .. } => *onset_s,
         }
     }
 
-    /// Bit in the `fault_active` column: IMU 1, GNSS 2, radar 4, thrust 8.
+    /// Bit in the `fault_active` column: IMU 1, GNSS 2, radar 4, thrust 8,
+    /// engine out 16, RCS stuck off 32, fin stuck 64.
     pub fn truth_bit(&self) -> u32 {
         match self {
             Self::SensorStuck { sensor, .. } | Self::SensorNoise { sensor, .. } => match sensor {
@@ -70,7 +83,61 @@ impl FaultSpec {
                 SensorId::Radar => 4,
             },
             Self::ThrustLoss { .. } => 8,
+            Self::EngineOut { .. } => 16,
+            Self::RcsStuckOff { .. } => 32,
+            Self::FinStuck { .. } => 64,
         }
+    }
+}
+
+/// RCS and grid-fin faults. The RCS and the fins are concrete models, not
+/// trait objects, so the simulation loop applies these itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ActuatorFaults {
+    /// Onset of [`FaultSpec::RcsStuckOff`], s.
+    pub rcs_off_onset_s: Option<f64>,
+    /// Onset of [`FaultSpec::FinStuck`] for each fin, s.
+    pub fin_stuck_onset_s: [Option<f64>; FINS],
+}
+
+impl ActuatorFaults {
+    /// The RCS and fin faults of `faults`. A fin index at or above [`FINS`]
+    /// is ignored (the scenario validation rejects it).
+    pub fn from_specs(faults: &[FaultSpec]) -> Self {
+        let mut a = Self::default();
+        for f in faults {
+            match *f {
+                FaultSpec::RcsStuckOff { onset_s } => a.rcs_off_onset_s = Some(onset_s),
+                FaultSpec::FinStuck { fin, onset_s } => {
+                    if let Some(slot) = a.fin_stuck_onset_s.get_mut(usize::from(fin)) {
+                        *slot = Some(onset_s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        a
+    }
+
+    /// Valve mask actually open at mission time `t` for the command `mask`.
+    pub fn rcs_mask(&self, t: f64, mask: u8) -> u8 {
+        match self.rcs_off_onset_s {
+            Some(onset) if t >= onset => 0,
+            _ => mask,
+        }
+    }
+
+    /// Fin angles at time `t`: `next` from the actuator, except that a
+    /// stuck fin keeps `prev`, its angle before this update, from the onset
+    /// on (so it holds the angle it had at the onset).
+    pub fn stick_fins(&self, t: f64, prev: [f64; FINS], next: [f64; FINS]) -> [f64; FINS] {
+        let mut out = next;
+        for (i, onset) in self.fin_stuck_onset_s.iter().enumerate() {
+            if onset.is_some_and(|o| t >= o) {
+                out[i] = prev[i];
+            }
+        }
+        out
     }
 }
 
@@ -277,10 +344,134 @@ impl Engine for DegradedEngine {
     }
 }
 
+/// Engine decorator: from `onset_s` the engine produces no thrust and no
+/// flow (engine out).
+pub struct FailedEngine {
+    inner: Box<dyn Engine>,
+    onset_s: f64,
+}
+
+impl FailedEngine {
+    pub fn new(inner: Box<dyn Engine>, onset_s: f64) -> Self {
+        Self { inner, onset_s }
+    }
+}
+
+impl Engine for FailedEngine {
+    /// Without an onset time the engine is the nominal one.
+    fn output(&self, throttle: f64, p_amb: f64, prop_mass: f64) -> EngineOutput {
+        self.inner.output(throttle, p_amb, prop_mass)
+    }
+
+    fn output_at(&self, t: f64, throttle: f64, p_amb: f64, prop_mass: f64) -> EngineOutput {
+        if t >= self.onset_s {
+            EngineOutput {
+                thrust: 0.0,
+                mdot: 0.0,
+            }
+        } else {
+            self.inner.output_at(t, throttle, p_amb, prop_mass)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sensors::{GNSS_SEED_ID, IMU_SEED_ID, RADAR_SEED_ID};
+    use crate::sensors::{FIN_SEED_ID, GEAR_SEED_ID, GNSS_SEED_ID, IMU_SEED_ID, RADAR_SEED_ID};
+    use crate::vehicle::LinearEngine;
+
+    #[test]
+    fn new_fault_kinds_parse_with_truth_bits() {
+        #[derive(Deserialize)]
+        struct F {
+            faults: Vec<FaultSpec>,
+        }
+        let text = r#"
+[[faults]]
+kind = "engine_out"
+engine = 1
+onset_s = 40.0
+
+[[faults]]
+kind = "rcs_stuck_off"
+onset_s = 3.0
+
+[[faults]]
+kind = "fin_stuck"
+fin = 2
+onset_s = 100.0
+"#;
+        let f: F = toml::from_str(text).unwrap();
+        assert_eq!(
+            f.faults,
+            [
+                FaultSpec::EngineOut {
+                    engine: 1,
+                    onset_s: 40.0
+                },
+                FaultSpec::RcsStuckOff { onset_s: 3.0 },
+                FaultSpec::FinStuck {
+                    fin: 2,
+                    onset_s: 100.0
+                },
+            ]
+        );
+        let bits: Vec<u32> = f.faults.iter().map(FaultSpec::truth_bit).collect();
+        assert_eq!(bits, [16, 32, 64]);
+        let onsets: Vec<f64> = f.faults.iter().map(FaultSpec::onset_s).collect();
+        assert_eq!(onsets, [40.0, 3.0, 100.0]);
+        let a = ActuatorFaults::from_specs(&f.faults);
+        assert_eq!(a.rcs_off_onset_s, Some(3.0));
+        assert_eq!(a.fin_stuck_onset_s, [None, None, Some(100.0), None]);
+    }
+
+    #[test]
+    fn actuator_faults_act_from_onset() {
+        let a = ActuatorFaults {
+            rcs_off_onset_s: Some(2.0),
+            fin_stuck_onset_s: [None, Some(1.0), None, None],
+        };
+        assert_eq!(a.rcs_mask(1.999, 0x0F), 0x0F);
+        assert_eq!(a.rcs_mask(2.0, 0x0F), 0);
+        let (prev, next) = ([0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]);
+        assert_eq!(a.stick_fins(0.5, prev, next), next);
+        assert_eq!(a.stick_fins(1.0, prev, next), [0.5, 0.2, 0.7, 0.8]);
+        let none = ActuatorFaults::default();
+        assert_eq!(none.rcs_mask(1e9, 0xFF), 0xFF);
+        assert_eq!(none.stick_fins(1e9, prev, next), next);
+    }
+
+    #[test]
+    fn failed_engine_is_off_from_onset() {
+        let e = LinearEngine {
+            thrust_vac: 914e3,
+            isp_vac: 311.0,
+            exit_area: 0.68,
+            min_throttle: 0.4,
+            max_throttle: 1.0,
+        };
+        let f = FailedEngine::new(Box::new(e), 5.0);
+        let before = f.output_at(4.999, 1.0, 0.0, 1000.0);
+        assert_eq!(before, e.output(1.0, 0.0, 1000.0));
+        let after = f.output_at(5.0, 1.0, 0.0, 1000.0);
+        assert_eq!((after.thrust, after.mdot), (0.0, 0.0));
+    }
+
+    #[test]
+    fn fin_sensor_seed_id_is_distinct() {
+        for s in [
+            IMU_SEED_ID,
+            GNSS_SEED_ID,
+            RADAR_SEED_ID,
+            GEAR_SEED_ID,
+            FAULT_NOISE_SEED_ID,
+        ] {
+            assert_ne!(s, FIN_SEED_ID);
+            assert_ne!(FAULT_NOISE_SEED_ID ^ s, FIN_SEED_ID);
+        }
+        assert_eq!(FIN_SEED_ID, 0x46494E);
+    }
 
     #[test]
     fn seed_ids_are_distinct() {

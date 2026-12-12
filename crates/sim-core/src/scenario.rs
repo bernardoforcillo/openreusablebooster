@@ -1,5 +1,6 @@
 //! Simulation scenario read from TOML. Angles in the file are in degrees.
 
+use msgs::{MAX_ENGINES, N_GRID_FINS};
 use serde::{Deserialize, Serialize};
 use sim_models::faults::FaultSpec;
 use std::fmt;
@@ -277,7 +278,7 @@ impl Scenario {
 impl Scenario {
     fn validate_faults(&self) -> Result<(), ScenarioError> {
         let bad = |what: String| Err(ScenarioError::Invalid(what));
-        let mut targets: Vec<&'static str> = Vec::new();
+        let mut targets: Vec<String> = Vec::new();
         for f in &self.faults {
             let onset = f.onset_s();
             if !(onset.is_finite() && (0.0..=self.duration_s).contains(&onset)) {
@@ -286,14 +287,14 @@ impl Scenario {
                 ));
             }
             let target = match f {
-                FaultSpec::SensorStuck { sensor, .. } => sensor.name(),
+                FaultSpec::SensorStuck { sensor, .. } => sensor.name().to_string(),
                 FaultSpec::SensorNoise { sensor, factor, .. } => {
                     if !(factor.is_finite() && *factor >= 1.0) {
                         return bad(format!(
                             "faults.factor (sensor_noise): must be finite and >= 1, found {factor}"
                         ));
                     }
-                    sensor.name()
+                    sensor.name().to_string()
                 }
                 FaultSpec::ThrustLoss { factor, .. } => {
                     if !(factor.is_finite() && *factor > 0.0 && *factor <= 1.0) {
@@ -301,7 +302,26 @@ impl Scenario {
                             "faults.factor (thrust_loss): must be in (0, 1], found {factor}"
                         ));
                     }
-                    "thrust"
+                    "thrust".to_string()
+                }
+                // The vehicle checks (engine and fin present, RCS present)
+                // are made when the models are built (`SimModels::apply_faults`).
+                FaultSpec::EngineOut { engine, .. } => {
+                    if usize::from(*engine) >= MAX_ENGINES {
+                        return bad(format!(
+                            "faults.engine (engine_out): must be < {MAX_ENGINES}, found {engine}"
+                        ));
+                    }
+                    format!("engine {engine}")
+                }
+                FaultSpec::RcsStuckOff { .. } => "rcs".to_string(),
+                FaultSpec::FinStuck { fin, .. } => {
+                    if usize::from(*fin) >= N_GRID_FINS {
+                        return bad(format!(
+                            "faults.fin (fin_stuck): must be < {N_GRID_FINS}, found {fin}"
+                        ));
+                    }
+                    format!("fin {fin}")
                 }
             };
             if targets.contains(&target) {
@@ -349,6 +369,19 @@ mod tests {
                 onset_s: 4.0,
                 factor: 0.6,
             },
+            FaultSpec::EngineOut {
+                engine: 1,
+                onset_s: 4.5,
+            },
+            FaultSpec::RcsStuckOff { onset_s: 5.0 },
+            FaultSpec::FinStuck {
+                fin: 3,
+                onset_s: 5.5,
+            },
+            FaultSpec::FinStuck {
+                fin: 0,
+                onset_s: 6.0,
+            },
         ];
         let text = toml::to_string(&s).unwrap();
         let back: Scenario = text.parse().unwrap();
@@ -357,7 +390,7 @@ mod tests {
 
     #[test]
     fn fault_validation_rejects_bad_values() {
-        let cases: [(&str, &str); 6] = [
+        let cases: [(&str, &str); 11] = [
             (
                 "kind = \"sensor_stuck\"\nsensor = \"imu\"\nonset_s = -1.0",
                 "onset_s",
@@ -378,6 +411,23 @@ mod tests {
             (
                 "kind = \"thrust_loss\"\nonset_s = 1.0\nfactr = 0.5",
                 "unknown field",
+            ),
+            (
+                "kind = \"engine_out\"\nengine = 16\nonset_s = 1.0",
+                "faults.engine",
+            ),
+            ("kind = \"fin_stuck\"\nfin = 4\nonset_s = 1.0", "faults.fin"),
+            (
+                "kind = \"fin_stuck\"\nfin = 1\nonset_s = 1.0\n\n[[faults]]\nkind = \"fin_stuck\"\nfin = 1\nonset_s = 2.0",
+                "target fin 1",
+            ),
+            (
+                "kind = \"rcs_stuck_off\"\nonset_s = 1.0\n\n[[faults]]\nkind = \"rcs_stuck_off\"\nonset_s = 2.0",
+                "target rcs",
+            ),
+            (
+                "kind = \"engine_out\"\nengine = 2\nonset_s = 1.0\n\n[[faults]]\nkind = \"engine_out\"\nengine = 2\nonset_s = 3.0",
+                "target engine 2",
             ),
         ];
         for (frag, expect) in cases {
