@@ -295,12 +295,29 @@ fn rcs_flow(p: &VehicleParams, mask: u8) -> f64 {
     thrust / (r.isp_s * G0)
 }
 
-/// Target of the landing burn, latched at Ignition: the selected `target`
-/// when the predicted impact (or, without a finite one, the position) is
-/// within the landing burn's lateral authority `LAND_LAT_REACH_M` of it;
-/// otherwise the predicted impact itself. Chasing a target out of reach would
-/// only tilt the burn (and the engine-first attitude) without reaching it.
-pub fn landing_target(target: [f64; 2], impact: [f64; 2], pos: Vec3) -> [f64; 2] {
+/// Target of the landing burn, latched at Ignition, pad ENU m. `here` is the
+/// predicted impact (or, without a finite one, the position) and `target`
+/// the selected target ([`select_target`]):
+/// - diverted: the sea point, always: after a fault the burn spends its
+///   authority moving away from the pad, even when `here` is near it;
+/// - `here` within the landing burn's lateral authority `LAND_LAT_REACH_M`
+///   of `target`: `target`;
+/// - committed (target: the pad) and out of reach: `here` (chasing the pad
+///   out of reach would only tilt the burn and the engine-first attitude);
+/// - uncommitted (target: the sea point) and out of reach: `here` only when
+///   it is farther than `LAND_LAT_REACH_M` from the pad, otherwise the sea
+///   point (an uncommitted flight never settles for a point near the pad).
+pub fn landing_target(
+    committed: bool,
+    diverted: bool,
+    sea_en: [f64; 2],
+    impact: [f64; 2],
+    pos: Vec3,
+) -> [f64; 2] {
+    let target = select_target(committed, diverted, sea_en);
+    if diverted {
+        return target;
+    }
     let here = if impact[0].is_finite() && impact[1].is_finite() {
         impact
     } else {
@@ -308,9 +325,12 @@ pub fn landing_target(target: [f64; 2], impact: [f64; 2], pos: Vec3) -> [f64; 2]
     };
     let off = libm::hypot(here[0] - target[0], here[1] - target[1]);
     if off <= LAND_LAT_REACH_M || !off.is_finite() {
-        target
-    } else {
+        return target;
+    }
+    if committed || libm::hypot(here[0], here[1]) > LAND_LAT_REACH_M {
         here
+    } else {
+        target
     }
 }
 
@@ -801,8 +821,9 @@ impl GncFsw {
                 r.abort_fins = self.abort_fins(r, code, mode_now);
             }
         }
-        if mode == FswMode::Ignition && r.land_target.is_none() {
-            r.land_target = Some(landing_target(target, impact, s.pos));
+        // A diverted flight never latches: it flies to the sea point.
+        if mode == FswMode::Ignition && r.land_target.is_none() && !r.diverted {
+            r.land_target = Some(landing_target(r.committed, r.diverted, sea, impact, s.pos));
         }
         if mode == FswMode::Ignition && self.ignition_t.is_none() {
             self.ignition_t = Some(t);
@@ -1365,5 +1386,60 @@ mod tests {
             (set_thrust(&p, &IDLE, 0.0), set_mdot(&p, &IDLE)),
             (0.0, 0.0)
         );
+    }
+
+    const SEA: [f64; 2] = [1000.0, 0.0];
+    const POS: Vec3 = Vec3 {
+        x: 5.0,
+        y: 5.0,
+        z: 900.0,
+    };
+
+    #[test]
+    fn landing_target_committed_near_the_pad_keeps_the_pad() {
+        for impact in [[0.0, 0.0], [120.0, -80.0], [-250.0, 100.0]] {
+            assert_eq!(landing_target(true, false, SEA, impact, POS), [0.0, 0.0]);
+        }
+        // Without a finite impact the position decides.
+        assert_eq!(
+            landing_target(true, false, SEA, [f64::NAN; 2], POS),
+            [0.0, 0.0]
+        );
+        // Out of reach of the pad: the burn lands where it is heading.
+        assert_eq!(
+            landing_target(true, false, SEA, [600.0, 50.0], POS),
+            [600.0, 50.0]
+        );
+    }
+
+    #[test]
+    fn landing_target_diverted_keeps_the_sea_point_even_near_the_pad() {
+        // A fault after commit late in AeroDescent: the impact is still near
+        // the pad, the burn must move away from it.
+        for committed in [true, false] {
+            for impact in [[50.0, 0.0], [150.0, -100.0], [0.0, 0.0], [-3000.0, 0.0]] {
+                assert_eq!(landing_target(committed, true, SEA, impact, POS), SEA);
+            }
+            assert_eq!(
+                landing_target(committed, true, SEA, [f64::NAN; 2], POS),
+                SEA
+            );
+        }
+    }
+
+    #[test]
+    fn landing_target_uncommitted_takes_a_far_impact_but_never_one_near_the_pad() {
+        // User demo: uncommitted, impact far from both pad and sea point.
+        let far = [-2400.0, 1800.0];
+        assert_eq!(landing_target(false, false, SEA, far, POS), far);
+        // Within reach of the sea point: the sea point.
+        assert_eq!(landing_target(false, false, SEA, [1150.0, 90.0], POS), SEA);
+        // Near the pad (commit refused, e.g. on propellant need): the sea
+        // point, never the impact.
+        for impact in [[0.0, 0.0], [200.0, 0.0], [-150.0, 250.0]] {
+            assert_eq!(landing_target(false, false, SEA, impact, POS), SEA);
+        }
+        // Without a finite impact, a position near the pad: the sea point.
+        assert_eq!(landing_target(false, false, SEA, [f64::NAN; 2], POS), SEA);
     }
 }
