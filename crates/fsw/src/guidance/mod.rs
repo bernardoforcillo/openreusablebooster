@@ -31,3 +31,17 @@ pub(crate) fn normal_to(v_hat: Vec3, dir_en: [f64; 2]) -> Vec3 {
         Vec3::ZERO
     }
 }
+
+/// Net lateral aero coefficient per radian of body tilt away from `-v_hat` in
+/// the engine-first descent: `trim_eta·cn_slope − ca_total`.
+///
+/// Tilting the body by `delta` makes the body normal force push away from the
+/// nose tilt (`cn_slope·delta`, of which the share `trim_eta` is left once the
+/// fins hold the angle), while the axial force (`ca0` plus the fin drag),
+/// which acts along the tilted body axis, pushes towards it
+/// (`ca_total·delta`). The lateral force is `q·S·coeff·delta`, away from the
+/// nose tilt when the coefficient is positive and towards it when negative
+/// (transonic, where `ca_total` is largest).
+pub fn tilt_lift_coeff(cn_slope: f64, ca_total: f64, trim_eta: f64) -> f64 {
+    trim_eta * cn_slope - ca_total
+}

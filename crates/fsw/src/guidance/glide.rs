@@ -1,8 +1,8 @@
 //! Aero-descent glide towards the current target.
 
-use crate::guidance::normal_to;
+use crate::guidance::{normal_to, tilt_lift_coeff};
 use crate::math::Vec3;
-use crate::rtls_consts::{GLIDE_DELTA_MAX_RAD, Q_AERO_PA};
+use crate::rtls_consts::{GLIDE_COEFF_MIN, GLIDE_DELTA_MAX_RAD, Q_AERO_PA};
 
 /// Inputs of the glide law.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,15 +31,18 @@ pub struct GlideInputs {
 ///
 /// ```text
 /// a_cmd = −2·miss/t_go²
-/// delta = clamp(|a_cmd|·m/(trim_eta·q·S·(cn_slope − ca_total)), 0, GLIDE_DELTA_MAX)
-/// x_cmd = normalize(−v̂ − tan(delta)·â)
+/// c     = trim_eta·cn_slope − ca_total            (tilt_lift_coeff)
+/// delta = clamp(|a_cmd|·m/(q·S·|c|), 0, GLIDE_DELTA_MAX)
+/// x_cmd = normalize(−v̂ − sign(c)·tan(delta)·â)
 /// ```
 ///
-/// The miss is measured from the current target. Engine-first, tilting the
-/// nose away from `â` makes the body normal force push along `â`. `â` is
-/// taken normal to `v̂`, so the angle of attack is exactly `180° − delta`.
-/// `q < Q_AERO_PA`, a non-positive denominator, a null miss or a bad input:
-/// `−v̂`; a null or non-finite air velocity: local up.
+/// The miss is measured from the current target. Engine-first, with `c > 0`
+/// (subsonic and above Mach 2) tilting the nose away from `â` makes the net
+/// aero force push along `â`; with `c < 0` (transonic: the axial force,
+/// which tilts with the body, wins) the nose tilts towards `â`. `â` is taken
+/// normal to `v̂`, so the angle of attack is exactly `180° − delta`.
+/// `q < Q_AERO_PA`, `|c| <= GLIDE_COEFF_MIN` (no authority), a null miss or a
+/// bad input: `−v̂`; a null or non-finite air velocity: local up.
 pub fn glide_attitude(i: &GlideInputs) -> Vec3 {
     let speed = i.v_air.norm();
     if !speed.is_finite() || speed <= 0.0 {
@@ -50,8 +53,10 @@ pub fn glide_attitude(i: &GlideInputs) -> Vec3 {
     if !aero {
         return retro;
     }
-    let denom = i.trim_eta * i.q_pa * i.ref_area * (i.cn_slope - i.ca_total);
-    if !(denom > 0.0 && denom.is_finite()) || !(i.t_go > 0.0 && i.t_go.is_finite()) {
+    let c = tilt_lift_coeff(i.cn_slope, i.ca_total, i.trim_eta);
+    let denom = i.q_pa * i.ref_area * libm::fabs(c);
+    let steerable = libm::fabs(c) > GLIDE_COEFF_MIN;
+    if !steerable || !(denom > 0.0 && denom.is_finite()) || !(i.t_go > 0.0 && i.t_go.is_finite()) {
         return retro;
     }
     let k = -2.0 / (i.t_go * i.t_go);
@@ -69,7 +74,7 @@ pub fn glide_attitude(i: &GlideInputs) -> Vec3 {
     if l == Vec3::ZERO {
         return retro;
     }
-    (retro - l.scale(libm::tan(delta))).normalized()
+    (retro - l.scale(c.signum() * libm::tan(delta))).normalized()
 }
 
 #[cfg(test)]
@@ -105,11 +110,13 @@ mod tests {
     fn glide_offset_from_lift_model() {
         let x = glide_attitude(&inputs([-500.0, 0.0], 0.591837));
         assert!(
-            (angle(x, RETRO).to_degrees() - 2.964).abs() < 0.01,
+            (angle(x, RETRO).to_degrees() - 6.347).abs() < 0.01,
             "{}",
             angle(x, RETRO).to_degrees()
         );
-        // The miss is to the west, the correction east: the nose tilts west.
+        // c = 0.591837 * 2.2938 - 1.0 = 0.3576 > 0: the fin trim cuts only
+        // the normal force. The miss is to the west, the correction east:
+        // the nose tilts west.
         assert!(x.x < 0.0 && x.y == 0.0 && (x.norm() - 1.0).abs() < 1e-12);
         let x = glide_attitude(&inputs([-500.0, 0.0], 1.0));
         assert!(
@@ -118,6 +125,19 @@ mod tests {
             angle(x, RETRO).to_degrees()
         );
         assert!(x.x < 0.0);
+        // Transonic: the axial force wins (c = 1.3576 - 2.5 < 0), so the nose
+        // tilts towards the correction (east).
+        let i = GlideInputs {
+            ca_total: 2.5,
+            ..inputs([-500.0, 0.0], 0.591837)
+        };
+        let x = glide_attitude(&i);
+        assert!(
+            (angle(x, RETRO).to_degrees() - 1.986).abs() < 0.01,
+            "{}",
+            angle(x, RETRO).to_degrees()
+        );
+        assert!(x.x > 0.0 && x.y == 0.0);
     }
 
     #[test]
@@ -134,9 +154,9 @@ mod tests {
             ..inputs([-500.0, 0.0], 0.591837)
         };
         assert_eq!(glide_attitude(&i), RETRO);
-        // Non-positive denominator, bad inputs.
+        // No authority (|c| <= GLIDE_COEFF_MIN), bad inputs.
         let i = GlideInputs {
-            ca_total: 2.5,
+            ca_total: 0.591837 * 2.2938,
             ..inputs([-500.0, 0.0], 0.591837)
         };
         assert_eq!(glide_attitude(&i), RETRO);

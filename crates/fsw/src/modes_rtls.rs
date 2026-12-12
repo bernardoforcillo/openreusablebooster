@@ -479,7 +479,7 @@ mod tests {
         // Not before the separation coast, nor with navigation unhealthy.
         for i in [
             RtlsModeInputs {
-                time_in_mode_s: 1.0,
+                time_in_mode_s: SEP_COAST_S - 0.01,
                 ..in_reach
             },
             RtlsModeInputs {

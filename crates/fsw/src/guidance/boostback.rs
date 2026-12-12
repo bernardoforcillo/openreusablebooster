@@ -1,8 +1,11 @@
 //! Boostback guidance: vacuum predictor-corrector and aero-branch retro burn.
 
 use crate::config::{ENGINES_CENTRE, ENGINES_THREE};
+use crate::guidance::normal_to;
 use crate::math::Vec3;
-use crate::rtls_consts::{BB_CUTOFF_MISS_M, BB_DV_SWITCH_MPS, BB_GAMMA_RAD, BB_THROTTLE};
+use crate::rtls_consts::{
+    BB_CUTOFF_MISS_M, BB_DV_SWITCH_MPS, BB_GAMMA_RAD, BB_THROTTLE, RETRO_LEAD_RAD,
+};
 
 /// Boostback command.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,10 +76,19 @@ pub fn boostback_command(
     }
 }
 
-/// Aero-branch retrograde boostback: thrust along `−v̂_air`, `ENGINES_CENTRE`
-/// at `BB_THROTTLE`; cutoff on the vacuum-branch miss rule or when the
-/// vehicle no longer climbs (`v_up <= 0`). A null or non-finite air velocity
-/// cuts off.
+/// Aero-branch retrograde boostback: thrust along `−v̂_air` led by
+/// `RETRO_LEAD_RAD` towards the target (`−misŝ`, taken normal to `v̂`),
+/// `ENGINES_CENTRE` at `BB_THROTTLE`; cutoff on the vacuum-branch miss rule or
+/// when the vehicle no longer climbs (`v_up <= 0`). A null or non-finite air
+/// velocity cuts off.
+///
+/// Gravity takes the climb off faster than the thrust takes off the
+/// horizontal speed, so `−v̂` swings towards the horizontal during the burn and
+/// the attitude lags behind it; along `−v̂` alone the burn would end at the
+/// apex with horizontal speed left and the angle of attack falling as the
+/// speed drops. The lead nulls the horizontal speed first, so the velocity
+/// stays near vertical (the angle of attack near `180° − lead`) until the
+/// cutoff.
 pub fn retro_boostback_command(
     v_air_enu: Vec3,
     miss_en: [f64; 2],
@@ -86,7 +98,14 @@ pub fn retro_boostback_command(
     let ok = speed.is_finite() && speed > 0.0;
     let climbing = v_air_enu.z > 0.0;
     let dir_enu = if ok {
-        -v_air_enu.scale(1.0 / speed)
+        let retro = -v_air_enu.scale(1.0 / speed);
+        let n = libm::hypot(miss_en[0], miss_en[1]);
+        let l = if n > 0.0 && n.is_finite() {
+            normal_to(retro, [-miss_en[0] / n, -miss_en[1] / n])
+        } else {
+            Vec3::ZERO
+        };
+        (retro + l.scale(libm::tan(RETRO_LEAD_RAD))).normalized()
     } else {
         Vec3::new(0.0, 0.0, 1.0)
     };
@@ -117,11 +136,14 @@ mod tests {
 
     #[test]
     fn engine_set_switches_at_dv_switch() {
-        let c = boostback_command([4100.0, 0.0], [1.0, 0.0], 100.0, 0.4);
-        assert!((c.dv_go_mps - 41.0).abs() < 1e-12);
+        // dv_go = |miss|/t_impact just above and just below the switch.
+        let above = (BB_DV_SWITCH_MPS + 1.0) * 100.0;
+        let c = boostback_command([above, 0.0], [1.0, 0.0], 100.0, 0.4);
+        assert!((c.dv_go_mps - (BB_DV_SWITCH_MPS + 1.0)).abs() < 1e-12);
         assert_eq!((c.engine_mask, c.throttle), (0x023, 1.0));
-        let c = boostback_command([3900.0, 0.0], [1.0, 0.0], 100.0, 0.4);
-        assert!((c.dv_go_mps - 39.0).abs() < 1e-12);
+        let below = (BB_DV_SWITCH_MPS - 1.0) * 100.0;
+        let c = boostback_command([below, 0.0], [1.0, 0.0], 100.0, 0.4);
+        assert!((c.dv_go_mps - (BB_DV_SWITCH_MPS - 1.0)).abs() < 1e-12);
         assert_eq!((c.engine_mask, c.throttle), (0x001, 0.40));
         assert!(!c.cutoff);
     }
@@ -144,10 +166,18 @@ mod tests {
     #[test]
     fn retro_boostback_thrusts_against_air_velocity() {
         let c = retro_boostback_command(Vec3::new(80.0, 0.0, 150.0), [800.0, 0.0], [1.0, 0.0]);
-        let want = Vec3::new(-80.0 / 170.0, 0.0, -150.0 / 170.0);
-        assert!((c.dir_enu - want).norm() < 1e-12);
+        // -v_hat = (-8, 0, -15)/17, led by RETRO_LEAD towards -E in the E-U
+        // plane: the angle from the down axis grows from atan(8/15) by the
+        // lead.
+        let a = libm::atan2(8.0, 15.0) + RETRO_LEAD_RAD;
+        let want = Vec3::new(-libm::sin(a), 0.0, -libm::cos(a));
+        assert!((c.dir_enu - want).norm() < 1e-12, "{:?}", c.dir_enu);
         assert_eq!((c.engine_mask, c.throttle), (0x001, 1.0));
         assert!(!c.cutoff);
+        // Without a miss direction: -v_hat.
+        let z = retro_boostback_command(Vec3::new(80.0, 0.0, 150.0), [0.0, 0.0], [1.0, 0.0]);
+        let retro = Vec3::new(-80.0 / 170.0, 0.0, -150.0 / 170.0);
+        assert!((z.dir_enu - retro).norm() < 1e-12);
         assert!(
             retro_boostback_command(Vec3::new(80.0, 0.0, -1.0), [800.0, 0.0], [1.0, 0.0]).cutoff
         );

@@ -6,6 +6,7 @@
 //! the tilt with the dynamic pressure, the available thrust and the
 //! altitude.
 
+use crate::guidance::tilt_lift_coeff;
 use crate::guidance::vertical::{H_T2, V_TD, v_gate};
 use crate::math::Vec3;
 
@@ -172,11 +173,12 @@ pub struct BlendInputs {
 
 /// Net lateral acceleration per radian of body (and thrust) tilt away from
 /// `-v_hat` in the engine-first descent, m/s^2/rad:
-/// `G = (T − trim_eta·q·S·(cn_slope − ca_total))/m`. The thrust pushes towards
-/// the tilt, the body normal force away from it; a negative `G` means the
-/// aero term wins and the tilt must go the other way.
+/// `G = (T − q·S·(trim_eta·cn_slope − ca_total))/m` ([`tilt_lift_coeff`]: the
+/// axial force tilts with the body, so it is not cut by the fin trim). The
+/// thrust pushes towards the tilt, the net aero force away from it; a
+/// negative `G` means the aero term wins and the tilt must go the other way.
 pub fn blended_gain(g: &BlendInputs) -> f64 {
-    (g.thrust - g.trim_eta * g.q_pa * g.ref_area * (g.cn_slope - g.ca_total)) / g.mass
+    (g.thrust - g.q_pa * g.ref_area * tilt_lift_coeff(g.cn_slope, g.ca_total, g.trim_eta)) / g.mass
 }
 
 /// RTLS landing-burn thrust direction in ENU for the horizontal acceleration
@@ -316,13 +318,13 @@ mod tests {
 
         let g = blend(800e3, 0.9, 0.591837);
         assert!(
-            (blended_gain(&g) - 16.174).abs() < 1e-3,
+            (blended_gain(&g) - 21.695).abs() < 1e-3,
             "{}",
             blended_gain(&g)
         );
         let d = thrust_direction_blended([1.0, 0.0], 5.0, &g);
         assert!(
-            (tilt(d).to_degrees() - 3.538).abs() < 0.01,
+            (tilt(d).to_degrees() - 2.639).abs() < 0.01,
             "{}",
             tilt(d).to_degrees()
         );

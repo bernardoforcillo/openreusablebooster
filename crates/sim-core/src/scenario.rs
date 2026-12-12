@@ -471,6 +471,11 @@ mod tests {
                 .is_some_and(|s| s.to_string_lossy().ends_with("_campaign"));
             if p.extension().is_some_and(|x| x == "toml") && !campaign {
                 let s = Scenario::load(&p).unwrap();
+                // The M2 RTLS scenarios (Task 13) use the new sections; they
+                // parse, and the rest of this test is about the older files.
+                if s.mission.profile == MissionProfileCfg::Rtls {
+                    continue;
+                }
                 assert_eq!(s.initial.offset_en_m, [0.0, 0.0]);
                 assert_eq!(s.initial.gear_pos, 0.0);
                 assert!(s.faults.is_empty());
