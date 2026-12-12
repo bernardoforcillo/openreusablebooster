@@ -129,7 +129,7 @@ impl MissionConfig {
 /// Linear interpolation of `(xs, ys)` saturated at the end nodes; NaN gives
 /// the first node, an empty table 0. Same formula as the simulator's
 /// `GridFins::effectiveness`.
-fn interp_sat(xs: &[f64], ys: &[f64], x: f64) -> f64 {
+pub(crate) fn interp_sat(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     let n = xs.len().min(ys.len());
     if n == 0 {
         return 0.0;
