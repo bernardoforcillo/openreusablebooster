@@ -421,6 +421,7 @@ mod tests {
             first_abort_t: Some(14.5),
             fault_onset_t: Some(13.0),
             end_state: settled().end_state,
+            peaks: Default::default(),
         };
         let s = RunSummary::from_result(&r);
         assert_eq!(
