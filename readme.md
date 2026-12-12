@@ -30,7 +30,7 @@ The hard part of a reusable booster is not the rocket. It is the software that b
 | Ground contact | The ground reference is the foot plane, below the nozzle exit. Each foot is a spring-damper with regularized Coulomb friction, and the run keeps going after the first contact until an end reason: `Settled` (at rest on the legs), `TippedOver` (tilt above 30°), `LegFailure` (a leg load above its limit), `StructuralImpact` (the body or an unlocked foot hits the ground) or `SettleTimeout` (not settled 15 s after the first contact); `Timeout` if the scenario duration runs out. Physics is sub-stepped during contact for stability |
 | Loop | Multi-rate scheduler on integer ticks (physics 1 kHz, flight software 100 Hz), zero-order-hold commands, guards against invalid commands |
 | Faults | Seeded fault injection: stuck and noisy sensors (IMU accelerometer and gyro, GNSS, radar altimeter) and thrust loss |
-| Output | Columnar telemetry in Parquet (truth, commands, actuator response, sensor readings, flight-software status and estimate), versioned schema v5: `altitude` is the CG and `base_altitude` the foot plane; the gear and contact columns are `gear_cmd`, `gear_pos`, `gear_locked`, `leg_load_n_1..4`, `leg_stroke_m_1..4`, `leg_failed_1..4`, `contact_count`, `foot_altitude` and `end_reason` (set on the last row). The viewer reads older files by column name and warns about an unrecognised schema version |
+| Output | Columnar telemetry in Parquet (truth, commands, actuator response, sensor readings, flight-software status and estimate), versioned schema v6 (v6 adds the M2 RTLS columns, see [M2 RTLS](#m2-rtls)): `altitude` is the CG and `base_altitude` the foot plane; the gear and contact columns are `gear_cmd`, `gear_pos`, `gear_locked`, `leg_load_n_1..4`, `leg_stroke_m_1..4`, `leg_failed_1..4`, `contact_count`, `foot_altitude` and `end_reason` (set on the last row). The viewer reads older files by column name and warns about an unrecognised schema version |
 
 ## Flight software
 
@@ -111,6 +111,51 @@ To reproduce:
 ```bash
 bash scripts/m1-campaign.sh   # writes out/m1/, exits 3 if the targets are not met
 ```
+
+## M2 RTLS
+
+M2 Piano A adds a return to the launch site (RTLS) that starts at stage separation. The booster has a 9-engine cluster (3 engines for the boostback and the entry burn, 1 for landing), a cold-gas RCS of 8 thrusters, 4 grid fins with deploy, angle limit, rate limit and lag, and an atmosphere extended above 86 km. A scenario with `[mission] profile = "rtls"` runs the RTLS flight software:
+
+- **Vacuum branch** (separation at high altitude): separation, an RCS flip at low dynamic pressure, a 3-engine boostback cut off on the predicted miss, a ballistic coast, a steered entry burn, an aero descent on the grid fins, and then the M1 ignition, landing burn and touchdown on the centre engine.
+- **Aero branch** (low, dense-air hops): no flip. The fins hold the aerodynamically stable engine-first attitude, a retrograde burn on the way up moves the impact, and the landing follows the aero descent.
+- **Pad commit**: the vehicle aims at a sea point 1 km offshore and retargets the pad only after the on-board reach estimate commits, before the entry burn. A fault before commit diverts to the sea; a fault after commit uses the remaining authority.
+
+Telemetry is schema v6, which adds the engine-set, RCS and grid-fin columns, the dynamic pressure, angle of attack and heating proxy, and the FSW target, predicted impact and commit flag. The viewer follows the whole arc on a curved ground, colours the trail by phase and draws the grid fins and the RCS puffs.
+
+Three regression scenarios (approximate, run with `--fsw gnc`):
+
+```bash
+# From separation: 62 km, 50 km downrange, 1100 m/s east and 900 m/s up
+cargo run --release -p sim-runner -- run --vehicle vehicles/booster.toml \
+  --scenario scenarios/rtls_nominal.toml --fsw gnc --out out/m2a/rtls_nominal.parquet
+# The parabolic throw (3 km, 80 m/s east and 150 m/s up, 5830 kg), started engine-first
+cargo run --release -p sim-runner -- run --vehicle vehicles/booster.toml \
+  --scenario scenarios/parabola_hop.toml --fsw gnc --out out/m2a/parabola_hop.parquet
+# The same throw started nose-up, as in the original demo file
+cargo run --release -p sim-runner -- run --vehicle vehicles/booster.toml \
+  --scenario scenarios/parabola_user_demo.toml --fsw gnc --out out/m2a/parabola_user_demo.parquet
+cargo run --release -p viewer -- out/m2a/rtls_nominal.parquet
+```
+
+| Scenario | End | Foot offset from the pad | Propellant at contact | Max q |
+|---|---|---|---|---|
+| `rtls_nominal` | `Settled`, 337.7 s | 4.4 m | 4651 kg | 90.3 kPa |
+| `parabola_hop` | `Settled`, 48.9 s | 23.5 m (target 10 m, open) | 2141 kg | 17.1 kPa |
+| `parabola_user_demo` | `Settled`, 56.6 s | 1984 m (the pad is out of reach) | 3066 kg | 18.6 kPa |
+
+The RTLS dispersion campaign (`scenarios/m2_rtls_campaign.toml`: 100 runs, seed 2027, separation states around `rtls_nominal` dispersed in altitude, downrange, crossrange, speed, flight-path angle, propellant, aero and thrust scale and wind, no injected faults) reports the landing rate, the diverts, the false faults, the propellant at contact, the peak dynamic pressure and the peak heating proxy:
+
+```bash
+bash scripts/m2-rtls-campaign.sh   # writes out/m2-rtls/, exits 3 if fewer than 90 % land
+```
+
+Measured once: **`RTLS: NOT PASSED`**, 26 % landed against a 90 % target. Every run committed to the pad. 6 runs diverted to the sea after a false GNSS fault, 21 settled upright more than 10 m from the pad, 46 broke a leg at contact and 1 did not settle in time. 17 of the runs that missed the pad without a divert ended more than 200 m away, 11 of them with an aero scale of 1.1 or more. Landing accuracy and touchdown across the envelope are the open work of M2.
+
+Limits:
+
+- **The nose-up demo.** Nose-first flight is aerodynamically unstable for this vehicle, and no actuator can hold it at 13 kPa: the fins need about 36 s to turn the vehicle engine-first. `parabola_user_demo` therefore never ignites while tumbling and lands on its engine, but about 2 km from the pad. `parabola_hop` flies the same arc engine-first. It lands upright, but 23.5 m from the pad, and its pad test is still open.
+- **ORB Lab GPU twin.** `orb-lab-gpu` and `orb-lab` are not updated for M2. They keep the single-engine vehicle and the US Standard Atmosphere to 86 km, with no RCS or grid fins. The M2 models will be mirrored on the GPU in a later plan.
+- M1 runs are unchanged: the M1 campaign reproduces the same 1000 runs byte for byte.
 
 ## ORB Lab GPU core
 
@@ -317,9 +362,9 @@ crates/
   orb-lab-gpu/ # ORB Lab batch simulator (wgpu compute and rayon), throughput benchmark
   orb-lab/     # ORB Lab task API: vectorized environments, managers, rollouts and the orb-lab CLI
 vehicles/      # vehicle definitions (TOML)
-scenarios/     # simulation scenarios and the M1 campaign (TOML)
+scenarios/     # simulation scenarios, the M1 campaign and the M2 RTLS campaign (TOML)
 tasks/         # ORB Lab task definitions (TOML)
-scripts/       # quality gate, M1 campaign
+scripts/       # quality gate, M1 and M2 RTLS campaigns
 ```
 
 ## Development

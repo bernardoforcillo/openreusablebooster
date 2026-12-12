@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo build --release -p sim-runner
-./target/release/sim-runner campaign \
+"${CARGO_TARGET_DIR:-target}/release/sim-runner" campaign \
     --vehicle vehicles/booster.toml \
     --campaign scenarios/m1_campaign.toml \
     --require-pass \
