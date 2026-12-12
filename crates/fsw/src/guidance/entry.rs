@@ -126,9 +126,10 @@ mod tests {
         assert!((angle(d, retro) - ENTRY_STEER_MAX_RAD).abs() < 1e-12);
         assert!(d.y > 0.0);
 
-        // A negative net gain tilts towards -N.
+        // A negative net gain (the aero term `q S (eta cn - ca)` wins over a
+        // low thrust) tilts towards -N.
         let neg = EntrySteerInputs {
-            gain: gain(0.1e6),
+            gain: gain(0.02e6),
             ..base
         };
         assert!(blended_gain(&neg.gain) < -BLEND_GAIN_MIN);

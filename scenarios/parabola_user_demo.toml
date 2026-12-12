@@ -1,0 +1,34 @@
+# The user's parabola demo, flown with the RTLS profile (aero-branch hop).
+# Approximate. [initial], [env] and [rates] are the user's parabola demo
+# unchanged: 3 km, thrown 80 m/s east and 150 m/s up, 5830 kg of propellant,
+# pad frame, tilt attitude. The vehicle starts nose-up in dense air (13 kPa,
+# 28 deg angle of attack), which is aerodynamically unstable: the grid fins
+# must turn it engine-first before any ignition. The pad is outside the arc's
+# reach, so the vehicle lands on its engine wherever the arc allows.
+# Run with --fsw gnc.
+name = "parabola_user_demo"
+seed = 42
+duration_s = 150.0
+pad_lat_deg = 28.5
+pad_lon_deg = -80.6
+
+[initial]
+alt_m = 3000.0
+vel_enu_mps = [80.0, 0.0, 150.0]
+tilt_deg = 0.0
+tilt_azimuth_deg = 0.0
+prop_mass_kg = 5830.0
+omega_b = [0.0, 0.0, 0.0]
+
+[env]
+atmosphere = true
+wind_enu_mps = [0.0, 0.0, 0.0]
+
+[rates]
+physics_hz = 1000
+fsw_hz = 100
+telemetry_hz = 100
+
+[mission]
+profile = "rtls"
+target_sea_en_m = [100.0, 0.0]

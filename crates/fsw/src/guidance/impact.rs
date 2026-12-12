@@ -11,11 +11,12 @@ use crate::config::VehicleParams;
 use crate::env::{Atmo, PadFrame, RE, atmosphere};
 use crate::guidance::drag::fin_drag_area;
 use crate::guidance::entry::heat_proxy;
-use crate::guidance::normal_to;
+use crate::guidance::{normal_to, tilt_lift_coeff};
 use crate::math::Vec3;
 use crate::rtls_consts::{
-    ENTRY_START_ALT_M, ENTRY_THROTTLE, ENTRY_V_FLOOR_MPS, LAND_LAT_REACH_M, PRED_DT_HIGH_S,
-    PRED_DT_LOW_S, PRED_DT_MID_S, PRED_HIGH_ALT_M, PRED_LOW_ALT_M, Q_AERO_PA, REACH_MARGIN,
+    ENTRY_START_ALT_M, ENTRY_THROTTLE, ENTRY_V_FLOOR_MPS, GLIDE_COEFF_MIN, LAND_LAT_REACH_M,
+    PRED_DT_HIGH_S, PRED_DT_LOW_S, PRED_DT_MID_S, PRED_HIGH_ALT_M, PRED_LOW_ALT_M, Q_AERO_PA,
+    REACH_MARGIN,
 };
 pub use crate::rtls_consts::{MAX_PRED_STEPS, T_PRED_MAX_S};
 
@@ -228,8 +229,10 @@ impl Ctx<'_> {
         };
         let atmo = self.atmo(h);
         // Dynamic pressure, and the lateral acceleration per radian of body
-        // tilt away from −v̂ (body normal force net of the fin trim).
-        let (mut q, mut lift_per_rad) = (0.0, 0.0);
+        // tilt away from −v̂, away from the tilt (body normal force net of
+        // the fin trim, minus the axial force tilted with the body); it is
+        // negative where the axial force wins.
+        let (mut q, mut coeff, mut lift_per_rad) = (0.0, 0.0, 0.0);
         if let Some(a) = &atmo
             && speed > 0.0
         {
@@ -238,7 +241,8 @@ impl Ctx<'_> {
             let ca_total = o.k_cal * (p.ca0_at(mach) + self.fin_area / p.ref_area);
             acc = acc - v_hat.scale(ca_total * q * p.ref_area / m);
             let eta = p.fin_trim_eta(p.mass_props(m - p.dry_mass).cg_x);
-            lift_per_rad = eta * q * p.ref_area * (p.cn_slope_180 - ca_total) / m;
+            coeff = tilt_lift_coeff(p.cn_slope_180, ca_total, eta);
+            lift_per_rad = q * p.ref_area * coeff / m;
         }
         let mut d = Y {
             pos: y.vel,
@@ -252,7 +256,8 @@ impl Ctx<'_> {
             let l = normal_to(v_hat, e.steer_dir_en);
             let eps = if l == Vec3::ZERO { 0.0 } else { e.steer_rad };
             // Thrust along −v̂ rotated by eps towards l; the body tilts the same
-            // way and its normal force pushes the other way.
+            // way and the net aero force pushes the other way (towards l when
+            // the axial force wins).
             let dir = (-v_hat).scale(libm::cos(eps)) + l.scale(libm::sin(eps));
             acc = acc + dir.scale(thrust / m) - l.scale(lift_per_rad * eps);
             d.mass = -p.mdot_set(e.throttle, e.n_engines);
@@ -260,10 +265,11 @@ impl Ctx<'_> {
         } else if let Some(g) = &o.glide
             && q >= Q_AERO_PA
             && h > g.min_alt_m
-            && lift_per_rad > 0.0
+            && libm::fabs(coeff) > GLIDE_COEFF_MIN
         {
+            // The glide tilts whichever way pushes along dir_en.
             let l = normal_to(v_hat, g.dir_en);
-            acc = acc + l.scale(lift_per_rad * g.delta_rad);
+            acc = acc + l.scale(libm::fabs(lift_per_rad) * g.delta_rad);
         }
         d.vel = acc;
         d
@@ -303,12 +309,13 @@ fn radial_speed(y: &Y) -> f64 {
 /// `−W×(W×r)`), Coriolis `−2W×v`, drag `k_cal·(ca0(M)·S + fin_deploy·4·A_fin)·q`
 /// along `−v`; entry burn (if any) once descending at or below `start_alt`
 /// until `|v| <= stop_speed` (mass from `mdot_set`), thrust along `−v` rotated
-/// by `steer_rad` towards `steer_dir_en`, with the opposing body lift
-/// `eta·q·S·(cn_slope_180 − ca_total)·steer_rad`; glide (if any, engines off,
-/// `q >= Q_AERO_PA`, `h > min_alt_m`): lateral aero acceleration
-/// `eta·q·S·(cn_slope_180 − ca_total)·delta/m` along `dir_en` (projected normal
-/// to `v`), `eta = fin_trim_eta(cg)`. A glide whose lift per radian is not
-/// positive is not flown (as `glide_attitude`). Step 2.0 / 0.5 / 0.25 s by
+/// by `steer_rad` towards `steer_dir_en`, with the opposing aero force
+/// `q·S·(eta·cn_slope_180 − ca_total)·steer_rad` ([`tilt_lift_coeff`]);
+/// glide (if any, engines off, `q >= Q_AERO_PA`, `h > min_alt_m`): lateral
+/// aero acceleration `q·S·|eta·cn_slope_180 − ca_total|·delta/m` along
+/// `dir_en` (projected normal to `v`; the glide law picks the tilt side),
+/// `eta = fin_trim_eta(cg)`. A glide whose coefficient is not above
+/// `GLIDE_COEFF_MIN` in magnitude is not flown (as `glide_attitude`). Step 2.0 / 0.5 / 0.25 s by
 /// altitude band (at the start of each step); the last step is cut at
 /// `h = 0` by linear interpolation. The burn phase is fixed over a step: it
 /// starts and stops at step boundaries, and it stops when the propellant
@@ -625,7 +632,11 @@ mod tests {
         let glide = predict_arc(&p, &pad, &s, &o);
         assert!(free.ok && glide.ok);
         let shift = glide.impact_en[1] - free.impact_en[1];
-        assert!((150.0..=450.0).contains(&shift), "{shift}");
+        // With the axial force tilted along the body
+        // (`q S (eta cn - ca)`, about +0.4/rad subsonic and -0.5/rad
+        // transonic) the glide moves the impact by about 105 m; the earlier
+        // `eta q S (cn - ca)` model gave the 245-417 m of probe glide2.rs.
+        assert!((60.0..=160.0).contains(&shift), "{shift}");
         assert!((glide.impact_en[0] - free.impact_en[0]).abs() < 0.1 * shift);
     }
 

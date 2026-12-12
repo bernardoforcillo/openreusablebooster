@@ -31,13 +31,16 @@
 //! 9. the fault monitors (`set_quiet`, `on_rtls_cycle`, and `on_cycle` for
 //!    the landing-burn monitors);
 //! 10. the RTLS mode update;
-//! 11. the command of the new mode;
+//! 11. the command of the new mode (at the first Ignition cycle the landing
+//!     target is latched, [`landing_target`]; in BallisticCoast below
+//!     `Q_AERO_PA` the fins fly the check pattern [`fin_check`]);
 //! 12. the debug channel.
 //!
 //! Attitude actuators: the grid fins are commanded deployed in every mode;
-//! they track the mode's attitude target whenever `q >= Q_AERO_PA`, and the
-//! RCS tracks it whenever `q < Q_AERO_PA`. In the burns the gimbal (on the
-//! centre engine only) points the thrust and the RCS only holds roll. An
+//! they track the mode's attitude target whenever `q >= Q_AERO_PA` (with the
+//! aerodynamic moment at the target attitude fed forward, `aero_moment_ff`),
+//! and the RCS tracks it whenever `q < Q_AERO_PA`. In the burns the gimbal
+//! (on the centre engine only) points the thrust and the RCS only holds roll. An
 //! `ENGINE_OUT` drops the engine set to `ENGINES_CENTRE` for the rest of the
 //! flight.
 
@@ -72,9 +75,10 @@ use crate::nav::{NavState, UpdateReport};
 use crate::rcs::{AxisMap, RcsController, RcsLimits, axis_map, mask_torque, pointing_error_b};
 use crate::rtls_consts::{
     ABORT_FIN_TRIM_RAD, COAST_DEADBAND_RAD, ENTRY_MIN_ALT_M, ENTRY_STEER_MAX_RAD, ENTRY_THROTTLE,
-    FLIP_OMEGA_MAX, GLIDE_DELTA_MAX_RAD, HEAT_ENTRY_START_W_M2, HOLD_DEADBAND_RAD, HOLD_OMEGA_MAX,
-    IMU_NOISE_MAX_Q_PA, NAV_CLASS, PRED_PERIOD_CYCLES, Q_AERO_PA, Q_ENTRY_START_PA, Q_FLIP_MAX_PA,
-    QUIET_RCS_S, REACH_GLIDE_MIN_ALT_M, V_ATT_MIN_MPS,
+    FIN_CHECK_HALF_PERIOD_CYCLES, FIN_CHECK_RAD, FLIP_OMEGA_MAX, GLIDE_DELTA_MAX_RAD,
+    HEAT_ENTRY_START_W_M2, HOLD_DEADBAND_RAD, HOLD_OMEGA_MAX, IMU_NOISE_MAX_Q_PA, LAND_LAT_REACH_M,
+    NAV_CLASS, PRED_PERIOD_CYCLES, Q_AERO_PA, Q_ENTRY_START_PA, Q_FLIP_MAX_PA, QUIET_RCS_S,
+    REACH_GLIDE_MIN_ALT_M, V_ATT_MIN_MPS,
 };
 use crate::touchdown::TouchdownDetector;
 use msgs::{CommandFrame, FinReport, FswDebug, FswMode, GearCommand, SensorFrame, TimeNs, fault};
@@ -206,6 +210,8 @@ pub struct RtlsState {
     abort_fins: [f64; N_FINS],
     /// Direction of the first miss of the boostback.
     bb_along0: Option<[f64; 2]>,
+    /// Landing-burn target latched at Ignition (see [`landing_target`]).
+    land_target: Option<[f64; 2]>,
     /// Body rate and instant of the last used IMU sample.
     omega_prev: Option<(TimeNs, Vec3)>,
 }
@@ -240,6 +246,7 @@ impl RtlsState {
             q_healthy: None,
             abort_fins: [0.0; N_FINS],
             bb_along0: None,
+            land_target: None,
             omega_prev: None,
         }
     }
@@ -288,6 +295,37 @@ fn rcs_flow(p: &VehicleParams, mask: u8) -> f64 {
     thrust / (r.isp_s * G0)
 }
 
+/// Target of the landing burn, latched at Ignition: the selected `target`
+/// when the predicted impact (or, without a finite one, the position) is
+/// within the landing burn's lateral authority `LAND_LAT_REACH_M` of it;
+/// otherwise the predicted impact itself. Chasing a target out of reach would
+/// only tilt the burn (and the engine-first attitude) without reaching it.
+pub fn landing_target(target: [f64; 2], impact: [f64; 2], pos: Vec3) -> [f64; 2] {
+    let here = if impact[0].is_finite() && impact[1].is_finite() {
+        impact
+    } else {
+        [pos.x, pos.y]
+    };
+    let off = libm::hypot(here[0] - target[0], here[1] - target[1]);
+    if off <= LAND_LAT_REACH_M || !off.is_finite() {
+        target
+    } else {
+        here
+    }
+}
+
+/// Coast fin check: the torque- and force-free pattern `s·(d, -d, d, -d)`,
+/// `d = FIN_CHECK_RAD`, with `s` alternating every
+/// `FIN_CHECK_HALF_PERIOD_CYCLES` FSW cycles.
+pub fn fin_check(cycle: u32) -> [f64; N_FINS] {
+    let s = if (cycle / FIN_CHECK_HALF_PERIOD_CYCLES).is_multiple_of(2) {
+        FIN_CHECK_RAD
+    } else {
+        -FIN_CHECK_RAD
+    };
+    [s, -s, s, -s]
+}
+
 /// Pre-ignition RTLS modes: the predictions run and a fault diverts.
 fn pre_ignition(mode: FswMode) -> bool {
     use FswMode::{AeroDescent, BallisticCoast, Boostback, EntryBurn, Flip, Separation};
@@ -334,6 +372,38 @@ fn axis_alpha(rp: &RcsParams, map: &AxisMap, cg_x: f64, inertia: Vec3) -> Vec3 {
         *out = pos.min(neg) / inertia[k];
     }
     Vec3::from_array(a)
+}
+
+/// Largest commanded tilt from `-v_hat` that the fin feed-forward models (the
+/// linear normal-force slope), rad (20 deg).
+const FF_TILT_MAX_RAD: f64 = 20.0 * core::f64::consts::PI / 180.0;
+
+/// Aerodynamic moment about the CG at the commanded attitude `x_cmd` (ENU), in
+/// the body axes of the current attitude, N m: the engine-first restoring
+/// moment `q S cn_slope_180 (xcp_180 - cg_x) (x_cmd × -v̂)`, which turns the
+/// nose back to `-v̂`. The fin law cancels it, so the fins hold a commanded
+/// tilt (the glide angle, a landing-burn tilt) instead of only a share of it.
+/// Zero unless the flow is engine-first (`sigma > 0`) and `x_cmd` is within
+/// `FF_TILT_MAX_RAD` of `-v̂`, or for a bad input.
+fn aero_moment_ff(p: &VehicleParams, c: &Cycle, x_cmd: Vec3) -> Vec3 {
+    let s = &c.s;
+    if !(c.speed > 0.0 && c.speed.is_finite() && c.sigma > 0.0 && c.q.is_finite()) {
+        return Vec3::ZERO;
+    }
+    let retro = -s.vel.scale(1.0 / c.speed);
+    let x = x_cmd.normalized();
+    let tilt = x.cross(retro);
+    let modelled = x.dot(retro) >= libm::cos(FF_TILT_MAX_RAD);
+    if !modelled {
+        return Vec3::ZERO;
+    }
+    let k = c.q * p.ref_area * p.cn_slope_180 * (p.xcp_180_m - c.cg_x);
+    let m = s.q_nb.conj().rotate(tilt.scale(k));
+    if m.x.is_finite() && m.y.is_finite() && m.z.is_finite() {
+        m
+    } else {
+        Vec3::ZERO
+    }
 }
 
 /// Per-cycle flight data shared by the guidance and the commands.
@@ -556,7 +626,9 @@ impl GncFsw {
         if code_prev & !NAV_CLASS != 0 && divert_on_fault(mode_now) {
             r.diverted = true;
         }
-        let target = select_target(r.committed, r.diverted, sea);
+        let target = r
+            .land_target
+            .unwrap_or_else(|| select_target(r.committed, r.diverted, sea));
         if nav_healthy && !is_nav_class(code_prev) {
             r.q_healthy = Some(s.q_nb);
         }
@@ -729,6 +801,9 @@ impl GncFsw {
                 r.abort_fins = self.abort_fins(r, code, mode_now);
             }
         }
+        if mode == FswMode::Ignition && r.land_target.is_none() {
+            r.land_target = Some(landing_target(target, impact, s.pos));
+        }
         if mode == FswMode::Ignition && self.ignition_t.is_none() {
             self.ignition_t = Some(t);
         }
@@ -756,10 +831,18 @@ impl GncFsw {
                 ..CommandFrame::SAFE
             },
             FswMode::Ignition | FswMode::LandingBurn => {
+                let cy = Cycle {
+                    target: r.land_target.unwrap_or(target),
+                    ..cy
+                };
                 self.landing_command(r, &cy, mode, &lv, gear)
             }
             _ => self.flight_command(r, &cy, &guide, &lv, gear),
         };
+        let fins_steer = q >= Q_AERO_PA;
+        if mode == FswMode::BallisticCoast && !fins_steer {
+            cmd.fin_deflection_rad = fin_check(r.cycle);
+        }
         if r.centre_only {
             cmd.engine_mask = ENGINES_CENTRE;
         }
@@ -778,7 +861,7 @@ impl GncFsw {
             k_cal,
             thrust_ratio,
             nav_rejects: self.nav.rejects(),
-            target_en_m: target,
+            target_en_m: r.land_target.unwrap_or(target),
             impact_en_m: impact,
             q_peak_pred_pa: tg.map_or(f64::NAN, |p| p.q_peak_pa),
             dv_go_mps: guide.dv_go,
@@ -823,7 +906,16 @@ impl GncFsw {
             FswMode::EntryBurn => true,
             _ => false,
         };
-        let entry = entry_ahead.then(EntryModel::flown);
+        // After ENGINE_OUT the entry burn flies the centre engine alone.
+        let n_engines = if r.centre_only {
+            1
+        } else {
+            EntryModel::flown().n_engines
+        };
+        let entry = entry_ahead.then(|| EntryModel {
+            n_engines,
+            ..EntryModel::flown()
+        });
         let targeting = ArcOptions { entry, ..base };
         let tg = predict_arc(p, pad, &st, &targeting);
         let mut ok = un.ok && tg.ok;
@@ -998,7 +1090,7 @@ impl GncFsw {
                         e_b,
                         omega_b: s.omega_body,
                         inertia: c.inertia,
-                        m_aero_ff_b: Vec3::ZERO,
+                        m_aero_ff_b: aero_moment_ff(p, c, x_cmd),
                         q_pa: c.q,
                         mach: c.mach,
                         sigma: c.sigma,
@@ -1144,8 +1236,10 @@ impl GncFsw {
     }
 
     /// Fins held in Abort: the open-loop divert trim after a NAV-class fault
-    /// after commit and before Ignition (the pad-to-sea direction in the body
-    /// axes of the last healthy cycle), zero otherwise.
+    /// after commit and before Ignition, zero otherwise. The trim pushes away
+    /// from the pad along the pad-to-impact direction of the last prediction
+    /// (the pad-to-sea direction without one), in the body axes of the last
+    /// healthy cycle.
     fn abort_fins(&self, r: &RtlsState, code: u32, from: FswMode) -> [f64; N_FINS] {
         let (Some(q_nb), Some(f)) = (r.q_healthy, &self.params.fins) else {
             return [0.0; N_FINS];
@@ -1153,7 +1247,11 @@ impl GncFsw {
         if !(is_nav_class(code) && r.committed && pre_ignition(from)) {
             return [0.0; N_FINS];
         }
-        let away = direction_en([0.0, 0.0], r.mission.target_sea_en_m);
+        let impact = r.targeting.map_or([f64::NAN; 2], |p| p.impact_en);
+        let mut away = direction_en([0.0, 0.0], impact);
+        if away == [0.0, 0.0] {
+            away = direction_en([0.0, 0.0], r.mission.target_sea_en_m);
+        }
         let away_b = q_nb.conj().rotate(Vec3::new(away[0], away[1], 0.0));
         abort_trim(away_b, ABORT_FIN_TRIM_RAD.min(f.max_rad))
     }

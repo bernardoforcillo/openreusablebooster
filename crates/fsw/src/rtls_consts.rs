@@ -21,7 +21,7 @@ pub const AERO_BRANCH_ALT_M: f64 = 25_000.0;
 /// the RCS is active (gas budget), Pa.
 pub const Q_AERO_PA: f64 = 2000.0;
 /// Coast after separation before any manoeuvre, s.
-pub const SEP_COAST_S: f64 = 2.0;
+pub const SEP_COAST_S: f64 = 0.5;
 /// Vacuum branch: the RCS flip waits for the dynamic pressure to drop to this,
 /// Pa. The largest aero moment is `275.6 q` N m at cg 7.9 m, so the 62.2 kN m
 /// of one RCS thruster beats it below 226 Pa; 150 Pa keeps a 1.5x margin.
@@ -75,7 +75,7 @@ pub const T_PRED_MAX_S: f64 = 900.0;
 /// The predictor runs every this many FSW cycles (integer count).
 pub const PRED_PERIOD_CYCLES: u32 = 10;
 /// The reach prediction glides down to this altitude, m.
-pub const REACH_GLIDE_MIN_ALT_M: f64 = 2000.0;
+pub const REACH_GLIDE_MIN_ALT_M: f64 = 1000.0;
 
 // --- Boostback ---------------------------------------------------------------
 
@@ -87,7 +87,7 @@ pub const BB_GAMMA_RAD: f64 = 10.0 * DEG;
 pub const BB_IGNITE_ERR_RAD: f64 = 15.0 * DEG;
 /// Above this remaining velocity change the boostback flies `ENGINES_THREE`
 /// at `BB_THROTTLE`, below it `ENGINES_CENTRE` at the minimum throttle, m/s.
-pub const BB_DV_SWITCH_MPS: f64 = 40.0;
+pub const BB_DV_SWITCH_MPS: f64 = 20.0;
 /// Boostback throttle with three engines, and of the aero-branch retro burn.
 pub const BB_THROTTLE: f64 = 1.0;
 /// Boostback cutoff when the along-track miss is below this (or changes
@@ -96,6 +96,10 @@ pub const BB_CUTOFF_MISS_M: f64 = 50.0;
 /// Aero-branch retro burn ignites only below this body rate, rad/s
 /// (3 deg/s).
 pub const RETRO_OMEGA_MAX: f64 = 3.0 * DEG;
+/// Lead of the aero-branch retro burn thrust ahead of `−v̂_air` towards the
+/// target, rad (14 deg; the angle of attack stays at 166-170 deg while the
+/// air speed is above 25 m/s).
+pub const RETRO_LEAD_RAD: f64 = 14.0 * DEG;
 
 // --- Entry burn --------------------------------------------------------------
 
@@ -129,6 +133,11 @@ pub const HEAT_K_SG: f64 = 1.7415e-4;
 /// Largest glide angle of the aero descent, rad (10 deg: the angle of attack
 /// stays at or above 170 deg).
 pub const GLIDE_DELTA_MAX_RAD: f64 = 10.0 * DEG;
+/// The glide (and the reach prediction's glide) flies only when the net
+/// lateral aero coefficient per radian of tilt,
+/// `trim_eta·cn_slope − ca_total`, exceeds this in magnitude (near zero the
+/// tilt moves nothing; the sign flips around Mach 0.75 and Mach 2).
+pub const GLIDE_COEFF_MIN: f64 = 0.05;
 /// Landing ignition needs an angle of attack of at least this, rad
 /// (165 deg: engine-first).
 pub const IGN_MIN_AOA_RAD: f64 = 165.0 * DEG;
@@ -183,6 +192,14 @@ pub const RCS_MIN_RESPONSE: f64 = 0.3;
 pub const FIN_TRACK_ERR_RAD: f64 = 3.0 * DEG;
 /// ... for this long, s.
 pub const FIN_TRACK_PERSIST_S: f64 = 0.5;
+/// Grid-fin check of the ballistic coast: below `Q_AERO_PA` (no aero
+/// authority, the fins are not needed) the fins fly the torque- and force-free
+/// pattern `±(d, -d, d, -d)`, its sign alternating every
+/// `FIN_CHECK_HALF_PERIOD_CYCLES`, so that `FIN_FAULT` sees a stuck fin
+/// before the commit window instead of only once the fins steer, rad (5 deg).
+pub const FIN_CHECK_RAD: f64 = 5.0 * DEG;
+/// Half period of the coast fin check, FSW cycles (1 s at 100 Hz).
+pub const FIN_CHECK_HALF_PERIOD_CYCLES: u32 = 100;
 /// `PREDICTOR_DIVERGENCE` after this many consecutive failed predictions.
 pub const PRED_FAIL_MAX: u32 = 3;
 
@@ -206,12 +223,17 @@ mod tests {
             assert!(ENTRY_THROTTLE > 0.0 && ENTRY_THROTTLE <= 1.0);
             assert!(BB_THROTTLE > 0.0 && BB_THROTTLE <= 1.0);
             assert!(IMU_NOISE_MAX_Q_PA < Q_AERO_PA);
+            // A fin check error is above the FIN_FAULT threshold.
+            assert!(2.0 * FIN_CHECK_RAD > FIN_TRACK_ERR_RAD);
+            assert!(FIN_CHECK_HALF_PERIOD_CYCLES > 0);
             assert!(RCS_MIN_RESPONSE > 0.0 && RCS_MIN_RESPONSE < 1.0);
             // The landing gate is an angle of attack near 180 deg
             // (engine-first), hence the only angle above pi/2.
             assert!(IGN_MIN_AOA_RAD > FRAC_PI_2 && IGN_MIN_AOA_RAD < PI);
             // The largest glide angle keeps the aoa above the landing gate.
             assert!(PI - GLIDE_DELTA_MAX_RAD > IGN_MIN_AOA_RAD);
+            // The led retro burn stays engine-first above the landing gate.
+            assert!(PI - RETRO_LEAD_RAD > IGN_MIN_AOA_RAD);
         }
         assert_eq!(NAV_CLASS, 0x0613);
         // Angle and rate constants are in radians (each is its degree value
@@ -224,10 +246,12 @@ mod tests {
             (BB_GAMMA_RAD, 10.0),
             (BB_IGNITE_ERR_RAD, 15.0),
             (RETRO_OMEGA_MAX, 3.0),
+            (RETRO_LEAD_RAD, 14.0),
             (ENTRY_IGNITE_AOA_ERR_RAD, 10.0),
             (ENTRY_STEER_MAX_RAD, 6.0),
             (GLIDE_DELTA_MAX_RAD, 10.0),
             (ABORT_FIN_TRIM_RAD, 20.0),
+            (FIN_CHECK_RAD, 5.0),
             (FIN_TRACK_ERR_RAD, 3.0),
         ];
         for (rad, deg) in angles {
